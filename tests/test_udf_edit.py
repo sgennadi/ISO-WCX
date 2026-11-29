@@ -2468,6 +2468,147 @@ def test_vat_gpt_bridge(editor,inspector,root,image,replacement):
         assert not list(root.glob('.iso-wcx-edit-*'))
 
 
+def test_sparable_identity_writer(editor,inspector,root,image,replacement):
+    """Single sparable map, real redirects, external immutable spare pool."""
+    from test_udf_allocator import bitmap_image, update_tag, INTEGRITY_LBA
+    for table_allocator in (False,True):
+        raw=bytearray(bitmap_image())
+        # Defective packet 16..31 maps to an external spare packet.
+        # A second unused spare is also protected, and both table
+        # copies must describe the same generation and entries.
+        lvd=261*B
+        pd=260*B
+        bm=306*B
+        lvid=INTEGRITY_LBA*B
+        p32(raw,lvd+264,64);p32(raw,lvd+268,1)
+        raw[lvd+440:lvd+504]=bytes(64)
+        raw[lvd+440:lvd+442]=bytes((2,64))
+        raw[lvd+445:lvd+468]=b'*UDF Sparable Partition'
+        p16(raw,lvd+476,1);p16(raw,lvd+478,0)
+        p16(raw,lvd+480,16);raw[lvd+482]=2
+        p32(raw,lvd+484,B);p32(raw,lvd+488,280);p32(raw,lvd+492,281)
+        update_tag(raw,lvd,504,261)
+        for loc in (280,281):
+            at=loc*B
+            raw[at:at+B]=bytes(B)
+            p16(raw,at,0);p16(raw,at+2,2)
+            raw[at+17:at+35]=b'*UDF Sparing Table'
+            p16(raw,at+48,2);p32(raw,at+52,7)
+            p32(raw,at+56,16);p32(raw,at+60,560)
+            p32(raw,at+64,0xffffffff);p32(raw,at+68,576)
+            update_tag(raw,at,72,loc)
+        raw[316*B:332*B]=b'D'*(16*B)
+        raw[560*B:576*B]=b'R'*(16*B)
+        raw[576*B:592*B]=b'S'*(16*B)
+        def set_free(data,spans):
+            available={i for first,count in spans for i in range(first,first+count)}
+            data[bm:bm+B]=bytes(B)
+            if table_allocator:
+                p32(data,pd+56,B);p32(data,pd+60,6)
+                p32(data,pd+64,0);p32(data,pd+68,0)
+                p16(data,bm,263);p16(data,bm+2,2);data[bm+27]=1
+                p32(data,bm+36,len(spans)*8)
+                for i,(first,count) in enumerate(spans):
+                    p32(data,bm+40+8*i,0x40000000|count*B)
+                    p32(data,bm+44+8*i,first)
+                update_tag(data,bm,40+8*len(spans),6)
+            else:
+                p16(data,bm,264);p16(data,bm+2,2)
+                p32(data,bm+16,250);p32(data,bm+20,32)
+                for logical in available:data[bm+24+logical//8]|=1<<(logical%8)
+                update_tag(data,bm,56,6)
+            p32(data,lvid+80,len(available));update_tag(data,lvid,88,INTEGRITY_LBA)
+            update_tag(data,pd,512,260)
+            return available
+        original_free=set_free(raw,[(16,24),(48,8),(64,8)])
+        # A canonical table merges the adjacent 16/32 ranges;
+        # allocation must nevertheless exclude the first bad packet.
+        protected=[(280,2),(316,16),(560,32)]
+        def check_protected(data):
+            assert len(data)==len(raw)
+            for start,count in protected:
+                assert data[start*B:(start+count)*B]==raw[start*B:(start+count)*B]
+        payload=b''.join(bytes([i+1])*B for i in range(11))+b'FINAL'
+        replacement.write_bytes(payload)
+        image.write_bytes(raw)
+        result=run(editor,image,'batchcancelstagedfixed','add','SPLIT.BIN',
+                   replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==raw
+        run(editor,image,'add','SPLIT.BIN',replacement)
+        after=image.read_bytes();check_protected(after)
+        # Find the independent FID and verify its FE ShortADs never
+        # point at redirected logical packets, despite their free bits.
+        root_fe=301*B
+        n=struct.unpack_from('<I',after,root_fe+172)[0]
+        pos=root_fe+176
+        child_lba=None
+        while pos<root_fe+176+n:
+            label_len=after[pos+19]
+            impl=struct.unpack_from('<H',after,pos+36)[0]
+            if after[pos+38+impl:pos+38+impl+label_len]==bytes([8])+b'SPLIT.BIN':
+                child_lba=struct.unpack_from('<I',after,pos+24)[0]
+            pos+=(38+impl+label_len+3)&~3
+        assert child_lba is not None and child_lba not in range(16,32)
+        child=(PARTITION+child_lba)*B
+        ad_bytes=struct.unpack_from('<I',after,child+172)[0]
+        assert ad_bytes>=16
+        for at in range(child+176,child+176+ad_bytes,8):
+            length,logical=struct.unpack_from('<II',after,at)
+            assert not set(range(logical,logical+(length+B-1)//B))&set(range(16,32))
+        out=root/f'sparable-safe-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'SPLIT.BIN').read_bytes()==payload
+        assert (out/'hello').read_bytes()==b'world'
+        run(editor,image,'delete','SPLIT.BIN')
+        after_delete=image.read_bytes();check_protected(after_delete)
+        assert struct.unpack_from('<I',after_delete,lvid+80)[0]==len(original_free)
+        run(editor,image,'mkdir','DATA')
+        replacement.write_bytes(b'packet safe')
+        run(editor,image,'add','DATA/NEW.BIN',replacement)
+        out=root/f'sparable-dir-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'DATA'/'NEW.BIN').read_bytes()==b'packet safe'
+        check_protected(image.read_bytes())
+        run(editor,image,'delete','DATA/NEW.BIN')
+        run(editor,image,'delete','DATA')
+        replacement.write_bytes(b'HELLO')
+        run(editor,image,'add','hello',replacement)
+        out=root/f'sparable-replace-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==b'HELLO'
+        check_protected(image.read_bytes())
+        # Fail closed when only defective packets are free.
+        no_safe=bytearray(raw);set_free(no_safe,[(16,16)])
+        # Valid remapped live object: independent reader follows it,
+        # but this first writer profile deliberately refuses it.
+        live=bytearray(raw)
+        live[560*B:560*B+5]=b'world'
+        fe=302*B
+        p16(live,fe+34,0);p32(live,fe+172,8)
+        p32(live,fe+176,5);p32(live,fe+180,16)
+        p64(live,fe+64,1);update_tag(live,fe,184,2)
+        set_free(live,[(17,23),(48,8),(64,8)])
+        image.write_bytes(live)
+        out=root/f'sparable-live-redirect-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==b'world'
+        bad_crc=bytearray(raw);bad_crc[281*B+8]^=1
+        disagreement=bytearray(raw);p32(disagreement,281*B+52,8)
+        update_tag(disagreement,281*B,72,281)
+        alias=bytearray(raw)
+        for loc in (280,281):
+            p32(alias,loc*B+68,560);update_tag(alias,loc*B,72,loc)
+        inside=bytearray(raw)
+        for loc in (280,281):
+            p32(inside,loc*B+60,320);update_tag(inside,loc*B,72,loc)
+        for bad in (no_safe,live,bad_crc,disagreement,alias,inside):
+            image.write_bytes(bad)
+            run(editor,image,'add','REFUSED.BIN',replacement,success=False)
+            assert image.read_bytes()==bad
+            assert not list(root.glob('.iso-wcx-edit-*'))
+
+
 def main(editor,inspector):
     with tempfile.TemporaryDirectory(prefix='iso-wcx-udf-writer-') as temp:
         root=pathlib.Path(temp)
@@ -2492,6 +2633,7 @@ def main(editor,inspector):
                 assert family in detail, detail
                 assert image.read_bytes()==raw
                 assert not list(root.glob('.iso-wcx-edit-*'))
+        test_sparable_identity_writer(editor,inspector,root,image,replacement)
         test_vat_append(editor,inspector,root,image,replacement)
         test_vat_external(editor,inspector,root,image,replacement)
         test_vat_root_mutations(editor,inspector,root,image,replacement)

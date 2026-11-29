@@ -1009,3 +1009,27 @@ advertised free in the allocation map and rejection of a partition
 aliasing an existing shared file. A GPT whose data partition covers all
 otherwise free blocks cannot use this profile; neither partition resizing
 nor modification of independently bootable partition contents is enabled.
+
+### Standalone writable Sparable Partition: identity-mapped objects
+
+The first restricted Sparable writer accepts a single Type-2 Sparable
+map on standalone rewritable/overwritable UDF with a validated bitmap
+or Unallocated Space Table and closed LVID. Partition/map fields must
+be covered by descriptor CRCs. All declared Sparing Table copies must
+be valid and agree, including their generation and complete entries.
+Tables and spare-pool packets must be outside the logical partition,
+with unique nonoverlapping bounded physical ranges. Active original
+packet addresses must be aligned and unique. Every active redirected
+logical packet is excluded from allocation, even if its free bits are
+set. Any live FE, FSD, bitmap, directory or ShortAD crossing a redirected
+packet is rejected rather than written at its nominal physical address.
+All table copies, original defective packets and active/unused spare
+packets are compared byte for byte before commit. Ordinary identity-
+mapped files and directories can use the established fixed-size native
+allocator and replacement paths. Bitmap/table regression fixtures force
+fragmented allocation around a real redirect, verify F5/F7/Delete and
+replacement, cancellation, refusal when only defective packets are free,
+and invalid or disagreeing tables, overlapping spare pools and live
+redirected files. No Sparing Table or packet remapping is changed.
+Objects stored in redirected packets, in-partition spare pools, multiple
+maps, ISO/UDF Sparable bridges and metadata partitions remain read-only.
