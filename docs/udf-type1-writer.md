@@ -963,3 +963,27 @@ growth, independent xorriso/UDF SHA-256, fixed-size geometry, shrink or
 unlink and staged cancellation. New physically fragmented allocations,
 partitioned writable bridges and mixed new/existing batches remain
 outside this profile.
+
+### New fragmented writable shared payloads
+
+A fixed writable Type-1 operation first uses the ordinary contiguous
+shared authoring path. If the validated allocator actually plans
+noncontiguous ShortAD runs, it raises a distinct pre-staging signal.
+The ISO coordinator reparses the source and performs one bounded
+fresh-tree retry, reserving up to one optical record per possible FE
+ShortAD (at most 256, also bounded by the payload block count). It
+never retries cancellation, I/O failures, unsupported profiles or
+readback failures. The staged file's complete physical mapping defines
+the real ISO Level-3 sections in logical order: adjacent runs are
+coalesced, then split at legal optical record lengths. Every extent
+must fit the original common optical volume, with sector-aligned
+nonfinal lengths and no overlapping mappings. Directory serialization
+must fit the reserved capacity; the persistent UDF map, full namespace,
+boot resources and both optical views are verified before commit.
+Regression fixtures force a 15-sector payload into free runs of at most
+ten sectors, for creation and replacement with bitmap/table and
+primary/Joliet, including cancellation and independent extraction.
+The retry needs a contiguous metadata reservation even though the
+file can be fragmented; its conservative directory sizing can reject
+a very tight layout. Mixed new/existing batches and partitioned
+writable bridges remain separate work.

@@ -2770,6 +2770,56 @@ void plan_shared_iso_sections(Node& n) {
     } while(left);
     need(n.sections.size()<=65536,"excessive shared ISO payload sections");
 }
+// Reserve enough directory records for any ShortAD chain that could
+// fit inside one 2048-byte FE. These are sizing placeholders only;
+// the staged UDF mapping supplies the actual sections before writing.
+void plan_fragmented_shared_sections(Node& n) {
+    need(n.size && n.size<0xffffffffull*block,
+         "fragmented shared file exceeds optical address space");
+    const auto count=std::min<std::uint64_t>((n.size+block-1)/block,block/8);
+    n.regenerate_sections=true;
+    n.sections.assign(static_cast<std::size_t>(count),FileSection{0,block});
+}
+void assign_fragmented_shared_sections(Node& n,const Item& item,
+                                      std::uint64_t limit) {
+    need(n.regenerate_sections && !n.sections.empty() &&
+         item.size==n.size && n.size && !item.extents.empty() &&
+         item.inline_data.empty() && item.direct_source.empty(),
+         "fragmented shared file has no planned external mapping");
+    const auto capacity=n.sections.size();
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> runs;
+    auto left=n.size;
+    for(std::size_t i=0;i<item.extents.size();++i) {
+        const auto& e=item.extents[i];
+        need(!e.sparse && e.length && e.length<=left &&
+             e.offset%block==0 && e.offset/block>=257 &&
+             e.offset/block<limit &&
+             (e.length+block-1)/block<=limit-e.offset/block &&
+             (i+1==item.extents.size() || e.length%block==0),
+             "fragmented shared extent outside authorized optical bounds");
+        left-=e.length;
+        if(!runs.empty() && runs.back().first+runs.back().second==e.offset)
+            runs.back().second+=e.length;
+        else runs.emplace_back(e.offset,e.length);
+    }
+    need(!left,"fragmented shared mapping does not cover payload");
+    n.sections.clear();
+    for(const auto& [at,length]:runs) {
+        auto lba=at/block;
+        for(auto remaining=length;remaining;) {
+            const auto bytes=static_cast<std::uint32_t>(std::min(remaining,iso_max_section));
+            need(n.sections.size()<capacity && lba<0xffffffffull,
+                 "fragmented shared mapping exceeds reserved ISO records");
+            n.sections.push_back({static_cast<std::uint32_t>(lba),bytes});
+            lba+=(std::uint64_t(bytes)+block-1)/block;
+            remaining-=bytes;
+        }
+    }
+    need(!n.sections.empty(),"empty fragmented shared ISO section chain");
+    n.lba=n.sections.front().lba;
+    need(shared_physical_mapping(item,n),
+         "fragmented shared ISO/UDF mapping differs");
+}
 void plan_independent_iso_payload(SharedTreePlan& tree,Node& n,
         const std::string& key,const std::filesystem::path& source) {
     plan_shared_iso_sections(n);
@@ -2900,7 +2950,8 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         const IsoNodeIndex& iso_files,const std::vector<ArchiveChange>& changes,
         CoordinatedIsoUpdate& plan,SharedTreePlan& tree,bool sequential_vat=false,
         bool iso_only_remaster=false,const VatEditScopes* mixed_scopes=nullptr,
-        std::vector<ArchiveChange>* mixed_udf_changes=nullptr) {
+        std::vector<ArchiveChange>* mixed_udf_changes=nullptr,
+        bool fragmented_payload=false) {
     const bool mixed=mixed_scopes!=nullptr;
     if(image.iso_system_use || changes.empty())return false;
     // Preserve the established single-record coordinator for ordinary
@@ -2966,7 +3017,8 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         if(!common_data && (!sequential_vat || !independent.empty() ||
                             !independent_iso.empty()))return false;
         if(sequential_vat && !udf.udf_has_virtual_partition())return false;
-        if(type1_existing && !shared_multi_mapping && !type1_level3)return false;
+        if(type1_existing && !shared_multi_mapping && !type1_level3 &&
+           !fragmented_payload)return false;
         if(mixed) {
             need(classify_mixed_vat(iso_files,udf,changes,
                      !image.boot_descriptor_lbas.empty())==*mixed_scopes,
@@ -3203,7 +3255,8 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
             // fresh optical tree. Keep mixed new/existing requests outside
             // this profile.
             if(type1_existing) {
-                if(!shared_multi_mapping && !type1_level3)return false;
+                if(!shared_multi_mapping && !type1_level3 &&
+                   !fragmented_payload)return false;
                 for(const auto& change:changes) {
                     const auto found=iso_files.find(upper(edit_path(change.path)));
                     if(found==iso_files.end() || found->second->directory ||
@@ -3220,7 +3273,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                      "writable shared addition conflicts with virtual boot namespace");
             }
             plan.type1_fixed_shared_add=true;
-        } else if(!inspection.parser_compatible || inspection.partition_access_type!=1 ||
+            plan.type1_fragmented_payload=fragmented_payload;
+        } else if(fragmented_payload || !inspection.parser_compatible ||
+                  inspection.partition_access_type!=1 ||
                   inspection.allocation_bitmap || inspection.allocation_table)return false;
         need(!multi_mapping_conflict,
              "fragmented Type-1 shared path has conflicting physical mapping");
@@ -3510,7 +3565,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                     } else {
                         // Regenerate the chain, including continuation
                         // flags, before reserving the new ISO directory area.
-                        plan_shared_iso_sections(*n);
+                        if(plan.type1_fragmented_payload)
+                            plan_fragmented_shared_sections(*n);
+                        else plan_shared_iso_sections(*n);
                         plan.shared_replacements.insert(key);
                         tree.replaced.emplace(key,n);
                     }
@@ -3573,7 +3630,8 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         } else if(private_iso) {
             plan_independent_iso_payload(tree,*n,key,c->source);
         } else {
-            if(sequential_vat || type1_level3)plan_shared_iso_sections(*n);
+            if(plan.type1_fragmented_payload)plan_fragmented_shared_sections(*n);
+            else if(sequential_vat || type1_level3)plan_shared_iso_sections(*n);
             plan.shared_additions.insert(key);
         }
         need(index.emplace(upper(key),n.get()).second &&
@@ -3588,8 +3646,8 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         // Even if the current directory could fit the extra record,
         // a Level-3 allocation requires the explicit reserved-tree
         // contract, rather than the legacy single-record F5 route.
-        fixed_tree=type1_level3 || plan.type1_fixed_shared_existing ||
-                   !plan.shared_directories.empty();
+        fixed_tree=plan.type1_fragmented_payload || type1_level3 ||
+                   plan.type1_fixed_shared_existing || !plan.shared_directories.empty();
         if(!fixed_tree) {
             std::set<const Node*> parents;
             for(const auto& [key,node]:tree.added) {
@@ -3852,6 +3910,11 @@ void coordinate_shared_add_stage(const std::filesystem::path& path,
             if(n->directory)continue;
             need(found->size==n->size && found->inline_data.empty() &&
                  !found->extents.empty(),"shared UDF addition has no ISO extent");
+            if(plan.type1_fragmented_payload) {
+                need(fixed_tree,"fragmented payload lacks fixed optical tree reservation");
+                assign_fragmented_shared_sections(*n,*found,payload_limit);
+                continue;
+            }
             const auto start=found->extents.front().offset;
             need(start>=(fixed?257ull*block:image.size) &&
                  start%block==0 && start<=payload_limit*block &&
@@ -4144,7 +4207,8 @@ void coordinate_shared_add_stage(const std::filesystem::path& path,
         const auto found=std::find_if(udf.items().begin(),udf.items().end(),
             [&](const Item& item){return item.path==key;});
         need(found!=udf.items().end() && found->directory==n->directory &&
-             (n->directory || shared_physical_mapping(*found,*n,true)),
+             (n->directory || shared_physical_mapping(*found,*n,
+                                        !plan.type1_fragmented_payload)),
              "final shared ISO/Joliet/UDF mapping differs");
     }
 }
@@ -4169,7 +4233,8 @@ struct BridgeMetadataEdit {
 std::unique_ptr<BridgeMetadataEdit> prepare_bridge_metadata_edit(
         const std::filesystem::path& path,Image& image,
         const std::vector<ArchiveChange>& changes,bool sequential_vat=false,
-        bool iso_only_remaster=false,const VatEditScopes* mixed_scopes=nullptr) {
+        bool iso_only_remaster=false,const VatEditScopes* mixed_scopes=nullptr,
+        bool fragmented_payload=false) {
     auto edit=std::make_unique<BridgeMetadataEdit>();
     need(image.udf_bridge && image.boot_regions_bounded,
          "ISO/UDF metadata edit requires bounded El Torito boot images");
@@ -4194,8 +4259,14 @@ std::unique_ptr<BridgeMetadataEdit> prepare_bridge_metadata_edit(
     auto& shared=edit->shared;
     edit->adding_shared=plan_shared_additions(path,image,iso_files,changes,
                                               plan,add_tree,sequential_vat,iso_only_remaster,
-                                              mixed_scopes,&edit->mixed_udf_changes);
+                                              mixed_scopes,&edit->mixed_udf_changes,
+                                              fragmented_payload);
     const bool adding_shared=edit->adding_shared;
+    // Never downgrade a failed fragmented retry to UDF-only or ROM
+    // editing. The entire mirrored writable profile must still hold.
+    need(!fragmented_payload || (adding_shared && plan.type1_fragmented_payload &&
+                                 plan.type1_fixed_metadata),
+         "fragmented shared retry requires a proven writable mirrored tree");
     if(sequential_vat && !adding_shared)return nullptr;
     const bool existing_shared=!adding_shared && std::any_of(changes.begin(),changes.end(),
         [&](const ArchiveChange& c){
@@ -5111,7 +5182,22 @@ void edit_iso_udf_bridge_metadata(const std::filesystem::path& path,
                                   const std::vector<ArchiveChange>& changes,
                                   const EditProgress& progress) {
     auto edit=prepare_bridge_metadata_edit(path,image,changes);
-    execute_bridge_metadata_edit(path,image,changes,progress,*edit);
+    try {
+        execute_bridge_metadata_edit(path,image,changes,progress,*edit);
+    } catch(const EditSharedFragmentationRequired&) {
+        // Only emitted during in-memory allocation, before EditTransaction
+        // or any staged file is created. Reparse the source and rebuild
+        // an explicit bounded optical tree once; do not retry cancellation,
+        // ordinary unsupported layouts, I/O errors or failed readback.
+        need(edit->plan.type1_fixed_shared_add ||
+             edit->plan.type1_fixed_shared_existing,
+             "unexpected shared fragmentation signal");
+        edit_tick(progress);
+        Image retry(path,true);
+        auto fragmented=prepare_bridge_metadata_edit(path,retry,changes,false,
+                                                       false,nullptr,true);
+        execute_bridge_metadata_edit(path,retry,changes,progress,*fragmented);
+    }
 }
 }
 // Keep the write and independent readback phases in separate stack frames.

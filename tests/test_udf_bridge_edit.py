@@ -620,6 +620,71 @@ def main(editor,inspector):
                 assert not (target/'hello').exists()
                 assert not list(root.glob('.iso-wcx-edit-*'))
 
+                # Genuine fragmentation: no free run exceeds ten
+                # sectors, but enough blocks exist for a 15-sector file
+                # and the reserved ISO/Joliet directory tree.
+                split=bytearray(raw)
+                spans=[(4,2),(7,10),(30,10),(50,10),(80,10)]
+                split_free={i for first,count in spans
+                            for i in range(first,first+count)}
+                if use_table:
+                    split[bm+40:bm+B]=bytes(B-40)
+                    struct.pack_into('<I',split,bm+36,8*len(spans))
+                    for k,(first,count) in enumerate(spans):
+                        struct.pack_into('<II',split,bm+40+8*k,0x40000000|count*B,first)
+                    update_tag(split,bm,40+8*len(spans),BITMAP_LOGICAL)
+                else:
+                    split[bm+24:bm+24+bitmap_bytes]=bytes(bitmap_bytes)
+                    for logical in split_free:
+                        split[bm+24+logical//8]|=1<<(logical%8)
+                    update_tag(split,bm,24+bitmap_bytes,BITMAP_LOGICAL)
+                struct.pack_into('<I',split,INTEGRITY_LBA*B+80,len(split_free))
+                update_tag(split,INTEGRITY_LBA*B,88,INTEGRITY_LBA)
+                split_source=root/'split-source.bin'
+                split_data=b''.join(bytes([i+1])*B for i in range(14))+b'TAIL'
+                split_source.write_bytes(split_data)
+                for replace in (False,True):
+                    name='hello' if replace else 'SPLIT.BIN'
+                    image.write_bytes(split)
+                    result=run([editor,str(image),'batchcancelstagedfixed',
+                                'add',name,str(split_source)],expected=1)
+                    assert result.returncode==3,result.stderr
+                    assert image.read_bytes()==split
+                    run([editor,str(image),'add',name,str(split_source)])
+                    new_image=image.read_bytes()
+                    sections=optical_records(image,name)
+                    assert len(sections)>1
+                    assert sum(length for _,length in sections)==len(split_data)
+                    assert all(length%B==0 for _,length in sections[:-1])
+                    assert any(lba2!=lba1+(length+B-1)//B
+                               for (lba1,length),(lba2,_) in zip(sections,sections[1:]))
+                    physical=set()
+                    for lba,length in sections:
+                        part=set(range(lba-PARTITION,
+                                       lba-PARTITION+(length+B-1)//B))
+                        assert not (physical&part)
+                        physical.update(part)
+                    assert physical<=split_free
+                    assert not physical&free_blocks(new_image)
+                    assert len(new_image)==len(split)
+                    assert new_image[24*B:26*B]==split[24*B:26*B]
+                    assert new_image[303*B:304*B]==split[303*B:304*B]
+                    expected={'hello':b'world',name:split_data}
+                    assert read_image(image)==expected
+                    if joliet:
+                        assert optical_records(image,name,True)==sections
+                        assert read_image(image,True)==expected
+                    validate_path_tables(image)
+                    target=root/f'new-fragmented-{use_table}-{joliet}-{replace}'
+                    run([inspector,str(image),'--extract',str(target)])
+                    assert (target/name).read_bytes()==split_data
+                    assert len(free_blocks(new_image))==struct.unpack_from(
+                        '<I',new_image,INTEGRITY_LBA*B+80)[0]
+                    if replace:
+                        assert new_image[fe+160:fe+168]==split[fe+160:fe+168]
+                        assert 3 in free_blocks(new_image)
+                    assert not list(root.glob('.iso-wcx-edit-*'))
+
                 # Another optical filename sharing the same sector must
                 # prevent reclamation, even though UDF has no such alias.
                 bad=bytearray(raw)

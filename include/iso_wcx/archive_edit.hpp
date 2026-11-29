@@ -10,6 +10,13 @@
 namespace iso_wcx {
 struct EditUnsupported : std::runtime_error { using std::runtime_error::runtime_error; };
 struct EditCancelled : std::runtime_error { EditCancelled():runtime_error("operation cancelled"){} };
+// Internal pre-staging signal: the bounded writable Type-1 allocator
+// found valid file runs, but the optical plan needs additional records.
+// Only the ordinary ISO/UDF metadata coordinator may retry this case.
+struct EditSharedFragmentationRequired : EditUnsupported {
+    EditSharedFragmentationRequired():
+        EditUnsupported("shared payload needs fragmented ISO Level-3 planning"){}
+};
 struct ArchiveChange {
     std::string path; // UTF-8, relative, slash-separated
     std::filesystem::path source; // empty for removal or directory creation
@@ -49,6 +56,9 @@ struct CoordinatedIsoUpdate {
     // Combined with fixed_shared_existing only in a reserved tree
     // remaster for existing fragmented regular files.
     bool type1_fixed_shared_add=false;
+    // The reserved optical tree has capacity for a bounded ShortAD
+    // chain; new shared payloads may use noncontiguous physical runs.
+    bool type1_fragmented_payload=false;
     FixedIsoMetadataReservation* type1_fixed_metadata=nullptr;
     // Only for sequential mirrored-tree mastering: independently
     // expanded, canonical directory/file removals, including roots.

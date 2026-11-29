@@ -2591,10 +2591,11 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(file_blocks) {
             child.runs=volume.allocate_file_data(
                 p.length,(block-fe_header)/8u);
-            if(shared && coordinated->type1_fixed_shared_add)
+            if(shared && coordinated->type1_fixed_shared_add &&
+               !coordinated->type1_fragmented_payload)
                 for(std::size_t i=1;i<child.runs.size();++i)
-                    need(child.runs[i].at==child.runs[i-1].at+child.runs[i-1].recorded,
-                         "fixed shared addition requires contiguous UDF payload");
+                    if(child.runs[i].at!=child.runs[i-1].at+child.runs[i-1].recorded)
+                        throw EditSharedFragmentationRequired();
             record_allocation(file_blocks);
         }
         child.fe.assign(block,0);
@@ -2703,10 +2704,10 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(!embedded) {
             need(header+8u<=block,"UDF replacement FE has no ShortAD slots");
             plan.runs=volume.allocate_file_data(plan.length,(block-header)/8u);
-            if(fixed_existing)
+            if(fixed_existing && !coordinated->type1_fragmented_payload)
                 for(std::size_t i=1;i<plan.runs.size();++i)
-                    need(plan.runs[i].at==plan.runs[i-1].at+plan.runs[i-1].recorded,
-                         "fixed shared replacement needs contiguous free blocks");
+                    if(plan.runs[i].at!=plan.runs[i-1].at+plan.runs[i-1].recorded)
+                        throw EditSharedFragmentationRequired();
             record_allocation(blocks);
         }
         put16(plan.fe,34,static_cast<std::uint16_t>(
@@ -4695,7 +4696,8 @@ void edit_udf(const std::filesystem::path& image,
         owner=std::make_unique<Type1>(image,allow_bridge,bounded_partitioned_bridge);
     } catch(const VatWriteRequired&) {
         need(!coordinated || (!coordinated->type1_fixed_shared_existing &&
-                              !coordinated->type1_fixed_shared_add),
+                              !coordinated->type1_fixed_shared_add &&
+                              !coordinated->type1_fragmented_payload),
              "fixed Type-1 coordination cannot use VAT");
         // The VAT bridge provides the external ISO validator and
         // immutable ranges. Shared-file coordination may only change
@@ -4753,7 +4755,8 @@ void edit_udf(const std::filesystem::path& image,
         const bool fixed_add=coordinated->type1_fixed_shared_add;
         const bool fixed=fixed_existing || fixed_add;
         const bool fixed_tree=fixed_add && coordinated->iso_metadata_blocks!=0;
-        need((coordinated->type1_fixed_metadata!=nullptr)==fixed_tree &&
+        need((!coordinated->type1_fragmented_payload || fixed_tree) &&
+             (coordinated->type1_fixed_metadata!=nullptr)==fixed_tree &&
              (!fixed_tree || (!coordinated->type1_fixed_metadata->first_lba &&
                              coordinated->type1_fixed_metadata->limit_lba<=volume.image_size()/block &&
                              coordinated->iso_metadata_blocks<=32768)),
