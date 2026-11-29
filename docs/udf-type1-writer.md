@@ -1057,3 +1057,26 @@ capacity failure, staged cancellation, logical free-bit contradiction,
 remapping-boundary rejection, and refusal to allocate/unlink while a
 mapped live object exists. New allocation through mapped packets and
 mapped metadata/directory updates remain unsupported.
+
+### Mapped regular-file payload allocation and reclamation
+
+Standalone single-map Sparable volumes can now reclaim uniquely owned
+regular-file FEs and ShortADs in existing active replacement packets.
+Inverse physical-to-logical mapping covers the complete run, never the
+original defective address. Deletion tombstones the FID and clears only
+the proven FE/data ranges before returning logical blocks to the
+bitmap/table and LVID; all original defective sectors, inactive spare
+packets and unrelated active spare bytes remain immutable. New FE and
+directory allocations remain identity-only. New regular-file payloads
+first attempt an identity-only plan; if that complete dry plan fails,
+a second plan may allocate free logical blocks in already validated
+active spare packets. Each ShortAD stops at remapping boundaries;
+physical reservations, dangling deleted FIDs and allocation-map state
+are checked before committing. Mixed ordinary allocation, mapped
+replacement and deletion can share one atomic transaction. Tests cover
+mapped FE/data deletion, cancellation, mixed F5/F7 and replacement,
+fallback creation into active spare space, deletion and reuse on both
+bitmap and table media. Growing an existing file beyond its allocation,
+mapped metadata/directory allocation, in-partition spare pools, multiple
+maps and ISO/UDF Sparable bridges remain outside this profile. No Sparing
+Table entries are changed or newly invented.

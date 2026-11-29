@@ -2580,9 +2580,9 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         check_protected(image.read_bytes())
         # Fail closed when only defective packets are free.
         no_safe=bytearray(raw);set_free(no_safe,[(16,16)])
-        # Valid remapped live object: the writer may replace its
-        # existing data, but still refuses any allocation or unlink
-        # while remapped live objects exist.
+        # Valid remapped live object: replacement and reclamation
+        # must address its active physical spare, not its defective
+        # nominal sector.
         live=bytearray(raw)
         live[560*B:560*B+5]=b'world'
         fe=302*B
@@ -2613,13 +2613,33 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         out=root/f'sparable-remapped-data-replaced-{table_allocator}'
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==replacement.read_bytes()
-        for args in (('delete','hello'),('mkdir','NOALLOC'),
-                     ('add','NEW.BIN',replacement)):
-            run(editor,image,*args,success=False)
-            assert image.read_bytes()==mapped
         replacement.write_bytes(b'Z'*(B+1))
         run(editor,image,'add','hello',replacement,success=False)
         assert image.read_bytes()==mapped
+        replacement.write_bytes(b'REMAPPED MIXED')
+        run(editor,image,'batch','add','hello',replacement,
+            'mkdir','DATA','add','DATA/NEW.BIN',replacement)
+        mixed=image.read_bytes()
+        assert mixed[560*B:560*B+replacement.stat().st_size]==replacement.read_bytes()
+        assert mixed[560*B+replacement.stat().st_size:592*B]==mapped[560*B+replacement.stat().st_size:592*B]
+        out=root/f'sparable-mapped-mixed-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==replacement.read_bytes()
+        assert (out/'DATA'/'NEW.BIN').read_bytes()==replacement.read_bytes()
+        result=run(editor,image,'batchcancelstagedfixed','delete','hello',success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==mixed
+        run(editor,image,'delete','hello')
+        removed=image.read_bytes()
+        assert removed[560*B:561*B]==bytes(B)
+        assert removed[561*B:592*B]==mixed[561*B:592*B]
+        assert removed[316*B:332*B]==mixed[316*B:332*B]
+        assert removed[280*B:282*B]==mixed[280*B:282*B]
+        assert struct.unpack_from('<I',removed,lvid+80)[0]==struct.unpack_from('<I',mixed,lvid+80)[0]+2
+        out=root/f'sparable-mapped-data-deleted-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert not (out/'hello').exists()
+        assert (out/'DATA'/'NEW.BIN').read_bytes()==replacement.read_bytes()
 
         # Embedded file FE itself can be redirected: original logical
         # tag location and all sibling sectors must remain unchanged.
@@ -2646,6 +2666,60 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==replacement.read_bytes()
 
+        # Delete a redirected embedded FE by its logical ICB address.
+        # The original physical FE and neighboring spare bytes are inert.
+        run(editor,image,'delete','hello')
+        removed_fe=image.read_bytes()
+        assert removed_fe[561*B:562*B]==bytes(B)
+        assert removed_fe[560*B:561*B]==embedded_after[560*B:561*B]
+        assert removed_fe[562*B:592*B]==embedded_after[562*B:592*B]
+        assert removed_fe[302*B:303*B]==embedded_after[302*B:303*B]
+        assert removed_fe[316*B:332*B]==embedded_after[316*B:332*B]
+        assert struct.unpack_from('<I',removed_fe,lvid+80)[0]==struct.unpack_from('<I',embedded_after,lvid+80)[0]+1
+        out=root/f'sparable-mapped-fe-deleted-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert not (out/'hello').exists()
+
+        # A regular new FE can fit in ordinary blocks, but the payload
+        # cannot. Reuse a live active spare packet via the logical map.
+        fallback=bytearray(raw)
+        initial=set_free(fallback,[(16,16),(40,2)])
+        image.write_bytes(fallback)
+        body=b'MAPPED PAYLOAD'*700
+        replacement.write_bytes(body)
+        result=run(editor,image,'batchcancelstagedfixed','add','REUSE.BIN',
+                   replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==fallback
+        run(editor,image,'add','REUSE.BIN',replacement)
+        reused=image.read_bytes()
+        count=(len(body)+B-1)//B
+        assert reused[560*B:560*B+len(body)]==body
+        assert reused[560*B+len(body):(560+count)*B]==bytes(count*B-len(body))
+        assert reused[(560+count)*B:592*B]==fallback[(560+count)*B:592*B]
+        assert reused[316*B:332*B]==fallback[316*B:332*B]
+        assert reused[280*B:282*B]==fallback[280*B:282*B]
+        assert struct.unpack_from('<I',reused,lvid+80)[0]==len(initial)-count-1
+        # The new FE lives at a nonredirected sector; its ShortAD
+        # records the logical packet address, not physical sector 560.
+        child=(PARTITION+40)*B
+        assert struct.unpack_from('<H',reused,child)[0]==261
+        assert struct.unpack_from('<II',reused,child+176)==(len(body),16)
+        out=root/f'sparable-fallback-created-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'REUSE.BIN').read_bytes()==body
+        assert (out/'hello').read_bytes()==b'world'
+        run(editor,image,'delete','REUSE.BIN')
+        freed=image.read_bytes()
+        assert freed[560*B:(560+count)*B]==bytes(count*B)
+        assert freed[(560+count)*B:592*B]==fallback[(560+count)*B:592*B]
+        assert struct.unpack_from('<I',freed,lvid+80)[0]==len(initial)
+        run(editor,image,'add','AGAIN.BIN',replacement)
+        out=root/f'sparable-fallback-reused-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'AGAIN.BIN').read_bytes()==body
+        assert image.read_bytes()[316*B:332*B]==fallback[316*B:332*B]
+
         # Reject a logical AD crossing the end of a redirected packet
         # instead of extending a physical write past its spare pool.
         crossing=bytearray(live)
@@ -2668,7 +2742,7 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         inside=bytearray(raw)
         for loc in (280,281):
             p32(inside,loc*B+60,320);update_tag(inside,loc*B,72,loc)
-        for bad in (no_safe,live,bad_crc,disagreement,alias,inside):
+        for bad in (no_safe,bad_crc,disagreement,alias,inside):
             image.write_bytes(bad)
             run(editor,image,'add','REFUSED.BIN',replacement,success=False)
             assert image.read_bytes()==bad

@@ -660,15 +660,6 @@ public:
     [[nodiscard]] bool bounded_partitioned_bridge() const noexcept {
         return bounded_partitioned_bridge_;
     }
-    void restrict_sparing_changes(const std::vector<ArchiveChange>& changes) const {
-        if(!sparing_has_live_objects_)return;
-        // Allocation/reclaim of mapped live objects is a later profile.
-        // Do not route a mixed batch into the ordinary identity allocator.
-        for(const auto& change:changes)
-            need(!change.remove && !change.directory &&
-                 files_.count(edit_path(change.path)),
-                 "UDF Sparable Partition mapped live objects permit only existing-file replacement");
-    }
     void authorize_sparing_replacement(const File& target,std::uint64_t length) {
         if(!sparing_packet_)return;
         if(sparing_logical({target.fe.at,block})) {
@@ -856,51 +847,75 @@ public:
              blocks_needed<=u32(integrity_->bytes,80),
              "UDF large file exceeds available partition blocks");
         using Candidate=std::pair<std::uint32_t,std::uint32_t>; // count, LBA
-        std::priority_queue<Candidate,std::vector<Candidate>,
-                            std::greater<Candidate>> best;
         const auto& bitmap=*bitmap_;
-        for(std::uint32_t at=allocation_start_;at<bitmap.bits;) {
-            if(!allocatable_block(at)) {++at;continue;}
-            const auto start=at;
-            do {++at;} while(at<bitmap.bits && allocatable_block(at));
-            const Candidate candidate{at-start,start};
-            if(best.size()<ad_limit) best.push(candidate);
-            else if(candidate.first>best.top().first) {
-                best.pop();best.push(candidate);
+        const auto plan_runs=[&](bool include_mapped) {
+            std::priority_queue<Candidate,std::vector<Candidate>,
+                                std::greater<Candidate>> best;
+            const auto available_block=[&](std::uint32_t logical) {
+                if(allocatable_block(logical))return true;
+                if(!include_mapped || !sparing_redirected(logical,1) ||
+                   !bitmap_free(bitmap,logical))return false;
+                const auto at=physical(logical,1,true);
+                return !deleted_icbs_.count(at) && !overlaps_external(at,block);
+            };
+            for(std::uint32_t at=allocation_start_;at<bitmap.bits;) {
+                if(!available_block(at)) {++at;continue;}
+                const auto start=at;
+                const bool mapped=sparing_redirected(start,1);
+                const auto packet_end=mapped?
+                    std::uint64_t(start/sparing_packet_+1)*sparing_packet_:
+                    std::uint64_t(bitmap.bits);
+                // Every selected ShortAD must fit one physical run.
+                // Never join identity sectors to redirected sectors, or
+                // span two different remapped packets, even if adjacent.
+                do {++at;} while(at<bitmap.bits && at<packet_end &&
+                                  sparing_redirected(at,1)==mapped &&
+                                  available_block(at));
+                const Candidate candidate{at-start,start};
+                if(best.size()<ad_limit)best.push(candidate);
+                else if(candidate.first>best.top().first) {
+                    best.pop();best.push(candidate);
+                }
             }
-        }
-        std::vector<Candidate> available;
-        available.reserve(best.size());
-        while(!best.empty()) {available.push_back(best.top());best.pop();}
-        std::sort(available.begin(),available.end(),
-                  [](const Candidate& a,const Candidate& b) {
-                      return a.first>b.first ||
-                             (a.first==b.first && a.second<b.second);
-                  });
-        std::vector<DataRun> planned;
-        std::uint64_t remaining_blocks=blocks_needed,remaining_bytes=length;
-        for(const auto& [free_blocks,free_lba]:available) {
-            std::uint32_t used=0;
-            while(remaining_blocks && used<free_blocks) {
-                need(planned.size()<ad_limit,
-                     "UDF fragmented file exceeds FE ShortAD capacity");
-                const auto count=static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(
-                        {remaining_blocks,free_blocks-used,max_extent_blocks}));
-                const auto bytes=std::min(remaining_bytes,
-                                          std::uint64_t(count)*block);
-                need(count>0 && bytes>0 && bytes<=0x3fffffffull,
-                     "invalid UDF ShortAD file run");
-                const auto logical=free_lba+used;
-                planned.push_back({physical(logical),bytes,logical,count});
-                remaining_blocks-=count;
-                remaining_bytes-=bytes;
-                used+=count;
+            std::vector<Candidate> available;
+            available.reserve(best.size());
+            while(!best.empty()) {available.push_back(best.top());best.pop();}
+            std::sort(available.begin(),available.end(),
+                      [](const Candidate& a,const Candidate& b) {
+                          return a.first>b.first ||
+                                 (a.first==b.first && a.second<b.second);
+                      });
+            std::vector<DataRun> planned;
+            std::uint64_t remaining_blocks=blocks_needed,remaining_bytes=length;
+            for(const auto& [free_blocks,free_lba]:available) {
+                std::uint32_t used=0;
+                while(remaining_blocks && used<free_blocks) {
+                    if(planned.size()>=ad_limit)return std::vector<DataRun>{};
+                    const auto count=static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(
+                            {remaining_blocks,free_blocks-used,max_extent_blocks}));
+                    const auto bytes=std::min(remaining_bytes,
+                                              std::uint64_t(count)*block);
+                    need(count>0 && bytes>0 && bytes<=0x3fffffffull,
+                         "invalid UDF ShortAD file run");
+                    const auto logical=free_lba+used;
+                    planned.push_back({physical(logical,count,include_mapped),
+                                       bytes,logical,count});
+                    remaining_blocks-=count;
+                    remaining_bytes-=bytes;
+                    used+=count;
+                }
+                if(!remaining_blocks)break;
             }
-            if(!remaining_blocks)break;
-        }
-        need(remaining_blocks==0 && remaining_bytes==0,
-             external_blocks_.empty()?
+            if(remaining_blocks || remaining_bytes)return std::vector<DataRun>{};
+            return planned;
+        };
+        // Preserve the established identity-only allocation preference.
+        // Only a complete, unsuccessful dry plan may fall back to
+        // existing active spare packets for regular-file payloads.
+        auto planned=plan_runs(false);
+        if(planned.empty() && sparing_packet_)planned=plan_runs(true);
+        need(!planned.empty(),external_blocks_.empty()?
              "UDF file cannot fit in the free bitmap/ShortAD slots":
              "UDF Bridge fragmented file cannot fit outside immutable ISO/boot extents");
         for(const auto& run:planned) {
@@ -909,10 +924,18 @@ public:
                 need(!intersects(target,occupied.range),
                      "UDF bitmap disagrees with an occupied run");
         }
-        for(const auto& run:planned) {
-            for(std::uint32_t i=0;i<run.blocks;++i)
-                bitmap_reserve(*bitmap_,run.logical+i);
-            reserved_.push_back({{run.at,std::uint64_t(run.blocks)*block},0});
+        for(std::size_t i=0;i<planned.size();++i) {
+            const auto& run=planned[i];
+            const Location target{run.at,std::uint64_t(run.blocks)*block};
+            for(std::size_t j=0;j<i;++j)
+                need(!intersects(target,{planned[j].at,
+                         std::uint64_t(planned[j].blocks)*block}),
+                     "UDF planned file allocations overlap");
+            if(sparing_logical(target))
+                sparing_authorized_writes_.push_back(target);
+            for(std::uint32_t j=0;j<run.blocks;++j)
+                bitmap_reserve(*bitmap_,run.logical+j);
+            reserved_.push_back({target,0});
         }
         return planned;
     }
@@ -976,8 +999,8 @@ public:
             const auto& range=reclaimed[i];
             need(range.bytes && range.bytes%block==0,
                  "UDF reclaim has non-sector-aligned extent");
-            const auto first=logical_of(range.at);
             const auto count=range.bytes/block;
+            const auto first=logical_of(range.at,count);
             need(count<=partition_blocks_-first,
                  "UDF reclaim exceeds partition");
             for(std::size_t j=0;j<i;++j)
@@ -1005,7 +1028,13 @@ public:
         // ownership of the FE above, but release only its former data.
         if(keep_fe)reclaimed.erase(reclaimed.begin());
         for(const auto& range:reclaimed) {
-            const auto first=logical_of(range.at);
+            const auto first=logical_of(range.at,range.bytes/block);
+            // The complete reclamation set has passed the physical
+            // ownership and logical free-bit proofs above. Authorize
+            // zeroing exactly these live spare sectors, never the
+            // nominal defective sectors or adjacent spare contents.
+            if(sparing_logical(range))
+                sparing_authorized_writes_.push_back(range);
             for(std::uint64_t j=0;j<range.bytes/block;++j) {
                 const auto logical=first+static_cast<std::uint32_t>(j);
                 bitmap_->bytes[24u+logical/8u] |=
@@ -1122,13 +1151,22 @@ public:
     [[nodiscard]] std::uint64_t absolute(std::uint32_t logical) const {
         return physical(logical);
     }
-    [[nodiscard]] std::uint32_t logical_of(std::uint64_t at) const {
+    [[nodiscard]] std::uint32_t logical_of(std::uint64_t at,
+                                         std::uint64_t count=1) const {
+        need(count && count<=partition_blocks_,
+             "UDF inverse mapping has invalid sector count");
+        if(const auto mapped=sparing_logical({at,count*block}))
+            return *mapped;
         need(at>=std::uint64_t(partition_)*block &&
              (at-std::uint64_t(partition_)*block)%block==0 &&
              (at-std::uint64_t(partition_)*block)/block<partition_blocks_,
-             "UDF object not in Type-1 partition");
-        return static_cast<std::uint32_t>(
+             "UDF object not in physical or mapped partition");
+        const auto logical=static_cast<std::uint32_t>(
             (at-std::uint64_t(partition_)*block)/block);
+        need(count<=partition_blocks_-logical &&
+             !sparing_redirected(logical,count),
+             "UDF inverse mapping crosses partition or redirected original packet");
+        return logical;
     }
     // Read-only mastering: only newly appended sectors are allocatable.
     // The virtual bitmap is never serialized into a read-only partition.
@@ -1402,16 +1440,16 @@ private:
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
     std::vector<Interval> reserved_;
-    // Active remapping is supported only for existing regular-file
-    // FE/ShortAD objects entirely contained in one physical packet.
-    // New allocation still excludes every redirected logical packet.
+    // Active remapping is supported for regular-file FE/ShortAD
+    // objects wholly inside one replacement packet. New regular-file
+    // payload allocation can use active spare sectors as a fallback;
+    // new FEs and directory metadata remain identity-only.
     std::uint32_t sparing_packet_=0;
     std::set<std::uint32_t> sparing_defects_;
     std::map<std::uint32_t,std::uint32_t> sparing_redirects_;
     std::map<std::uint64_t,std::uint32_t> sparing_active_;
     std::vector<Location> sparing_immutable_;
     std::vector<Location> sparing_authorized_writes_;
-    bool sparing_has_live_objects_=false;
 
     // Inverse mapping only for an exact, aligned, bounded active
     // spare range; inactive spare packets never name UDF objects.
@@ -1618,7 +1656,6 @@ private:
             need(u32(fe.bytes,12)==lba &&
                  16u+u16(fe.bytes,10)>=fe.ad_offset+fe.ads,
                  "UDF Sparable Partition remapped file lacks valid logical tag/AD CRC coverage");
-            sparing_has_live_objects_=true;
         }
         return fe;
     }
@@ -2688,6 +2725,9 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             }
             validate_udf_existing_change(volume,change,mastering!=nullptr ||
                                          fixed_shared,shared);
+            if(!change.remove && !mastering && !fixed_shared)
+                volume.authorize_sparing_replacement(volume.files().at(key),
+                                          std::filesystem::file_size(change.source));
             existing_changes.push_back(change);
             continue;
         }
@@ -3352,7 +3392,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         // A mastered ROM intentionally has no persistent free-space map.
         // Its deletion is checked by namespace and data verification below.
         if(!mastering)for(const auto& region:deleted_regions) {
-            const auto start=strict.logical_of(region.at);
+            const auto start=strict.logical_of(region.at,region.bytes/block);
             for(std::uint64_t i=0;i<region.bytes/block;++i)
                 need(strict.is_free(start+static_cast<std::uint32_t>(i)),
                      "UDF reclaimed sector remains allocated after staging");
@@ -5011,7 +5051,6 @@ void edit_udf(const std::filesystem::path& image,
          "ISO/UDF Bridge metadata writes need protected ISO ranges");
     volume.protect_external_ranges(protected_ranges);
     need(!changes.empty(),"no UDF changes");
-    volume.restrict_sparing_changes(changes);
     if(coordinated) {
         const bool fixed_existing=coordinated->type1_fixed_shared_existing;
         const bool fixed_add=coordinated->type1_fixed_shared_add;
