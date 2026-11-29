@@ -1031,5 +1031,29 @@ fragmented allocation around a real redirect, verify F5/F7/Delete and
 replacement, cancellation, refusal when only defective packets are free,
 and invalid or disagreeing tables, overlapping spare pools and live
 redirected files. No Sparing Table or packet remapping is changed.
-Objects stored in redirected packets, in-partition spare pools, multiple
+Existing regular files stored in redirected packets use the restricted
+replacement profile described below. In-partition spare pools, multiple
 maps, ISO/UDF Sparable bridges and metadata partitions remain read-only.
+
+### Existing regular files in active Sparable packets
+
+The bounded standalone Sparable profile additionally resolves regular
+file FEs and individual ShortADs lying wholly within one validated
+active replacement packet. Metadata, directory extents and ShortADs
+crossing a remapping boundary are still rejected. The inverse mapping
+of a live spare extent must be fully allocated in the logical bitmap
+or table; overlapping live physical objects (including an FE's own
+ShortAD) are rejected. A mapped file's FE must have its original logical
+tag location and CRC-covered allocation descriptors. If any mapped live
+objects exist, only existing-file replacements are allowed, within the
+old allocated capacity. The writer preserves the same logical FID/ADs,
+allocation map and LVID. The exact selected FE and payload write spans
+are subtracted from the byte-exact spare-pool guard; every other byte
+of the tables, defective packets, active and unused spare packets stays
+unchanged. The staged image is independently strictly parsed and the
+replacement read back before commit. Tests exercise both bitmap and
+table, redirected external ShortAD and embedded FE replacements,
+capacity failure, staged cancellation, logical free-bit contradiction,
+remapping-boundary rejection, and refusal to allocate/unlink while a
+mapped live object exists. New allocation through mapped packets and
+mapped metadata/directory updates remain unsupported.

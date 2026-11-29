@@ -2580,8 +2580,9 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         check_protected(image.read_bytes())
         # Fail closed when only defective packets are free.
         no_safe=bytearray(raw);set_free(no_safe,[(16,16)])
-        # Valid remapped live object: independent reader follows it,
-        # but this first writer profile deliberately refuses it.
+        # Valid remapped live object: the writer may replace its
+        # existing data, but still refuses any allocation or unlink
+        # while remapped live objects exist.
         live=bytearray(raw)
         live[560*B:560*B+5]=b'world'
         fe=302*B
@@ -2593,6 +2594,71 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         out=root/f'sparable-live-redirect-{table_allocator}'
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==b'world'
+        replacement.write_bytes(b'REMAPPED SHORTAD')
+        result=run(editor,image,'batchcancelstagedfixed','add','hello',
+                   replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==live
+        run(editor,image,'add','hello',replacement)
+        mapped=image.read_bytes()
+        assert len(mapped)==len(live)
+        assert mapped[560*B:560*B+replacement.stat().st_size]==replacement.read_bytes()
+        assert mapped[560*B+replacement.stat().st_size:592*B]==live[560*B+replacement.stat().st_size:592*B]
+        assert mapped[316*B:332*B]==live[316*B:332*B]
+        assert mapped[280*B:282*B]==live[280*B:282*B]
+        assert mapped[bm:bm+B]==live[bm:bm+B]
+        assert mapped[lvid:lvid+B]==live[lvid:lvid+B]
+        assert struct.unpack_from('<I',mapped,fe+180)[0]==16
+        assert struct.unpack_from('<I',mapped,fe+176)[0]==replacement.stat().st_size
+        out=root/f'sparable-remapped-data-replaced-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==replacement.read_bytes()
+        for args in (('delete','hello'),('mkdir','NOALLOC'),
+                     ('add','NEW.BIN',replacement)):
+            run(editor,image,*args,success=False)
+            assert image.read_bytes()==mapped
+        replacement.write_bytes(b'Z'*(B+1))
+        run(editor,image,'add','hello',replacement,success=False)
+        assert image.read_bytes()==mapped
+
+        # Embedded file FE itself can be redirected: original logical
+        # tag location and all sibling sectors must remain unchanged.
+        embedded=bytearray(raw)
+        embedded[561*B:562*B]=raw[302*B:303*B]
+        update_tag(embedded,561*B,181,17)
+        root_fid=301*B+176
+        p32(embedded,root_fid+24,17)
+        update_tag(embedded,root_fid,44,1)
+        update_tag(embedded,301*B,220,1)
+        set_free(embedded,[(16,1),(18,22),(48,8),(64,8)])
+        image.write_bytes(embedded)
+        replacement.write_bytes(b'REMAPPED EMBEDDED FE')
+        run(editor,image,'add','hello',replacement)
+        embedded_after=image.read_bytes()
+        assert embedded_after[561*B+176:561*B+176+replacement.stat().st_size]==replacement.read_bytes()
+        assert struct.unpack_from('<I',embedded_after,561*B+12)[0]==17
+        assert embedded_after[560*B:561*B]==embedded[560*B:561*B]
+        assert embedded_after[562*B:592*B]==embedded[562*B:592*B]
+        assert embedded_after[302*B:303*B]==embedded[302*B:303*B]
+        assert embedded_after[316*B:332*B]==embedded[316*B:332*B]
+        assert embedded_after[bm:bm+B]==embedded[bm:bm+B]
+        out=root/f'sparable-remapped-fe-replaced-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==replacement.read_bytes()
+
+        # Reject a logical AD crossing the end of a redirected packet
+        # instead of extending a physical write past its spare pool.
+        crossing=bytearray(live)
+        p64(crossing,fe+56,B+1);p64(crossing,fe+64,2)
+        p32(crossing,fe+176,B+1);p32(crossing,fe+180,31)
+        update_tag(crossing,fe,184,2)
+        set_free(crossing,[(16,15),(33,7),(48,8),(64,8)])
+        contradictory=bytearray(live)
+        set_free(contradictory,[(16,24),(48,8),(64,8)])
+        for bad in (crossing,contradictory):
+            image.write_bytes(bad)
+            run(editor,image,'add','hello',replacement,success=False)
+            assert image.read_bytes()==bad
         bad_crc=bytearray(raw);bad_crc[281*B+8]^=1
         disagreement=bytearray(raw);p32(disagreement,281*B+52,8)
         update_tag(disagreement,281*B,72,281)

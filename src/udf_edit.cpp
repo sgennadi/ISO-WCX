@@ -576,18 +576,43 @@ public:
         // allocator and the before/after layout protection checks.
         reserved_.push_back({{fsd_start,fsd_blocks*block},0});
         walk(u32(fsd,404),u16(fsd,408),"",0);
-        // Sparing table copies and every old/replacement packet are
-        // immutable in this restricted profile. In particular, the
-        // absolute LVID sequence must not alias any of them.
-        if(sparable)for(const auto& occupied:reserved_) {
-            const auto& target=occupied.range;
-            const auto found=std::lower_bound(sparing_immutable_.begin(),
-                sparing_immutable_.end(),target.at,
-                [](const Location& range,std::uint64_t at) {
-                    return range.at+range.bytes<=at;
-                });
-            need(found==sparing_immutable_.end() || !intersects(*found,target),
-                 "UDF Sparable Partition overlaps a live descriptor or file");
+        // Absolute metadata cannot reside inside any sparing resource.
+        // The only exception is a regular file's independently mapped
+        // FE or data run, wholly inside its active spare packet.
+        if(sparable) {
+            std::set<std::uint64_t> regular_owners;
+            for(const auto& [key,file]:files_) {
+                (void)key;regular_owners.insert(file.fe.at);
+            }
+            std::vector<std::pair<Location,bool>> ordered;
+            ordered.reserve(reserved_.size());
+            for(const auto& occupied:reserved_) {
+                const auto& target=occupied.range;
+                const bool mapped=sparing_logical(target).has_value();
+                const auto found=std::lower_bound(sparing_immutable_.begin(),
+                    sparing_immutable_.end(),target.at,
+                    [](const Location& range,std::uint64_t at) {
+                        return range.at+range.bytes<=at;
+                    });
+                need(found==sparing_immutable_.end() || !intersects(*found,target) ||
+                     (mapped && regular_owners.count(occupied.owner)),
+                     "UDF Sparable Partition overlaps a live descriptor or file");
+                ordered.emplace_back(target,mapped);
+            }
+            // Even an FE's own ShortAD must not alias that FE or
+            // another live allocation in the mapped physical packet.
+            std::sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b) {
+                return a.first.at<b.first.at;
+            });
+            std::uint64_t prior_end=0,prior_mapped_end=0;
+            for(const auto& [range,mapped]:ordered) {
+                need(range.at>=prior_mapped_end &&
+                     (!mapped || range.at>=prior_end),
+                     "UDF Sparable Partition remapped live allocations overlap");
+                const auto end=range.at+range.bytes;
+                prior_end=std::max(prior_end,end);
+                if(mapped)prior_mapped_end=std::max(prior_mapped_end,end);
+            }
         }
         if(bitmap_) {
             std::uint64_t free_bits=0;
@@ -601,9 +626,10 @@ public:
             for(const auto& occupied:reserved_) {
                 const auto first=occupied.range.at;
                 const auto last=first+occupied.range.bytes;
-                if(first>=std::uint64_t(partition_)*block &&
-                   last<=(std::uint64_t(partition_)+partition_blocks_)*block) {
-                    const auto logical=static_cast<std::uint32_t>(
+                const auto mapped=sparing_logical(occupied.range);
+                if(mapped || (first>=std::uint64_t(partition_)*block &&
+                   last<=(std::uint64_t(partition_)+partition_blocks_)*block)) {
+                    const auto logical=mapped?*mapped:static_cast<std::uint32_t>(
                         (first-std::uint64_t(partition_)*block)/block);
                     const auto count=(occupied.range.bytes+block-1)/block;
                     for(std::uint64_t i=0;i<count;++i)
@@ -634,15 +660,60 @@ public:
     [[nodiscard]] bool bounded_partitioned_bridge() const noexcept {
         return bounded_partitioned_bridge_;
     }
+    void restrict_sparing_changes(const std::vector<ArchiveChange>& changes) const {
+        if(!sparing_has_live_objects_)return;
+        // Allocation/reclaim of mapped live objects is a later profile.
+        // Do not route a mixed batch into the ordinary identity allocator.
+        for(const auto& change:changes)
+            need(!change.remove && !change.directory &&
+                 files_.count(edit_path(change.path)),
+                 "UDF Sparable Partition mapped live objects permit only existing-file replacement");
+    }
+    void authorize_sparing_replacement(const File& target,std::uint64_t length) {
+        if(!sparing_packet_)return;
+        if(sparing_logical({target.fe.at,block})) {
+            need(!deleted_icbs_.count(target.fe.at),
+                 "UDF Sparable Partition mapped FE has a dangling deleted FID");
+            sparing_authorized_writes_.push_back({target.fe.at,block});
+        }
+        auto left=length;
+        for(std::size_t i=0;i<target.fe.runs.size() && left;++i) {
+            const auto& run=target.fe.runs[i];
+            const auto allocated=std::uint64_t(run.blocks)*block;
+            const auto count=std::min(left,i+1==target.fe.runs.size()?
+                                     allocated:run.recorded);
+            if(sparing_logical({run.at,allocated}))
+                sparing_authorized_writes_.push_back({run.at,count});
+            left-=count;
+        }
+    }
     void verify_sparing_stage(const std::filesystem::path& original,
                               const std::filesystem::path& staged,
                               const EditProgress& progress) const {
         if(!sparing_packet_)return;
         OpticalEditGuard guard(size_);
-        for(const auto& range:sparing_immutable_)
-            guard.protect(range.at,range.bytes);
+        auto allowed=sparing_authorized_writes_;
+        std::sort(allowed.begin(),allowed.end(),[](const Location& a,const Location& b) {
+            return a.at<b.at;
+        });
+        std::size_t next=0;
+        for(const auto& range:sparing_immutable_) {
+            auto cursor=range.at;
+            const auto end=range.at+range.bytes;
+            while(next<allowed.size() && allowed[next].at<end) {
+                const auto& write=allowed[next++];
+                need(write.at>=cursor && write.bytes &&
+                     write.bytes<=end-write.at,
+                     "UDF Sparable Partition has overlapping/out-of-range authorized writes");
+                guard.protect(cursor,write.at-cursor);
+                cursor=write.at+write.bytes;
+            }
+            guard.protect(cursor,end-cursor);
+        }
+        need(next==allowed.size(),"UDF Sparable Partition write outside active spare resource");
         guard.verify(original,staged,progress);
     }
+    [[nodiscard]] bool has_sparing() const noexcept {return sparing_packet_!=0;}
     [[nodiscard]] bool has_bitmap() const noexcept {
         return bitmap_.has_value() && !table_.has_value();
     }
@@ -1331,11 +1402,30 @@ private:
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
     std::vector<Interval> reserved_;
-    // First writable Sparable profile: do not translate live objects
-    // or allocate redirected packets. Preserve every sparing resource.
+    // Active remapping is supported only for existing regular-file
+    // FE/ShortAD objects entirely contained in one physical packet.
+    // New allocation still excludes every redirected logical packet.
     std::uint32_t sparing_packet_=0;
     std::set<std::uint32_t> sparing_defects_;
+    std::map<std::uint32_t,std::uint32_t> sparing_redirects_;
+    std::map<std::uint64_t,std::uint32_t> sparing_active_;
     std::vector<Location> sparing_immutable_;
+    std::vector<Location> sparing_authorized_writes_;
+    bool sparing_has_live_objects_=false;
+
+    // Inverse mapping only for an exact, aligned, bounded active
+    // spare range; inactive spare packets never name UDF objects.
+    std::optional<std::uint32_t> sparing_logical(Location range) const {
+        if(!sparing_packet_ || !range.bytes || range.at%block ||
+           range.bytes%block)return {};
+        auto it=sparing_active_.upper_bound(range.at);
+        if(it==sparing_active_.begin())return {};
+        --it;
+        const auto delta=range.at-it->first;
+        const auto packet_bytes=std::uint64_t(sparing_packet_)*block;
+        if(delta>=packet_bytes || range.bytes>packet_bytes-delta)return {};
+        return it->second+static_cast<std::uint32_t>(delta/block);
+    }
 
     bool sparing_redirected(std::uint32_t logical,std::uint64_t count) const {
         if(!sparing_packet_ || !count)return false;
@@ -1402,6 +1492,9 @@ private:
                      sparing_packet_<=partition_blocks_-old &&
                      sparing_defects_.insert(old).second,
                      "UDF Sparable Partition invalid or duplicate redirected packet");
+                need(sparing_redirects_.emplace(old,spare).second &&
+                     sparing_active_.emplace(std::uint64_t(spare)*block,old).second,
+                     "UDF Sparable Partition duplicate active mapping");
                 remember(std::uint64_t(partition_)+old,sparing_packet_);
             }
         }
@@ -1440,17 +1533,25 @@ private:
         need(bool(file_),"UDF image read failed");
         return result;
     }
-    std::uint64_t physical(std::uint32_t logical,std::uint64_t count=1) const {
+    std::uint64_t physical(std::uint32_t logical,std::uint64_t count=1,
+                           bool allow_mapped_file=false) const {
         need(logical<partition_blocks_ && count && count<=partition_blocks_-logical,
              "UDF extent outside partition");
-        need(!sparing_redirected(logical,count),
-             "UDF Sparable Partition live extent crosses a redirected packet; "
-             "mapped-object writing is not yet supported");
+        if(sparing_redirected(logical,count)) {
+            need(allow_mapped_file,
+                 "UDF Sparable Partition remapped metadata is not writable");
+            const auto start=logical/sparing_packet_*sparing_packet_;
+            const auto it=sparing_redirects_.find(start);
+            need(it!=sparing_redirects_.end() &&
+                 count<=sparing_packet_-(logical-start),
+                 "UDF Sparable Partition ShortAD crosses a remapping boundary");
+            return (std::uint64_t(it->second)+(logical-start))*block;
+        }
         return (std::uint64_t(partition_)+logical)*block;
     }
     Fe parse_fe(std::uint32_t lba,std::uint16_t map) {
         need(map==0,"UDF nonphysical map index is read-only");
-        const auto offset=physical(lba);
+        const auto offset=physical(lba,1,true);
         Fe fe;fe.at=offset;fe.bytes=read(offset,block);
         const auto type=u16(fe.bytes,0);
         need(type==261||type==266,"unsupported UDF file entry descriptor");
@@ -1458,6 +1559,8 @@ private:
         fe.type=fe.bytes[27];
         need(fe.type==4 || fe.type==5,
              "UDF special files/symlinks are not writable");
+        need(!sparing_logical({offset,block}) || fe.type==5,
+             "UDF Sparable Partition remapped directory FE is not writable");
         fe.storage=u16(fe.bytes,34)&7u;
         need(fe.storage==0 || fe.storage==3,
              "UDF LongAD/extended allocation is read-only");
@@ -1486,7 +1589,7 @@ private:
                 need(lba_data<partition_blocks_ &&
                      sectors<=partition_blocks_-lba_data,
                      "UDF ShortAD data outside partition");
-                const auto at=physical(lba_data,sectors);
+                const auto at=physical(lba_data,sectors,fe.type==5);
                 need(sectors*block<=size_-at,
                      "UDF ShortAD extent exceeds image");
                 const Location candidate{at,sectors*block};
@@ -1507,6 +1610,15 @@ private:
             fe.data_at=fe.runs.front().at;
             need(fe.type!=4 || fe.runs.size()==1,
                  "multi-extent UDF directories are not yet writable");
+        }
+        if(sparing_logical({fe.at,block}) ||
+           std::any_of(fe.runs.begin(),fe.runs.end(),[&](const DataRun& run) {
+               return sparing_logical({run.at,std::uint64_t(run.blocks)*block}).has_value();
+           })) {
+            need(u32(fe.bytes,12)==lba &&
+                 16u+u16(fe.bytes,10)>=fe.ad_offset+fe.ads,
+                 "UDF Sparable Partition remapped file lacks valid logical tag/AD CRC coverage");
+            sparing_has_live_objects_=true;
         }
         return fe;
     }
@@ -1568,7 +1680,7 @@ private:
             if(n && (characteristics&0x04u) &&
                u32(data,p+20)!=0 && child_map==0 &&
                child_lba<partition_blocks_)
-                deleted_icbs_.insert(physical(child_lba));
+                deleted_icbs_.insert(physical(child_lba,1,true));
             if(n && !(characteristics&0x0cu)) {
                 const auto filename=name(data,p+38+impl,n);
                 const auto path=prefix.empty()?filename:prefix+"/"+filename;
@@ -4899,6 +5011,7 @@ void edit_udf(const std::filesystem::path& image,
          "ISO/UDF Bridge metadata writes need protected ISO ranges");
     volume.protect_external_ranges(protected_ranges);
     need(!changes.empty(),"no UDF changes");
+    volume.restrict_sparing_changes(changes);
     if(coordinated) {
         const bool fixed_existing=coordinated->type1_fixed_shared_existing;
         const bool fixed_add=coordinated->type1_fixed_shared_add;
@@ -5017,6 +5130,9 @@ void edit_udf(const std::filesystem::path& image,
         const auto name=edit_path(change.path);
         need(distinct.insert(name).second,"duplicate UDF change path");
         validate_udf_existing_change(volume,change);
+        if(!change.remove)
+            volume.authorize_sparing_replacement(volume.files().at(name),
+                                      std::filesystem::file_size(change.source));
     }
 
     EditTransaction tx(image);
@@ -5072,6 +5188,13 @@ void edit_udf(const std::filesystem::path& image,
     out.close();
 
     {
+        // The bounded standalone replacement path must retain strict
+        // allocation/map consistency as well as independent file readback.
+        // Reparse the writable Sparable profile without any write permissions.
+        if(volume.has_sparing()) {
+            Type1 strict(tx.output,allow_bridge,bounded_partitioned_bridge);
+            strict.close();
+        }
         const Disc checked(tx.output);
         need(checked.format()=="UDF","staged UDF metadata did not validate");
         std::map<std::string,std::size_t> by_path;
