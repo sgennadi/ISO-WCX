@@ -274,9 +274,10 @@ public:
             if(tag==6) {need(lvd.empty(),"multiple UDF logical volumes unsupported");lvd=b;}
             if(tag==8) break;
         }
-        // Identify recognized Type-2 maps before falling back to the
-        // generic Type-1 rejection. This is a read-only diagnostic, not
-        // permission to write through virtual or remapped logical LBAs.
+        // Identify recognized Type-2 maps before generic rejection.
+        // A separate bounded sparable profile below authorizes only
+        // identity-mapped live objects; virtual LBAs never use Type1.
+        bool sparable=false;
         if(!lvd.empty()) {
             const auto bytes=u32(lvd,264), count=u32(lvd,268);
             if(bytes<=lvd.size()-440 && count<=64) {
@@ -292,9 +293,12 @@ public:
                         if(identifier.substr(0,22)=="*UDF Virtual Partition")
                             throw VatWriteRequired("UDF VAT virtual partition requires a validated "
                                 "standalone sequential append transaction");
-                        if(identifier=="*UDF Sparable Partition")
-                            throw EditUnsupported("UDF Sparable Partition is read-only; "
-                                "packet-aware allocator not yet supported");
+                        if(identifier=="*UDF Sparable Partition") {
+                            need(count==1 && bytes==64 && at==440 &&
+                                 !allow_bridge && !bounded_partitioned_bridge,
+                                 "UDF Sparable Partition needs a standalone single-map profile");
+                            sparable=true;
+                        }
                         if(identifier=="*UDF Metadata Partition")
                             throw EditUnsupported("UDF Metadata Partition is read-only; "
                                 "metadata/mirror allocator not yet supported");
@@ -304,10 +308,12 @@ public:
             }
         }
         need(!pd.empty() && !lvd.empty() && u32(lvd,212)==block &&
-             u32(lvd,264)==6 && u32(lvd,268)==1 &&
-             lvd[440]==1 && lvd[441]==6 &&
-             u16(lvd,444)==u16(pd,22),
-             "only single physical UDF Type-1 partition maps are writable");
+             u32(lvd,268)==1 &&
+             (sparable?(u32(lvd,264)==64 && lvd[440]==2 && lvd[441]==64 &&
+                        u16(lvd,476)==1 && u16(lvd,478)==u16(pd,22)):
+                       (u32(lvd,264)==6 && lvd[440]==1 && lvd[441]==6 &&
+                        u16(lvd,444)==u16(pd,22))),
+             "only single physical or validated UDF Sparable Partition maps are writable");
         partition_=u32(pd,188);
         partition_blocks_=u32(pd,192);
         partition_access_type_=u32(pd,184);
@@ -329,6 +335,14 @@ public:
             (std::uint64_t(bitmap_length)+block-1u)/block*block;
         const auto conflicting_allocators=
             u32(pd,72)!=0 || u32(pd,80)!=0 || u32(pd,88)!=0;
+        if(sparable) {
+            need((partition_access_type_==3 || partition_access_type_==4) &&
+                 (table_length!=0)!=(bitmap_length!=0) &&
+                 !conflicting_allocators &&
+                 16u+u16(lvd,10)>=504u && 16u+u16(pd,10)>=196u,
+                 "UDF Sparable Partition requires a CRC-covered writable map and allocator");
+            init_sparing(lvd,anchor);
+        }
         // Only numeric partition metadata is exposed in an anonymous WCX
         // failure. No paths, filenames, SIDs or image contents.
         allocation_status_=
@@ -353,7 +367,7 @@ public:
                  "unsupported UDF bitmap free-space extent");
             Bitmap bm;
             bm.logical=bitmap_logical;
-            bm.at=physical(bitmap_logical);
+            bm.at=physical(bitmap_logical,bitmap_span/block);
             bm.bytes=read(bm.at,static_cast<std::size_t>(bitmap_span));
             tag_check(bm.bytes,0,264);
             need(u32(bm.bytes,12)==bitmap_logical,
@@ -539,7 +553,7 @@ public:
         need(fsd_logical<partition_blocks_ &&
              fsd_blocks<=partition_blocks_-fsd_logical,
              "UDF file-set sequence exceeds Type-1 partition");
-        const auto fsd_start=physical(fsd_logical);
+        const auto fsd_start=physical(fsd_logical,fsd_blocks);
         const auto fsd=read(fsd_start,block);
         tag_check(fsd,0,256);
         if(fsd_blocks==2) {
@@ -562,6 +576,19 @@ public:
         // allocator and the before/after layout protection checks.
         reserved_.push_back({{fsd_start,fsd_blocks*block},0});
         walk(u32(fsd,404),u16(fsd,408),"",0);
+        // Sparing table copies and every old/replacement packet are
+        // immutable in this restricted profile. In particular, the
+        // absolute LVID sequence must not alias any of them.
+        if(sparable)for(const auto& occupied:reserved_) {
+            const auto& target=occupied.range;
+            const auto found=std::lower_bound(sparing_immutable_.begin(),
+                sparing_immutable_.end(),target.at,
+                [](const Location& range,std::uint64_t at) {
+                    return range.at+range.bytes<=at;
+                });
+            need(found==sparing_immutable_.end() || !intersects(*found,target),
+                 "UDF Sparable Partition overlaps a live descriptor or file");
+        }
         if(bitmap_) {
             std::uint64_t free_bits=0;
             for(std::uint32_t i=0;i<bitmap_->bits;++i)
@@ -606,6 +633,15 @@ public:
     }
     [[nodiscard]] bool bounded_partitioned_bridge() const noexcept {
         return bounded_partitioned_bridge_;
+    }
+    void verify_sparing_stage(const std::filesystem::path& original,
+                              const std::filesystem::path& staged,
+                              const EditProgress& progress) const {
+        if(!sparing_packet_)return;
+        OpticalEditGuard guard(size_);
+        for(const auto& range:sparing_immutable_)
+            guard.protect(range.at,range.bytes);
+        guard.verify(original,staged,progress);
     }
     [[nodiscard]] bool has_bitmap() const noexcept {
         return bitmap_.has_value() && !table_.has_value();
@@ -688,6 +724,7 @@ public:
     [[nodiscard]] bool allocatable_block(std::uint32_t logical) const {
         need(bitmap_.has_value(),"UDF allocator requires bitmap");
         return bitmap_free(*bitmap_,logical) &&
+               !sparing_redirected(logical,1) &&
                !overlaps_external(
                    (std::uint64_t(partition_)+logical)*block,block);
     }
@@ -1294,6 +1331,103 @@ private:
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
     std::vector<Interval> reserved_;
+    // First writable Sparable profile: do not translate live objects
+    // or allocate redirected packets. Preserve every sparing resource.
+    std::uint32_t sparing_packet_=0;
+    std::set<std::uint32_t> sparing_defects_;
+    std::vector<Location> sparing_immutable_;
+
+    bool sparing_redirected(std::uint32_t logical,std::uint64_t count) const {
+        if(!sparing_packet_ || !count)return false;
+        const auto first=logical/sparing_packet_*sparing_packet_;
+        const auto found=sparing_defects_.lower_bound(first);
+        return found!=sparing_defects_.end() &&
+               *found<std::uint64_t(logical)+count;
+    }
+    void init_sparing(const Bytes& lvd,const Bytes& anchor) {
+        sparing_packet_=u16(lvd,480);
+        const auto copies=lvd[482];
+        const auto bytes=u32(lvd,484);
+        need(sparing_packet_ && sparing_packet_<=256 &&
+             (sparing_packet_&(sparing_packet_-1))==0 &&
+             copies>=1 && copies<=4 && bytes>=56 && bytes<=65536,
+             "UDF Sparable Partition has invalid packet/table geometry");
+        const auto partition_end=std::uint64_t(partition_)+partition_blocks_;
+        const auto table_span=(std::uint64_t(bytes)+block-1)/block*block;
+        const auto outside_partition=[&](std::uint64_t lba,std::uint64_t count) {
+            return lba>=257 && lba<size_/block &&
+                   count<=size_/block-lba &&
+                   (lba+count<=partition_ || lba>=partition_end);
+        };
+        const auto remember=[&](std::uint64_t lba,std::uint64_t count) {
+            need(lba<size_/block && count && count<=size_/block-lba,
+                 "UDF Sparable Partition resource exceeds physical image");
+            sparing_immutable_.push_back({lba*block,count*block});
+        };
+        std::optional<Bytes> canonical;
+        std::set<std::uint32_t> table_locations;
+        for(unsigned copy=0;copy<copies;++copy) {
+            const auto lba=u32(lvd,488+copy*4);
+            need(outside_partition(lba,table_span/block) &&
+                 table_locations.insert(lba).second,
+                 "UDF Sparable Partition table must be unique and outside the logical partition");
+            const auto table=read(std::uint64_t(lba)*block,bytes);
+            tag_check(table,0,0);
+            need(u32(table,12)==lba &&
+                 std::string_view(reinterpret_cast<const char*>(table.data()+17),18)==
+                     "*UDF Sparing Table",
+                 "UDF Sparable Partition invalid sparing table identity");
+            const auto records=u16(table,48);
+            need(records<=(table.size()-56)/8 &&
+                 16u+u16(table,10)>=56u+std::uint32_t(records)*8u,
+                 "UDF Sparable Partition sparing table entries lack CRC coverage");
+            Bytes body(table.begin()+16,table.end());
+            remember(lba,table_span/block);
+            if(canonical) {
+                need(body==*canonical,
+                     "UDF Sparable Partition sparing table copies disagree");
+                continue;
+            }
+            canonical=std::move(body);
+            for(std::uint32_t i=0;i<records;++i) {
+                const auto old=u32(table,56+8u*i);
+                const auto spare=u32(table,60+8u*i);
+                need(spare%sparing_packet_==0 &&
+                     outside_partition(spare,sparing_packet_),
+                     "UDF Sparable Partition spare pool must be external and packet-aligned");
+                remember(spare,sparing_packet_);
+                if(old==0xffffffffu)continue; // unused spare entry
+                need(old<0xfffffff0u && old%sparing_packet_==0 &&
+                     old<partition_blocks_ &&
+                     sparing_packet_<=partition_blocks_-old &&
+                     sparing_defects_.insert(old).second,
+                     "UDF Sparable Partition invalid or duplicate redirected packet");
+                remember(std::uint64_t(partition_)+old,sparing_packet_);
+            }
+        }
+        std::sort(sparing_immutable_.begin(),sparing_immutable_.end(),
+                  [](const Location& a,const Location& b){return a.at<b.at;});
+        for(std::size_t i=0;i<sparing_immutable_.size();++i) {
+            const auto& range=sparing_immutable_[i];
+            need(i==0 || !intersects(range,sparing_immutable_[i-1]),
+                 "UDF Sparable Partition table/spare/defect ranges overlap");
+            // Absolute reserve VDS is not necessarily parsed by Type1;
+            // reject any claimed sparing resource that intersects it.
+            for(std::size_t at:{16u,24u}) {
+                const auto len=u32(anchor,at);
+                const auto lba=u32(anchor,at+4);
+                if(len) {
+                    need(std::uint64_t(lba)*block<=size_ &&
+                         len<=size_-std::uint64_t(lba)*block &&
+                         !intersects(range,{std::uint64_t(lba)*block,len}),
+                         "UDF Sparable Partition resource aliases descriptor sequence");
+                }
+            }
+            need(!intersects(range,{256ull*block,block}) &&
+                 !intersects(range,{size_-block,block}),
+                 "UDF Sparable Partition resource aliases an anchor");
+        }
+    }
 
     Bytes read(std::uint64_t offset,std::size_t bytes) {
         need(offset<=size_ && bytes<=size_-offset && bytes<=max_dir,
@@ -1306,8 +1440,12 @@ private:
         need(bool(file_),"UDF image read failed");
         return result;
     }
-    std::uint64_t physical(std::uint32_t logical) const {
-        need(logical<partition_blocks_,"UDF extent outside partition");
+    std::uint64_t physical(std::uint32_t logical,std::uint64_t count=1) const {
+        need(logical<partition_blocks_ && count && count<=partition_blocks_-logical,
+             "UDF extent outside partition");
+        need(!sparing_redirected(logical,count),
+             "UDF Sparable Partition live extent crosses a redirected packet; "
+             "mapped-object writing is not yet supported");
         return (std::uint64_t(partition_)+logical)*block;
     }
     Fe parse_fe(std::uint32_t lba,std::uint16_t map) {
@@ -1348,7 +1486,7 @@ private:
                 need(lba_data<partition_blocks_ &&
                      sectors<=partition_blocks_-lba_data,
                      "UDF ShortAD data outside partition");
-                const auto at=physical(lba_data);
+                const auto at=physical(lba_data,sectors);
                 need(sectors*block<=size_-at,
                      "UDF ShortAD extent exceeds image");
                 const Location candidate{at,sectors*block};
@@ -2191,6 +2329,7 @@ void create_udf_type1(const std::filesystem::path& image,Type1& volume,
                  "new UDF file content verification failed");
         }
     }
+    volume.verify_sparing_stage(image,tx.output,progress);
     if(validate_stage)validate_stage(tx.output);
     tx.commit(progress);
 }
@@ -3161,6 +3300,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                      "UDF batch staged file differs from source");
         }
     }
+    volume.verify_sparing_stage(image,tx.output,progress);
     if(validate_stage)validate_stage(tx.output);
     if(coordinated && coordinated->type1_fixed_metadata) {
         Type1 final_volume(tx.output,allow_bridge,volume.bounded_partitioned_bridge());
@@ -4956,6 +5096,7 @@ void edit_udf(const std::filesystem::path& image,
                  "UDF staged file differs from replacement source");
         }
     }
+    volume.verify_sparing_stage(image,tx.output,progress);
     if(validate_stage)validate_stage(tx.output);
     tx.commit(progress);
 }
