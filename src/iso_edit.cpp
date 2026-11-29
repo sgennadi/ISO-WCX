@@ -2277,6 +2277,26 @@ GptGrowthPlan plan_vat_gpt_bridge(Image& image,const EditProtectedRanges& immuta
 void validate_vat_gpt_bridge(const std::filesystem::path& staged,
                              const Image& before,GptGrowthPlan plan,bool remastered=false);
 
+// Fixed-size partitioned authoring has two independent guards: the
+// original optical envelope before ISO coordination, and this final
+// check after all approved ISO directory/descriptor writes.
+void verify_fixed_partition_envelope(const std::filesystem::path& original,
+        const std::filesystem::path& staged,const Image& before,
+        const Image& after,const EditProgress& progress) {
+    need(after.size==before.size &&
+         after.hybrid_system_area==before.hybrid_system_area &&
+         after.gpt_hybrid==before.gpt_hybrid &&
+         after.gpt_first_usable==before.gpt_first_usable &&
+         after.gpt_last_usable==before.gpt_last_usable &&
+         after.hybrid_protected_regions==before.hybrid_protected_regions,
+         "fixed writable bridge changed partition geometry");
+    if(!before.hybrid_system_area)return;
+    OpticalEditGuard envelope(before.size);
+    envelope.protect(0,16ull*block);
+    for(const auto& [at,length]:before.hybrid_protected_regions)
+        envelope.protect(at,length);
+    envelope.verify(original,staged,progress);
+}
 void coordinate_shared_bridge_stage(
         const std::filesystem::path& path,const std::filesystem::path& staged,
         const Image& image,const std::map<std::string,const Node*>& targets,
@@ -2295,6 +2315,8 @@ void coordinate_shared_bridge_stage(
     } else protect_iso_udf_stage(path,staged,image,progress,mbr_growth,gpt_growth);
     const auto size=std::filesystem::file_size(staged);
     const bool fixed=plan.type1_fixed_shared_existing;
+    need(!fixed || plan.type1_fixed_partitioned==image.hybrid_system_area,
+         "fixed shared existing partition envelope authorization differs");
     need(size%block==0 && size/block<0xffffffffu &&
          (fixed?(size==image.size && !sequential_vat &&
                  !mbr_growth && !gpt_growth &&
@@ -2429,6 +2451,7 @@ void coordinate_shared_bridge_stage(
          checked.boot_lbas==image.boot_lbas &&
          checked.boot_descriptor_lbas==image.boot_descriptor_lbas,
          "coordinated ISO descriptors or boot resources changed");
+    if(fixed)verify_fixed_partition_envelope(path,staged,image,checked,progress);
     if(sequential_vat && gpt_growth)
         validate_vat_gpt_bridge(staged,image,*gpt_growth,true);
     auto verify=[&](auto&& self,const Node& a,const Node& b)->void {
@@ -3250,7 +3273,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         if(writable) {
             // Do not silently extend the optical tree for a split bridge.
             // This route has already proven complete shared namespace identity.
-            if(image.hybrid_system_area)return false;
+            // The validated Image envelope and protected-range allocator
+            // also support fixed-size partition-bearing bridges. Never
+            // permit a partition resize or a partition-backed payload edit.
             // Existing fragmented files and Level-3 replacements need a
             // fresh optical tree. Keep mixed new/existing requests outside
             // this profile.
@@ -3273,6 +3298,7 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                      "writable shared addition conflicts with virtual boot namespace");
             }
             plan.type1_fixed_shared_add=true;
+            plan.type1_fixed_partitioned=image.hybrid_system_area;
             plan.type1_fragmented_payload=fragmented_payload;
         } else if(fragmented_payload || !inspection.parser_compatible ||
                   inspection.partition_access_type!=1 ||
@@ -3801,6 +3827,8 @@ void coordinate_shared_add_stage(const std::filesystem::path& path,
     } else protect_iso_udf_stage(path,staged,image,progress,mbr_growth,gpt_growth);
     const auto size=std::filesystem::file_size(staged);
     const bool fixed=plan.type1_fixed_shared_add;
+    need(!fixed || plan.type1_fixed_partitioned==image.hybrid_system_area,
+         "fixed shared tree partition envelope authorization differs");
     const bool fixed_tree=fixed && plan.iso_metadata_blocks!=0;
     const bool in_place=fixed && !fixed_tree;
     need(size%block==0 && size/block<0xffffffffu &&
@@ -4093,6 +4121,7 @@ void coordinate_shared_add_stage(const std::filesystem::path& path,
          checked.boot_lbas==image.boot_lbas &&
          checked.boot_descriptor_lbas==image.boot_descriptor_lbas,
          "shared tree remaster changed boot descriptors");
+    if(fixed)verify_fixed_partition_envelope(path,staged,image,checked,progress);
     if(sequential_vat) {
         if(gpt_growth)validate_vat_gpt_bridge(staged,image,*gpt_growth,true);
         else need(checked.hybrid_system_area==image.hybrid_system_area &&
@@ -4289,14 +4318,39 @@ std::unique_ptr<BridgeMetadataEdit> prepare_bridge_metadata_edit(
         // Existing regular files can be relocated or unlinked without
         // changing image size on a validated rewritable Type-1 volume.
         // Keep the ordinary ROM and VAT coordinators separate.
-        if(!sequential_vat && !image.hybrid_system_area &&
+        if(!sequential_vat &&
            std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
                return !c.directory;
            })) {
-            const auto info=inspect_udf_edit(path,true,false);
+            const auto info=inspect_udf_edit(path,true,image.hybrid_system_area);
             plan.type1_fixed_shared_existing=info.parser_compatible &&
                 (info.partition_access_type==3 || info.partition_access_type==4) &&
                 (info.allocation_bitmap != info.allocation_table);
+            if(plan.type1_fixed_shared_existing && image.hybrid_system_area) {
+                // The narrow existing-record route must independently
+                // prove both original optical views, not trust a merged
+                // Joliet listing that might conceal a primary alias.
+                for(bool primary:{true,false}) {
+                    const auto view=inspect_iso_namespace(path,primary);
+                    need(view.format=="ISO 9660" || view.format=="Joliet",
+                         "fixed partitioned shared edit requires plain ISO/Joliet");
+                    std::set<std::string> seen;
+                    for(const auto& item:view.items) {
+                        const auto key=upper(item.path);
+                        if(!image.boot_descriptor_lbas.empty() &&
+                           !iso_files.count("BOOT.IMAGES") &&
+                           (key=="BOOT.IMAGES" || key.starts_with("BOOT.IMAGES/")))continue;
+                        const auto at=iso_files.find(key);
+                        need(seen.insert(key).second && at!=iso_files.end() &&
+                             item.directory==at->second->directory &&
+                             (item.directory || iso_item_matches_sections(item,*at->second)),
+                             "fixed partitioned shared edit has inconsistent optical views");
+                    }
+                    need(seen.size()==iso_files.size(),
+                         "fixed partitioned shared edit lost an optical path");
+                }
+                plan.type1_fixed_partitioned=true;
+            }
         }
         for(const auto& change:changes) {
             const auto key=edit_path(change.path);

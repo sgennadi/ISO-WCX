@@ -59,6 +59,10 @@ struct CoordinatedIsoUpdate {
     // The reserved optical tree has capacity for a bounded ShortAD
     // chain; new shared payloads may use noncontiguous physical runs.
     bool type1_fragmented_payload=false;
+    // Explicit fixed-size partition envelope authorization, separate
+    // from ROM/VAT growth. No partition table or partition payload may
+    // change, even if the UDF allocator advertises those blocks as free.
+    bool type1_fixed_partitioned=false;
     FixedIsoMetadataReservation* type1_fixed_metadata=nullptr;
     // Only for sequential mirrored-tree mastering: independently
     // expanded, canonical directory/file removals, including roots.

@@ -987,3 +987,25 @@ The retry needs a contiguous metadata reservation even though the
 file can be fragmented; its conservative directory sizing can reject
 a very tight layout. Mixed new/existing batches and partitioned
 writable bridges remain separate work.
+
+### Fixed-size writable Type-1 MBR/GPT bridges
+
+The validated fixed-size writable Type-1 profiles also accept bounded
+MBR and GPT envelopes with a plain ISO/Joliet namespace. A separate
+coordinator flag authorizes this path only with a validated writable
+allocation map, no append-growth geometry, and the mandatory staged
+optical validator. All separate MBR partitions, GPT partitions, both
+GPT headers and entry arrays are excluded from payload and metadata
+allocation. Existing common-file reclamation rejects even a partial
+sector alias with these ranges. The original-record route independently
+checks both optical views before permitting a partitioned shared edit.
+After UDF staging the original optical/partition guard must pass; after
+ISO coordination a second byte-exact envelope check protects the system
+area and every immutable partition range. Image size, partition table
+geometry, and PVD/SVD volume sizes cannot change. Tests exercise
+bitmap/table and primary/Joliet on both envelopes: F5, nested F7/F5,
+replacement and unlink, fragmented new files, cancellation, an ESP
+advertised free in the allocation map and rejection of a partition
+aliasing an existing shared file. A GPT whose data partition covers all
+otherwise free blocks cannot use this profile; neither partition resizing
+nor modification of independently bootable partition contents is enabled.

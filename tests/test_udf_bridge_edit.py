@@ -685,6 +685,95 @@ def main(editor,inspector):
                         assert 3 in free_blocks(new_image)
                     assert not list(root.glob('.iso-wcx-edit-*'))
 
+                # Fixed-size partition-bearing writable bridges: every
+                # separately addressed MBR/GPT partition stays immutable,
+                # even where its sectors are advertised free by UDF.
+                from test_iso_over4gb import validate_gpt
+                hybrid_small=root/'hybrid-small.bin'
+                hybrid_small.write_bytes(b'NEW PARTITION-SAFE FILE')
+                for kind,wrap in (('MBR',add_mbr),('GPT',add_gpt)):
+                    hybrid=root/f'fixed-writable-{kind}-{use_table}-{joliet}.iso'
+                    esp=307*B
+                    wrapped=bytearray(raw)
+                    wrapped[esp:esp+B]=b'E'*B
+                    hybrid.write_bytes(wrapped)
+                    wrap(hybrid,esp//512,B//512)
+                    original=hybrid.read_bytes()
+                    assert 7 in free_blocks(original)
+                    def assert_fixed_envelope(before,protected_at):
+                        current=hybrid.read_bytes()
+                        assert len(current)==len(before)
+                        assert current[:16*B]==before[:16*B]
+                        assert current[protected_at:protected_at+B]==before[protected_at:protected_at+B]
+                        assert current[24*B:26*B]==before[24*B:26*B]
+                        for vd in ((16,17) if joliet else (16,)):
+                            at=vd*B+80
+                            assert current[at:at+8]==before[at:at+8]
+                        if kind=='GPT':
+                            assert current[-9*B:]==before[-9*B:]
+                            validate_gpt(hybrid,before[1024:1024+128*128])
+                        assert len(free_blocks(current))==struct.unpack_from(
+                            '<I',current,INTEGRITY_LBA*B+80)[0]
+                        return current
+                    def assert_common(expected,suffix):
+                        assert read_image(hybrid)==expected
+                        if joliet:assert read_image(hybrid,True)==expected
+                        validate_path_tables(hybrid)
+                        out=root/f'fixed-{kind}-{use_table}-{joliet}-{suffix}'
+                        run([inspector,str(hybrid),'--extract',str(out)])
+                        for key,body in expected.items():
+                            if body is not None:assert (out/key).read_bytes()==body
+                    result=run([editor,str(hybrid),'batchcancelstagedfixed',
+                                'mkdir','DATA','add','DATA/FILE.BIN',str(large)],expected=1)
+                    assert result.returncode==3,result.stderr
+                    assert hybrid.read_bytes()==original
+                    run([editor,str(hybrid),'add','NEW.BIN',str(hybrid_small)])
+                    assert_fixed_envelope(original,esp)
+                    wanted={'hello':b'world','NEW.BIN':hybrid_small.read_bytes()}
+                    assert_common(wanted,'f5')
+                    run([editor,str(hybrid),'batch','mkdir','DATA',
+                         'add','DATA/FILE.BIN',str(large)])
+                    assert_fixed_envelope(original,esp)
+                    wanted.update({'DATA/':None,'DATA/FILE.BIN':large.read_bytes()})
+                    assert_common(wanted,'f7')
+                    run([editor,str(hybrid),'batch','add','hello',str(large),
+                         'delete','NEW.BIN'])
+                    current=assert_fixed_envelope(original,esp)
+                    del wanted['NEW.BIN']
+                    wanted['hello']=large.read_bytes()
+                    assert_common(wanted,'replace-delete')
+                    assert 3 in free_blocks(current)
+                    assert current[303*B:304*B]==original[303*B:304*B]
+                    run([editor,str(hybrid),'delete','DATA/FILE.BIN'])
+                    assert_fixed_envelope(original,esp)
+                    del wanted['DATA/FILE.BIN']
+                    assert_common(wanted,'nested-delete')
+                    # Force genuine file fragmentation with an ESP
+                    # inside an otherwise free allocator run.
+                    esp=330*B
+                    wrapped=bytearray(split)
+                    wrapped[esp:esp+B]=b'E'*B
+                    hybrid.write_bytes(wrapped)
+                    wrap(hybrid,esp//512,B//512)
+                    fragmented_original=hybrid.read_bytes()
+                    run([editor,str(hybrid),'add','SPLIT.BIN',str(split_source)])
+                    assert_fixed_envelope(fragmented_original,esp)
+                    sections=optical_records(hybrid,'SPLIT.BIN')
+                    assert len(sections)>1
+                    assert all(not (lba<=330<lba+(length+B-1)//B)
+                               for lba,length in sections)
+                    assert_common({'hello':b'world','SPLIT.BIN':split_data},'fragmented')
+                    # A partition can also deliberately alias an old
+                    # common file. Neither relocation nor unlink may
+                    # mark any of its sectors free.
+                    hybrid.write_bytes(raw)
+                    wrap(hybrid,303*B//512,B//512)
+                    aliased=hybrid.read_bytes()
+                    for args in (('delete','hello'),('add','hello',str(large))):
+                        run([editor,str(hybrid),*args],expected=1)
+                        assert hybrid.read_bytes()==aliased
+                    assert not list(root.glob('.iso-wcx-edit-*'))
+
                 # Another optical filename sharing the same sector must
                 # prevent reclamation, even though UDF has no such alias.
                 bad=bytearray(raw)

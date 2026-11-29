@@ -4682,10 +4682,18 @@ void edit_udf(const std::filesystem::path& image,
          (bounded_partitioned_bridge &&
           !(mbr_append_alignment_blocks && gpt_append_trailer_blocks)),
          "hybrid UDF mastering needs one validated partition geometry");
+    const bool fixed_partitioned=coordinated && coordinated->type1_fixed_partitioned;
+    need(!fixed_partitioned ||
+         (bounded_partitioned_bridge && allow_bridge && validate_stage &&
+          !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
+          (coordinated->type1_fixed_shared_existing ||
+           coordinated->type1_fixed_shared_add)),
+         "fixed partitioned Type-1 contract cannot resize or change map family");
     need(!bounded_partitioned_bridge ||
          (allow_bridge && validate_stage &&
-          (!coordinated || mbr_append_alignment_blocks || gpt_append_trailer_blocks)),
-         "partitioned ISO/UDF coordinated edits need validated ROM growth");
+          (!coordinated || fixed_partitioned ||
+           mbr_append_alignment_blocks || gpt_append_trailer_blocks)),
+         "partitioned ISO/UDF coordinated edits need validated fixed-size or ROM growth");
     need(!allow_bridge || bool(validate_stage),
          "ISO/UDF Bridge writes require a staged ISO/boot validator");
     // Run the strict Type-1 write preflight before the permissive read-only
@@ -4697,7 +4705,8 @@ void edit_udf(const std::filesystem::path& image,
     } catch(const VatWriteRequired&) {
         need(!coordinated || (!coordinated->type1_fixed_shared_existing &&
                               !coordinated->type1_fixed_shared_add &&
-                              !coordinated->type1_fragmented_payload),
+                              !coordinated->type1_fragmented_payload &&
+                              !coordinated->type1_fixed_partitioned),
              "fixed Type-1 coordination cannot use VAT");
         // The VAT bridge provides the external ISO validator and
         // immutable ranges. Shared-file coordination may only change
@@ -4763,7 +4772,8 @@ void edit_udf(const std::filesystem::path& image,
              "invalid fixed Type-1 metadata reservation contract");
         need(allow_bridge && validate_stage &&
              (!(fixed_existing && fixed_add) || fixed_tree) &&
-             (fixed?(!bounded_partitioned_bridge &&
+             (fixed?(fixed_partitioned==bounded_partitioned_bridge &&
+                     !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
                      volume.has_allocation_map() &&
                      (volume.partition_access_type()==3 || volume.partition_access_type()==4) &&
                      (!coordinated->iso_metadata_blocks || fixed_tree) &&
