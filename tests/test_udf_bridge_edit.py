@@ -695,9 +695,26 @@ def main(editor,inspector):
                     hybrid=root/f'fixed-writable-{kind}-{use_table}-{joliet}.iso'
                     esp=307*B
                     wrapped=bytearray(raw)
+                    # descriptor_bridge starts with no path tables.
+                    # The fixed F5 route preserves existing descriptors,
+                    # so give this root-only fixture genuine tables before
+                    # demanding independent path-table validation after F5.
+                    # Use separate, originally empty sectors outside the
+                    # UDF partition and El Torito catalog/image.
+                    for vd,root_lba,little,big in ((16,20,27,28),)+(
+                            ((17,22,29,30),) if joliet else ()):
+                        assert wrapped[little*B:(big+1)*B]==bytes(2*B)
+                        both(wrapped,vd*B+132,10)
+                        struct.pack_into('<II',wrapped,vd*B+140,little,0)
+                        struct.pack_into('>II',wrapped,vd*B+148,big,0)
+                        struct.pack_into('<BBIHBB',wrapped,little*B,
+                                         1,0,root_lba,1,0,0)
+                        struct.pack_into('>BBIHBB',wrapped,big*B,
+                                         1,0,root_lba,1,0,0)
                     wrapped[esp:esp+B]=b'E'*B
                     hybrid.write_bytes(wrapped)
                     wrap(hybrid,esp//512,B//512)
+                    validate_path_tables(hybrid)
                     original=hybrid.read_bytes()
                     assert 7 in free_blocks(original)
                     def assert_fixed_envelope(before,protected_at):
@@ -728,7 +745,11 @@ def main(editor,inspector):
                     assert result.returncode==3,result.stderr
                     assert hybrid.read_bytes()==original
                     run([editor,str(hybrid),'add','NEW.BIN',str(hybrid_small)])
-                    assert_fixed_envelope(original,esp)
+                    first_f5=assert_fixed_envelope(original,esp)
+                    # The fast fixed-size F5 is not a remaster: both
+                    # complete descriptors and old path tables stay exact.
+                    assert first_f5[16*B:19*B]==original[16*B:19*B]
+                    assert first_f5[27*B:31*B]==original[27*B:31*B]
                     wanted={'hello':b'world','NEW.BIN':hybrid_small.read_bytes()}
                     assert_common(wanted,'f5')
                     run([editor,str(hybrid),'batch','mkdir','DATA',
