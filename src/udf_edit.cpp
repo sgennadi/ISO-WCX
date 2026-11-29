@@ -408,7 +408,8 @@ public:
             virtual_map.byte_count=static_cast<std::uint32_t>(bit_count);
             virtual_map.bytes.assign(
                 static_cast<std::size_t>(24u+bit_count),0u);
-            std::uint32_t previous_end=0;
+            std::uint32_t previous_end=0,previous_count=0;
+            constexpr std::uint32_t max_table_run=0x3fffffffu/block;
             for(std::size_t p=40u;p<40u+descriptor_bytes;p+=8u) {
                 const auto raw=u32(table.bytes,p);
                 const auto extent_bytes=raw&0x3fffffffu;
@@ -417,8 +418,12 @@ public:
                      extent_bytes%block==0u &&
                      first<partition_blocks_ &&
                      extent_bytes/block<=partition_blocks_-first &&
-                     (p==40u || first>previous_end),
+                     (p==40u || first>previous_end ||
+                      (first==previous_end && previous_count==max_table_run)),
                      "UDF Unallocated Space Table has invalid or overlapping ShortAD");
+                // A contiguous free span larger than the 30-bit ShortAD
+                // limit necessarily uses touching descriptors. Accept
+                // the canonical split emitted by updated_bitmap().
                 const auto count=extent_bytes/block;
                 for(std::uint32_t q=0;q<count;++q) {
                     const auto logical=first+q;
@@ -426,6 +431,7 @@ public:
                         static_cast<std::uint8_t>(1u<<(logical%8u));
                 }
                 previous_end=first+static_cast<std::uint32_t>(count);
+                previous_count=static_cast<std::uint32_t>(count);
             }
             // No unknown bytes may be overwritten in the existing USE
             // capacity during a future transactional descriptor rewrite.

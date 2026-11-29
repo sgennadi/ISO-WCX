@@ -610,11 +610,173 @@ def type1_main(editor, inspector, xorriso, kind):
               "ISO/UDF hashes, preserved old extents and rollback",flush=True)
 
 
+def writable_type1_main(editor, inspector, xorriso, allocator):
+    """Actual >4 GiB fixed-size shared F5/replace on bitmap or USE media."""
+    from test_udf_bridge_edit import descriptor_bridge
+    from test_udf_allocator import INTEGRITY_LBA, update_tag
+    from test_iso_edit import fixture, both
+    from test_images import iso_record
+    assert allocator in ("bitmap", "table")
+    partition=300
+    blocks=2780000
+    total=partition+blocks+50
+    max_run=0x3fffffff//B
+    with tempfile.TemporaryDirectory(prefix="iso-wcx-writable-level3-") as tmp:
+        root=pathlib.Path(tmp)
+        if shutil.disk_usage(root).free<10*1024**3:
+            raise RuntimeError("Writable Level-3 test requires 10 GiB free")
+        raw=descriptor_bridge(boot=True,boot_count=4,writable=True)
+        pd=260*B
+        fe=302*B
+        bm=(partition+6)*B
+        struct.pack_into("<I",raw,pd+192,blocks)
+        raw[pd+56:pd+96]=bytes(40)
+        struct.pack_into("<H",raw,fe+34,0)
+        struct.pack_into("<III",raw,fe+172,8,5,3)
+        struct.pack_into("<Q",raw,fe+64,1)
+        update_tag(raw,fe,184,2)
+        raw[303*B:303*B+5]=b"world"
+        if allocator=="bitmap":
+            byte_count=(blocks+7)//8
+            bitmap=bytearray(((24+byte_count+B-1)//B)*B)
+            bitmap[24:24+byte_count]=b"\xff"*byte_count
+            reserved={0,1,2,3}|set(range(6,6+len(bitmap)//B))
+            for logical in reserved:
+                bitmap[24+logical//8]&=~(1<<(logical%8))
+            if blocks%8:bitmap[24+byte_count-1]&=(1<<(blocks%8))-1
+            struct.pack_into("<HH",bitmap,0,264,2)
+            struct.pack_into("<II",bitmap,16,blocks,byte_count)
+            update_tag(bitmap,0,24,6)
+            raw[bm:bm+len(bitmap)]=bitmap
+            struct.pack_into("<II",raw,pd+64,24+byte_count,6)
+        else:
+            reserved={0,1,2,3,6}
+            table=bytearray(B)
+            struct.pack_into("<HH",table,0,263,2)
+            table[27]=1
+            spans=[(4,2)]
+            first=7
+            while first<blocks:
+                count=min(max_run,blocks-first)
+                spans.append((first,count))
+                first+=count
+            struct.pack_into("<I",table,36,8*len(spans))
+            for i,(first,count) in enumerate(spans):
+                struct.pack_into("<II",table,40+8*i,0x40000000|count*B,first)
+            update_tag(table,0,40+8*len(spans),6)
+            raw[bm:bm+B]=table
+            struct.pack_into("<II",raw,pd+56,B,6)
+        update_tag(raw,pd,512,260)
+        lvid=INTEGRITY_LBA*B
+        initial_free=blocks-len(reserved)
+        struct.pack_into("<II",raw,lvid+80,initial_free,blocks)
+        update_tag(raw,lvid,88,INTEGRITY_LBA)
+        raw[23*B:24*B]=raw[19*B:20*B]
+        raw[19*B:20*B]=raw[18*B:19*B]
+        raw[18*B:19*B]=raw[17*B:18*B]
+        raw[17*B:18*B]=fixture(joliet=True)[17*B:18*B]
+        for vd in (16,17):both(raw,vd*B+80,total)
+        jr=iso_record(22,B,2,b"\0")+iso_record(22,B,2,b"\1")
+        jr+=iso_record(303,5,0,"hello;1".encode("utf-16-be"))
+        raw[22*B:23*B]=jr.ljust(B,b"\0")
+        image=root/"writable-level3.iso"
+        image.write_bytes(raw)
+        with image.open("r+b") as f:f.truncate(total*B)
+        source=root/"large-sparse.bin"
+        with source.open("wb") as f:f.truncate(SIZE)
+        with source.open("r+b") as f:
+            for at in (0,1024**3,2*1024**3,3*1024**3,MAX_SECTION-32,
+                       MAX_SECTION,4*1024**3,SIZE-64):
+                f.seek(at)
+                f.write(f"WCX-WRITABLE-TYPE1:{at:016X}".encode("ascii"))
+        expected=digest(source)
+        # Exercise new-file creation on bitmap and single-record growth
+        # on table. The latter also tests canonical touching free ShortADs.
+        name=NAME if allocator=="bitmap" else "hello"
+        run(editor,image,"add",name,source)
+        assert image.stat().st_size==total*B
+        sections=records(image,name)
+        assert sections==records(image,name,True)
+        assert [n for _,n in sections]==[MAX_SECTION,SIZE-MAX_SECTION]
+        assert sections[1][0]==sections[0][0]+MAX_SECTION//B
+        assert hash_sections(image,sections)==expected
+        assert f"FILE {SIZE} {name}" in run(inspector,image)
+        for vd in (16,17):
+            assert read_at(image,vd*B,132)==raw[vd*B:vd*B+132]
+        assert read_at(image,24*B,2*B)==raw[24*B:26*B]
+        assert read_at(image,303*B,5)==b"world"
+        out=root/"independent-writable-extracted.bin"
+        extract(xorriso,image,name,out)
+        assert out.stat().st_size==SIZE and digest(out)==expected
+        out.unlink()
+        target=root/"udf-extracted"
+        run(inspector,image,"--extract",target)
+        assert (target/name).stat().st_size==SIZE and digest(target/name)==expected
+        shutil.rmtree(target)
+        def allocator_state():
+            if allocator=="bitmap":
+                bitmap=read_at(image,bm,24+byte_count)
+                assert struct.unpack_from("<H",bitmap,0)[0]==264
+                free=sum(x.bit_count() for x in bitmap[24:])
+                def is_free(lba):
+                    logical=lba-partition
+                    return bool(bitmap[24+logical//8]&(1<<(logical%8)))
+            else:
+                table=read_at(image,bm,B)
+                assert struct.unpack_from("<H",table,0)[0]==263
+                n=struct.unpack_from("<I",table,36)[0]
+                runs=[]
+                for at in range(40,40+n,8):
+                    length,start=struct.unpack_from("<II",table,at)
+                    count=(length&0x3fffffff)//B
+                    runs.append((start,start+count))
+                free=sum(end-start for start,end in runs)
+                def is_free(lba):
+                    return any(start<=lba-partition<end for start,end in runs)
+            assert free==struct.unpack("<I",read_at(image,lvid+80,4))[0]
+            return free,is_free
+        _,free=allocator_state()
+        first=sections[0][0]
+        count=(SIZE+B-1)//B
+        assert all(not free(lba) for lba in range(first,first+count))
+        # A small shrink or deletion needs no second multi-gigabyte
+        # payload; verify the old blocks become free while old bytes
+        # remain unchanged, and staged cancellation is byte-exact.
+        small=root/"small.bin";small.write_bytes(b"small writable replacement")
+        before=digest(image)
+        run(editor,image,"batchcancelstagedfixed","delete",name,expected=3)
+        assert digest(image)==before
+        if allocator=="bitmap":
+            run(editor,image,"add",name,small)
+            section,=records(image,name)
+            assert section[1]==small.stat().st_size
+            extract(xorriso,image,name,out)
+            assert out.read_bytes()==small.read_bytes()
+            out.unlink()
+        else:
+            run(editor,image,"delete",name)
+            assert not records(image,name)
+        _,free=allocator_state()
+        assert all(free(lba) for lba in range(first,first+count))
+        assert records(image,name)==records(image,name,True)
+        assert hash_sections(image,sections)==expected
+        assert image.stat().st_size==total*B
+        assert read_at(image,24*B,2*B)==raw[24*B:26*B]
+        run(inspector,image,"--extract",target)
+        if allocator=="bitmap":assert (target/name).read_bytes()==small.read_bytes()
+        else:assert not (target/name).exists()
+        assert not list(root.glob(".iso-wcx-edit-*"))
+        print(f"PASS: writable {allocator} shared >4 GiB, independent SHA256, "
+              "fixed image size, reclaim and rollback",flush=True)
+
+
 if __name__ == "__main__":
     args=(pathlib.Path(sys.argv[1]).resolve(),
           pathlib.Path(sys.argv[2]).resolve(),sys.argv[3])
     if len(sys.argv)==6 and sys.argv[4]=="type1":
         type1_main(*args,sys.argv[5])
+    elif len(sys.argv)==6 and sys.argv[4]=="writable-type1":
+        writable_type1_main(*args,sys.argv[5])
     elif len(sys.argv) in (5,6):
         vat_main(*args,*sys.argv[4:])
     else:

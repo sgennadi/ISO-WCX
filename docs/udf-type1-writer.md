@@ -942,3 +942,24 @@ and three optical sections, conflicting later extents, growth/replace,
 unlink, readback and staged rollback. New fragmented payload authoring,
 >4 GiB writable authoring, mixed new/existing batches and partitioned
 bridges remain outside this extension.
+
+### Writable Type-1 Level-3 contiguous shared payloads
+
+A nonpartitioned writable Type-1 bridge with an already proven mirrored
+namespace can create a new shared regular file or grow an existing one
+above the 32-bit ISO record size limit. The coordinator preplans the
+Level-3 record chain and reserves a fresh optical tree even when the old
+directory has room. The UDF allocator still requires contiguous payload
+blocks, represented by legal ShortAD segments. All segments must fit the
+original common optical volume, and full readback compares the logical
+physical mapping. Shrinking or deleting a Level-3 file releases each
+original uniquely owned run without reusing it in the same transaction.
+The tag-263 parser also accepts the canonical touching free descriptors
+required when a contiguous free run exceeds the 30-bit length field:
+the preceding descriptor must already have maximum aligned length.
+Actual overlap and noncanonical touching descriptors remain rejected.
+Dedicated large-file CI cases exercise bitmap creation and table-backed
+growth, independent xorriso/UDF SHA-256, fixed-size geometry, shrink or
+unlink and staged cancellation. New physically fragmented allocations,
+partitioned writable bridges and mixed new/existing batches remain
+outside this profile.

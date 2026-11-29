@@ -3198,11 +3198,12 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         if(writable) {
             // Do not silently extend the optical tree for a split bridge.
             // This route has already proven complete shared namespace identity.
-            if(image.hybrid_system_area || type1_level3)return false;
-            // Existing-only fragmented edits need a fresh optical tree.
-            // Keep mixed new/existing requests outside this initial profile.
+            if(image.hybrid_system_area)return false;
+            // Existing fragmented files and Level-3 replacements need a
+            // fresh optical tree. Keep mixed new/existing requests outside
+            // this profile.
             if(type1_existing) {
-                if(!shared_multi_mapping)return false;
+                if(!shared_multi_mapping && !type1_level3)return false;
                 for(const auto& change:changes) {
                     const auto found=iso_files.find(upper(edit_path(change.path)));
                     if(found==iso_files.end() || found->second->directory ||
@@ -3584,7 +3585,11 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
     }
     bool fixed_tree=false;
     if(plan.type1_fixed_shared_add) {
-        fixed_tree=plan.type1_fixed_shared_existing || !plan.shared_directories.empty();
+        // Even if the current directory could fit the extra record,
+        // a Level-3 allocation requires the explicit reserved-tree
+        // contract, rather than the legacy single-record F5 route.
+        fixed_tree=type1_level3 || plan.type1_fixed_shared_existing ||
+                   !plan.shared_directories.empty();
         if(!fixed_tree) {
             std::set<const Node*> parents;
             for(const auto& [key,node]:tree.added) {
