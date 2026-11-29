@@ -1076,7 +1076,27 @@ are checked before committing. Mixed ordinary allocation, mapped
 replacement and deletion can share one atomic transaction. Tests cover
 mapped FE/data deletion, cancellation, mixed F5/F7 and replacement,
 fallback creation into active spare space, deletion and reuse on both
-bitmap and table media. Growing an existing file beyond its allocation,
-mapped metadata/directory allocation, in-partition spare pools, multiple
-maps and ISO/UDF Sparable bridges remain outside this profile. No Sparing
+bitmap and table media. Mapped metadata/directory allocation, in-partition spare pools, multiple
+maps and ISO/UDF Sparable bridges remain outside this profile. Growth
+beyond the original file allocation is described below. No Sparing
 Table entries are changed or newly invented.
+
+### Existing regular-file growth on Sparable media
+
+When a replacement exceeds its old embedded or external allocation,
+the standalone Sparable writer uses the atomic batch allocator. Other
+existing replacements that still fit retain their bounded in-place route.
+The growing file keeps its original FE, FID, logical tag location and
+unique ID. New ShortAD runs are fully planned before any old allocation
+is released, using identity sectors first and validated active spare
+packets when needed. A redirected retained FE is authorized separately
+from the former payload: only its exact sector, newly allocated runs and
+uniquely owned old runs may change. Former data is cleared and its logical
+blocks returned to the existing bitmap/table and LVID; file counts do not
+change on replacement. The same transaction can include ordinary mkdir,
+file creation and unlink. Regression cases force growth of an external
+mapped file and a mapped embedded FE into active spare space, verify
+old/new extent bytes, exact free counts, logical tags, unique IDs, mixed
+mkdir, subsequent deletion, insufficient capacity and staged rollback.
+Mapped directories and metadata remain unsupported, as do new packet
+remapping and multiple-map bridges.

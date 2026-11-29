@@ -2613,9 +2613,47 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         out=root/f'sparable-remapped-data-replaced-{table_allocator}'
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==replacement.read_bytes()
-        replacement.write_bytes(b'Z'*(B+1))
+        # Force growth to relocate into the same active spare packet,
+        # while the old logical block remains allocated until planning
+        # finishes. No identity run can hold this new payload.
+        grow=bytearray(mapped)
+        initial_grow=set_free(grow,[(17,15),(40,1)])
+        body=b'G'*(3*B)+b'FINAL'
+        replacement.write_bytes(body)
+        image.write_bytes(grow)
+        result=run(editor,image,'batchcancelstagedfixed','add','hello',
+                   replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==grow
+        run(editor,image,'add','hello',replacement)
+        grown=image.read_bytes()
+        count=(len(body)+B-1)//B
+        assert len(grown)==len(grow)
+        assert grown[560*B:561*B]==bytes(B)
+        assert grown[561*B:561*B+len(body)]==body
+        assert grown[561*B+len(body):(561+count)*B]==bytes(count*B-len(body))
+        assert grown[(561+count)*B:592*B]==grow[(561+count)*B:592*B]
+        assert grown[316*B:332*B]==grow[316*B:332*B]
+        assert grown[280*B:282*B]==grow[280*B:282*B]
+        assert grown[301*B:302*B]==grow[301*B:302*B]
+        assert grown[fe+160:fe+168]==grow[fe+160:fe+168]
+        assert struct.unpack_from('<II',grown,fe+176)==(len(body),17)
+        assert struct.unpack_from('<Q',grown,fe+64)[0]==count
+        assert struct.unpack_from('<I',grown,lvid+80)[0]==len(initial_grow)-count+1
+        out=root/f'sparable-grow-mapped-data-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==body
+        replacement.write_bytes(b'Z'*(50*B))
         run(editor,image,'add','hello',replacement,success=False)
-        assert image.read_bytes()==mapped
+        assert image.read_bytes()==grown
+        # Reuse the released old block after the committed relocation.
+        run(editor,image,'delete','hello')
+        freed_growth=image.read_bytes()
+        assert freed_growth[560*B:(561+count)*B]==bytes((count+1)*B)
+        assert struct.unpack_from('<I',freed_growth,lvid+80)[0]==len(initial_grow)+2
+        assert freed_growth[(561+count)*B:592*B]==grow[(561+count)*B:592*B]
+
+        image.write_bytes(mapped)
         replacement.write_bytes(b'REMAPPED MIXED')
         run(editor,image,'batch','add','hello',replacement,
             'mkdir','DATA','add','DATA/NEW.BIN',replacement)
@@ -2666,6 +2704,42 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==replacement.read_bytes()
 
+        # Grow a redirected embedded FE to external mapped data. Its
+        # logical ICB remains 17, and its new ShortAD starts at 18,
+        # never overlapping the retained FE in physical sector 561.
+        embedded_grow=bytearray(embedded_after)
+        initial_embedded=set_free(embedded_grow,[(16,1),(18,14),(40,1)])
+        image.write_bytes(embedded_grow)
+        body=b'H'*(4*B)+b'END'
+        replacement.write_bytes(body)
+        # A new directory and file join the same atomic growth batch.
+        run(editor,image,'batch','add','hello',replacement,
+            'mkdir','EXTRA')
+        embedded_grown=image.read_bytes()
+        count=(len(body)+B-1)//B
+        assert struct.unpack_from('<H',embedded_grown,561*B+34)[0]&7==0
+        assert struct.unpack_from('<I',embedded_grown,561*B+12)[0]==17
+        assert struct.unpack_from('<II',embedded_grown,561*B+176)==(len(body),18)
+        assert embedded_grown[561*B+160:561*B+168]==embedded_grow[561*B+160:561*B+168]
+        assert embedded_grown[562*B:562*B+len(body)]==body
+        assert embedded_grown[562*B+len(body):(562+count)*B]==bytes(count*B-len(body))
+        assert embedded_grown[560*B:561*B]==embedded_grow[560*B:561*B]
+        assert embedded_grown[(562+count)*B:592*B]==embedded_grow[(562+count)*B:592*B]
+        assert embedded_grown[316*B:332*B]==embedded_grow[316*B:332*B]
+        assert embedded_grown[280*B:282*B]==embedded_grow[280*B:282*B]
+        assert embedded_grown[302*B:303*B]==embedded_grow[302*B:303*B]
+        assert struct.unpack_from('<I',embedded_grown,lvid+80)[0]==len(initial_embedded)-count-1
+        out=root/f'sparable-grow-mapped-fe-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'hello').read_bytes()==body and (out/'EXTRA').is_dir()
+        run(editor,image,'batch','delete','hello','delete','EXTRA')
+        freed_embedded=image.read_bytes()
+        assert freed_embedded[561*B:(562+count)*B]==bytes((count+1)*B)
+        assert freed_embedded[560*B:561*B]==embedded_grow[560*B:561*B]
+        assert freed_embedded[(562+count)*B:592*B]==embedded_grow[(562+count)*B:592*B]
+        assert struct.unpack_from('<I',freed_embedded,lvid+80)[0]==len(initial_embedded)+1
+
+        image.write_bytes(embedded_after)
         # Delete a redirected embedded FE by its logical ICB address.
         # The original physical FE and neighboring spare bytes are inert.
         run(editor,image,'delete','hello')

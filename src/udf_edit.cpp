@@ -2688,6 +2688,9 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     std::vector<ArchiveChange> existing_changes;
     existing_changes.reserve(changes.size());
     std::set<std::string> changed_names;
+    // Only Sparable files that outgrow their original allocation are
+    // relocated. Other replacements keep their bounded in-place path.
+    std::set<std::string> sparing_relocated;
     for(const auto& change:changes) {
         const auto key=edit_path(change.path);
         need(changed_names.insert(fold(key)).second,
@@ -2723,9 +2726,23 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                     next=run.at+run.recorded;
                 }
             }
+            const bool sparing_growth=volume.has_sparing() && !change.remove &&
+                !change.directory && volume.files().count(key) &&
+                std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
+                std::filesystem::file_size(change.source)>
+                    replacement_capacity(volume.files().at(key).fe);
             validate_udf_existing_change(volume,change,mastering!=nullptr ||
-                                         fixed_shared,shared);
-            if(!change.remove && !mastering && !fixed_shared)
+                                         fixed_shared || sparing_growth,shared);
+            if(sparing_growth) {
+                need(!mastering && !coordinated && volume.has_allocation_map() &&
+                     std::filesystem::file_size(change.source)<=volume.image_size(),
+                     "UDF Sparable growth needs a bounded standalone writable allocator");
+                sparing_relocated.insert(key);
+                // Only the retained FE may be rewritten in place.
+                // Its old payload will be authorized separately after
+                // unique-ownership reclamation; new runs by allocation.
+                volume.authorize_sparing_replacement(volume.files().at(key),0);
+            } else if(!change.remove && !mastering && !fixed_shared)
                 volume.authorize_sparing_replacement(volume.files().at(key),
                                           std::filesystem::file_size(change.source));
             existing_changes.push_back(change);
@@ -2971,15 +2988,21 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     std::vector<ReplacementPlan> replacements;
     const bool fixed_existing=coordinated && coordinated->type1_fixed_shared_existing;
     const bool relocate_existing=mastering || fixed_existing;
-    if(relocate_existing)for(const auto& change:existing_changes) {
+    for(const auto& change:existing_changes) {
         if(change.remove)continue;
+        const auto key=edit_path(change.path);
+        if(!relocate_existing && !sparing_relocated.count(key))continue;
         edit_tick(progress);
-        const auto& old=volume.files().at(edit_path(change.path)).fe;
+        const auto& old=volume.files().at(key).fe;
         ReplacementPlan plan;
         plan.source=change.source;
         plan.at=old.at;
         plan.length=std::filesystem::file_size(change.source);
         plan.fe=old.bytes;
+        // Sparable FE tags always describe logical addresses, even
+        // when the FE itself or its new data uses an active spare.
+        if(sparing_relocated.count(key))
+            put32(plan.fe,12,volume.logical_of(old.at));
         const bool extended=u16(plan.fe,0)==266;
         const auto header=old.ad_offset;
         need(header<=block,"UDF replacement FE allocation header exceeds sector");
@@ -3222,10 +3245,11 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     std::uint64_t deleted_blocks=0;
     std::uint32_t deleted_files=0,deleted_dirs=0;
     for(const auto& change:existing_changes) {
-        const bool relocated=fixed_existing && !change.remove;
+        const auto key=edit_path(change.path);
+        const bool relocated=!change.remove &&
+            (fixed_existing || sparing_relocated.count(key));
         if(!change.remove && !relocated)continue;
         edit_tick(progress);
-        const auto key=edit_path(change.path);
         const bool is_directory=volume.directory_links().count(key)!=0;
         const auto& entry=is_directory?
             volume.directory_links().at(key):volume.files().at(key);
@@ -3317,7 +3341,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     }
     if(!relocate_existing)for(const auto& change:existing_changes) {
         edit_tick(progress);
-        if(change.remove)continue; // FID was patched in its parent payload.
+        if(change.remove || sparing_relocated.count(edit_path(change.path)))
+            continue; // FID was patched or replacement has a separate plan.
         write_udf_existing_replacement(
             out,volume.files().at(edit_path(change.path)),
             change.source,progress);
@@ -5142,14 +5167,20 @@ void edit_udf(const std::filesystem::path& image,
             need(volume.has_allocation_map(),
                  "UDF directory deletion requires valid allocation map and LVID");
     // A mixed creation/replacement/deletion batch shares one allocator and
-    // one atomic image commit. Existing-only edits retain their original
-    // bounded, non-allocating transaction path.
+    // one atomic image commit. Existing-only edits retain their bounded
+    // in-place path unless a Sparable regular file needs new data runs.
     if(volume.has_allocation_map() && std::any_of(changes.begin(),changes.end(),
         [&](const ArchiveChange& change) {
             const auto key=edit_path(change.path);
-            return change.remove ||
-                   (!volume.files().count(key) &&
-                    !volume.directories().count(key));
+            if(change.remove)return true;
+            const auto file=volume.files().find(key);
+            if(volume.has_sparing() && file!=volume.files().end() &&
+               !change.directory &&
+               std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)))
+                return std::filesystem::file_size(change.source)>
+                       replacement_capacity(file->second.fe);
+            return file==volume.files().end() &&
+                   !volume.directories().count(key);
         })) {
         create_udf_type1_batch(image,volume,changes,progress,
                                allow_bridge,validate_stage);
