@@ -1133,3 +1133,17 @@ external directory data, full-capacity refusal, tombstone-slot reuse,
 deletion and exact reclamation with both bitmap and table allocators.
 No new sparing entries, inactive-packet allocation, multi-extent
 directories, mapped volume descriptors, or ISO/UDF bridges are enabled.
+
+
+### Multi-extent directories on standalone Sparable media
+
+The batch writer allocates multiple ShortAD runs for directory data when
+necessary. Intermediate runs must be fully recorded and sector-aligned;
+the final run may end within a sector. Total allocation remains bounded
+by 8 MiB and the available FE descriptor slots. FIDs are parsed, retagged,
+updated and reused by logical stream offset, even across physical runs.
+Growth reserves the complete new stream before releasing old runs.
+Tests cover both allocators, two active replacement packets, cross-run
+FID deletion and reuse, cancellation, malformed intermediate lengths
+and complete reclamation. Non-Sparable multi-extent directories,
+mapped volume descriptors and bridge editing remain unsupported.

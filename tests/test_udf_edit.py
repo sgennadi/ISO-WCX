@@ -2937,6 +2937,75 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert final[280*B:282*B]==only_spare[280*B:282*B]
         assert struct.unpack_from('<I',final,lvid+80)[0]==len(initial)
 
+        # Two active packets with no contiguous run for a directory.
+        fragmented=bytearray(raw)
+        for loc in (280,281):
+            p32(fragmented,loc*B+64,48)
+            update_tag(fragmented,loc*B,72,loc)
+        fragmented[348*B:364*B]=b'Q'*(16*B)
+        initial_frag=set_free(fragmented,[(16,16),(40,5),(48,1)])
+        image.write_bytes(fragmented)
+        replacement.write_bytes(b'FRAGMENTED DIRECTORY PAYLOAD')
+        names=[f'M{i:02d}-'+'z'*99 for i in range(19)]
+        args=['mkdir','FRAG']
+        for name in names:args.extend(('add','FRAG/'+name,replacement))
+        result=run(editor,image,'batchcancelstagedfixed',*args,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==fragmented
+        run(editor,image,'batch',*args)
+        multi=image.read_bytes()
+        dir_fe=340*B
+        assert struct.unpack_from('<I',multi,dir_fe+172)[0]==16
+        assert struct.unpack_from('<IIII',multi,dir_fe+176)==(B,31,19*144-B,48)
+        assert struct.unpack_from('<Q',multi,dir_fe+64)[0]==2
+        assert struct.unpack_from('<I',multi,lvid+80)[0]==0
+        stream=multi[575*B:576*B]+multi[576*B:577*B]
+        for i in range(19):
+            pos=i*144
+            assert struct.unpack_from('<I',stream,pos+12)[0]==(31 if pos<B else 48)
+        assert multi[577*B:592*B]==fragmented[577*B:592*B]
+        assert multi[316*B:332*B]==fragmented[316*B:332*B]
+        assert multi[348*B:364*B]==fragmented[348*B:364*B]
+        assert multi[280*B:282*B]==fragmented[280*B:282*B]
+        out=root/f'multi-sparable-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert all((out/'FRAG'/name).read_bytes()==replacement.read_bytes() for name in names)
+        # FID at 2016 crosses the two independently mapped blocks.
+        crossing_name=names[14]
+        result=run(editor,image,'batchcancelstagedfixed','delete',
+                   'FRAG/'+crossing_name,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==multi
+        run(editor,image,'delete','FRAG/'+crossing_name)
+        deleted=image.read_bytes()
+        assert deleted[575*B+2016+18]&4
+        assert struct.unpack_from('<I',deleted,lvid+80)[0]==1
+        run(editor,image,'add','FRAG/'+crossing_name,replacement)
+        reused_multi=image.read_bytes()
+        assert struct.unpack_from('<I',reused_multi,lvid+80)[0]==0
+        assert struct.unpack_from('<IIII',reused_multi,dir_fe+176)==(B,31,19*144-B,48)
+        out=root/f'multi-sparable-reused-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert all((out/'FRAG'/name).read_bytes()==replacement.read_bytes() for name in names)
+        bad_multi=bytearray(reused_multi)
+        p32(bad_multi,dir_fe+176,B-4)
+        p32(bad_multi,dir_fe+184,19*144-B+4)
+        update_tag(bad_multi,dir_fe,192,40)
+        image.write_bytes(bad_multi)
+        run(editor,image,'delete','FRAG/'+crossing_name,success=False)
+        assert image.read_bytes()==bad_multi
+        image.write_bytes(reused_multi)
+        args=[]
+        for name in names:args.extend(('delete','FRAG/'+name))
+        run(editor,image,'batch',*args)
+        run(editor,image,'delete','FRAG')
+        reclaimed=image.read_bytes()
+        assert reclaimed[560*B:577*B]==bytes(17*B)
+        assert reclaimed[577*B:592*B]==fragmented[577*B:592*B]
+        assert reclaimed[316*B:332*B]==fragmented[316*B:332*B]
+        assert reclaimed[348*B:364*B]==fragmented[348*B:364*B]
+        assert struct.unpack_from('<I',reclaimed,lvid+80)[0]==len(initial_frag)
+
         # Reject allocation into a free mapped ICB still named by a
         # dangling deleted FID. Inactive spare space is not capacity.
         dangling=bytearray(raw)

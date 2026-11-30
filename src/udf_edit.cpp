@@ -167,6 +167,18 @@ struct DataRun {
     std::uint64_t at{},recorded{};
     std::uint32_t logical{},blocks{};
 };
+// Translate a logical directory-stream byte offset to its FID tag LBA.
+// All intermediate runs are fully recorded, block-aligned allocations.
+std::uint32_t directory_stream_lba(const std::vector<DataRun>& runs,
+                                   std::uint64_t offset) {
+    for(const auto& run:runs) {
+        const auto capacity=std::uint64_t(run.blocks)*block;
+        if(offset<capacity)
+            return run.logical+static_cast<std::uint32_t>(offset/block);
+        offset-=capacity;
+    }
+    throw EditUnsupported("UDF directory FID offset exceeds ShortAD allocation");
+}
 struct Fe {
     Bytes bytes;
     std::uint64_t at{},data_at{},size{},capacity{},recorded{};
@@ -178,7 +190,7 @@ struct Fe {
 struct File {
     Fe fe;
     std::uint64_t fid_at{};
-    std::size_t fid_bytes{};
+    std::size_t fid_bytes{},fid_offset{};
     std::uint64_t parent_at{};
     bool parent_embedded{};
 };
@@ -692,10 +704,7 @@ public:
                  "UDF Sparable directory FE has a dangling deleted FID");
             sparing_authorized_writes_.push_back({dir.at,block});
         }
-        if(!relocate && dir.storage==0) {
-            need(dir.runs.size()==1,
-                 "UDF Sparable directory must have a single ShortAD");
-            const auto& run=dir.runs.front();
+        if(!relocate && dir.storage==0)for(const auto& run:dir.runs) {
             const Location range{run.at,std::uint64_t(run.blocks)*block};
             if(sparing_logical(range))
                 sparing_authorized_writes_.push_back(range);
@@ -1719,10 +1728,18 @@ private:
             need(fe.size<=fe.recorded,
                  "UDF file InformationLength exceeds ShortAD data");
             fe.data_at=fe.runs.front().at;
-            need(fe.type!=4 || fe.runs.size()==1,
-                 "multi-extent UDF directories are not yet writable");
+            if(fe.type==4 && fe.runs.size()>1) {
+                need(sparing_packet_ && bitmap_ && fe.size==fe.recorded &&
+                     fe.capacity<=max_dir &&
+                     u64(fe.bytes,type==261?64u:72u)==fe.capacity/block,
+                     "unsupported UDF multi-extent directory geometry");
+                for(std::size_t i=0;i+1<fe.runs.size();++i)
+                    need(fe.runs[i].recorded==std::uint64_t(fe.runs[i].blocks)*block,
+                         "UDF multi-extent directory has a partial intermediate run");
+            }
         }
-        if(sparing_logical({fe.at,block}) ||
+        if((fe.type==4 && fe.runs.size()>1) ||
+           sparing_logical({fe.at,block}) ||
            std::any_of(fe.runs.begin(),fe.runs.end(),[&](const DataRun& run) {
                return sparing_logical({run.at,std::uint64_t(run.blocks)*block}).has_value();
            })) {
@@ -1735,7 +1752,18 @@ private:
     Bytes directory_data(const Fe& fe) {
         need(fe.type==4 && fe.size<=max_dir,
              "unsupported oversized or invalid UDF directory");
-        return read(fe.data_at,static_cast<std::size_t>(fe.size));
+        if(fe.runs.size()<=1)
+            return read(fe.data_at,static_cast<std::size_t>(fe.size));
+        Bytes payload;
+        payload.reserve(static_cast<std::size_t>(fe.size));
+        for(const auto& run:fe.runs) {
+            need(payload.size()<=fe.size && run.recorded<=fe.size-payload.size(),
+                 "UDF multi-extent directory stream exceeds InformationLength");
+            const auto part=read(run.at,static_cast<std::size_t>(run.recorded));
+            payload.insert(payload.end(),part.begin(),part.end());
+        }
+        need(payload.size()==fe.size,"UDF multi-extent directory stream is incomplete");
+        return payload;
     }
     void walk(std::uint32_t lba,std::uint16_t map,
               const std::string& prefix,unsigned depth) {
@@ -1751,9 +1779,11 @@ private:
             reserved_.push_back({{run.at,std::uint64_t(run.blocks)*block},
                                   directory.at});
         const auto data=directory_data(directory);
-        const bool mapped_directory=sparing_logical({directory.at,block}).has_value() ||
-            (directory.storage==0 &&
-             sparing_logical({directory.data_at,directory.capacity}).has_value());
+        const bool mapped_directory=directory.runs.size()>1 ||
+            sparing_logical({directory.at,block}).has_value() ||
+            std::any_of(directory.runs.begin(),directory.runs.end(),[&](const DataRun& run) {
+                return sparing_logical({run.at,std::uint64_t(run.blocks)*block}).has_value();
+            });
         for(std::size_t p=0;p<data.size();) {
             const auto remaining=data.size()-p;
             if(remaining<38) {
@@ -1787,7 +1817,7 @@ private:
                  "UDF FID exceeds directory logical length");
             if(mapped_directory) {
                 const auto expected=directory.storage==3?lba:
-                    directory.runs.front().logical+static_cast<std::uint32_t>(p/block);
+                    directory_stream_lba(directory.runs,p);
                 const auto covered=16u+u16(data,p+10);
                 need(u32(data,p+12)==expected && covered>=38u+impl+n &&
                      covered<=len,
@@ -1816,7 +1846,8 @@ private:
                     // A duplicate parent reservation would reject safe reclaim.
                     File link;
                     link.fe=std::move(child);
-                    link.fid_at=directory.data_at+p;
+                    link.fid_at=directory.runs.size()>1?0:directory.data_at+p;
+                    link.fid_offset=p;
                     link.fid_bytes=len;
                     link.parent_at=directory.at;
                     link.parent_embedded=directory.storage==3;
@@ -1830,7 +1861,8 @@ private:
                                               child.at});
                     File file;
                     file.fe=std::move(child);
-                    file.fid_at=directory.data_at+p;
+                    file.fid_at=directory.runs.size()>1?0:directory.data_at+p;
+                    file.fid_offset=p;
                     file.fid_bytes=len;
                     file.parent_at=directory.at;
                     file.parent_embedded=directory.storage==3;
@@ -2160,7 +2192,8 @@ Bytes encode_udf_cs0(std::string_view component) {
 // Retag every existing FID before relocating an embedded directory to a
 // standalone ShortAD sector. A FID's TagLocation refers to the sector holding
 // that FID, not the directory's (now different) File Entry block.
-void retag_directory_fids(Bytes& bytes,std::uint32_t logical) {
+void retag_directory_fids(Bytes& bytes,std::uint32_t logical,
+                          const std::vector<DataRun>* runs=nullptr) {
     for(std::size_t p=0;p<bytes.size();) {
         const auto remaining=bytes.size()-p;
         if(remaining<38) {
@@ -2192,8 +2225,9 @@ void retag_directory_fids(Bytes& bytes,std::uint32_t logical) {
              "UDF relocation would truncate an existing FID");
         const auto crc_bytes=16u+u16(bytes,p+10);
         need(crc_bytes<=record,"UDF FID CRC would exceed record");
-        put32(bytes,p+12,logical+static_cast<std::uint32_t>(p/block));
-        tag_update(bytes,p,crc_bytes);
+        put32(bytes,p+12,runs?directory_stream_lba(*runs,p):
+              logical+static_cast<std::uint32_t>(p/block));
+        tag_update(bytes,p,runs?record:crc_bytes);
         p+=record;
     }
 }
@@ -2205,7 +2239,8 @@ struct FreeFidSlot {
     std::size_t offset=0,span=0;
 };
 std::vector<FreeFidSlot> collect_free_fid_slots(
-        const Bytes& payload,std::uint32_t first_logical) {
+        const Bytes& payload,std::uint32_t first_logical,
+        const std::vector<DataRun>* runs=nullptr) {
     std::vector<FreeFidSlot> slots;
     for(std::size_t p=0;p<payload.size();) {
         const auto remaining=payload.size()-p;
@@ -2244,7 +2279,8 @@ std::vector<FreeFidSlot> collect_free_fid_slots(
                         [](std::uint8_t value){return value==0;});
         if(is_file_tombstone && cleared_icb && span<=4096u &&
            u16(payload,p+10)+16u<=span &&
-           u32(payload,p+12)==first_logical+static_cast<std::uint32_t>(p/block))
+           u32(payload,p+12)==(runs?directory_stream_lba(*runs,p):
+               first_logical+static_cast<std::uint32_t>(p/block)))
             slots.push_back({p,span});
         p+=span;
     }
@@ -2894,7 +2930,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         std::vector<FreeFidSlot> free_slots;
         std::set<std::size_t> reused_offsets;
         bool preexisting=false;
-        std::uint32_t final_lba=0;
+        std::vector<DataRun> final_runs;
         std::uint32_t old_blocks=0;
         std::uint32_t new_blocks=0;
         bool external=false;
@@ -2947,7 +2983,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             state.free_slots=collect_free_fid_slots(
                 state.payload,state.original.storage==3?
                     volume.logical_of(state.original.at):
-                    volume.logical_of(state.original.data_at));
+                    volume.logical_of(state.original.data_at),
+                state.original.runs.size()>1?&state.original.runs:nullptr);
             state.preexisting=true;
             parent_it=parents.emplace(p.parent,std::move(state)).first;
         }
@@ -2960,7 +2997,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
              parent_fe.ad_offset<=block &&
              parent_fe.ads<=block-parent_fe.ad_offset &&
              (parent_fe.storage!=3 || parent_fe.size<=parent_fe.ads) &&
-             (parent_fe.storage!=0 || parent_fe.runs.size()==1),
+             (parent_fe.storage!=0 || parent_fe.runs.size()==1 ||
+              (volume.has_sparing() && !parent_fe.runs.empty())),
              "UDF batch parent allocation layout is unsupported");
         ChildPlan child;
         child.key=p.key;
@@ -3160,10 +3198,9 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             at=parents.emplace(parent_key,std::move(plan)).first;
         }
         auto& parent=at->second;
-        need(parent.original.at==existing.parent_at &&
-             existing.fid_at>=parent.original.data_at,
+        need(parent.original.at==existing.parent_at,
              "UDF deleted FID refers to the wrong parent");
-        const auto relative=existing.fid_at-parent.original.data_at;
+        const auto relative=existing.fid_offset;
         need(relative<=parent.payload.size() &&
              existing.fid_bytes<=parent.payload.size()-relative,
              "UDF deleted FID lies outside directory payload");
@@ -3216,9 +3253,26 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             static_cast<std::uint32_t>((length+block-1u)/block):0u;
         parent.old_blocks=relocate && fe.storage==0?
             static_cast<std::uint32_t>(fe.capacity/block):0u;
-        parent.final_lba=relocate?
-            volume.allocate_namespace_blocks(parent.new_blocks):
-            (fe.storage==0?volume.logical_of(fe.data_at):0u);
+        if(relocate) {
+            if(volume.has_sparing()) {
+                parent.final_runs=volume.allocate_file_data(
+                    length,(block-fe.ad_offset)/8u);
+            } else {
+                const auto logical=volume.allocate_namespace_blocks(parent.new_blocks);
+                parent.final_runs.push_back({volume.namespace_absolute(logical,parent.new_blocks),
+                                             length,logical,parent.new_blocks});
+            }
+        } else if(parent.external) {
+            parent.final_runs=fe.runs;
+            need(!parent.final_runs.empty(),"UDF directory has no retained ShortAD");
+            std::uint64_t prefix=0;
+            for(std::size_t i=0;i+1<parent.final_runs.size();++i)
+                prefix+=parent.final_runs[i].recorded;
+            auto& last=parent.final_runs.back();
+            need(length>prefix && length-prefix<=std::uint64_t(last.blocks)*block,
+                 "UDF directory update exceeds its final ShortAD");
+            last.recorded=length-prefix;
+        }
         record_allocation(parent.new_blocks);
 
         parent.fe_write=fe.bytes;
@@ -3237,7 +3291,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(parent.external) {
             parent.content_write=parent.payload;
             if(relocate && !parent.payload.empty())
-                retag_directory_fids(parent.content_write,parent.final_lba);
+                retag_directory_fids(parent.content_write,parent.final_runs.front().logical,
+                    volume.has_sparing()?&parent.final_runs:nullptr);
             const auto capacity=relocate?
                 std::uint64_t(parent.new_blocks)*block:fe.capacity;
             need(length<=capacity && capacity<=max_dir,
@@ -3260,7 +3315,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             put16(fid,0,257);
             put16(fid,2,2);
             put32(fid,12,parent.external?
-                  parent.final_lba+static_cast<std::uint32_t>(fid_at/block):
+                  directory_stream_lba(parent.final_runs,fid_at):
                   volume.logical_of(fe.at));
             put16(fid,16,1);
             fid[18]=item.directory?2u:0u;
@@ -3292,37 +3347,49 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             if(!item.reused)at+=fid.size();
         }
         need(at==length,"UDF batch FID payload length mismatch");
-        if(relocate) {
-            need(fe.ad_offset+8u<=block,
-                 "UDF batch cannot relocate parent with nonempty AD header");
-            std::fill(parent.fe_write.begin()+
-                      static_cast<std::ptrdiff_t>(fe.ad_offset),
-                      parent.fe_write.end(),std::uint8_t{0});
-            put16(parent.fe_write,34,
-                  static_cast<std::uint16_t>(u16(parent.fe_write,34)&~7u));
-            put32(parent.fe_write,ad_length_field,8u);
-            put32(parent.fe_write,fe.ad_offset,
-                  static_cast<std::uint32_t>(length));
-            put32(parent.fe_write,fe.ad_offset+4u,parent.final_lba);
-            put64(parent.fe_write,extended?72u:64u,parent.new_blocks);
-        } else if(parent.external) {
-            put32(parent.fe_write,fe.ad_offset,
-                  static_cast<std::uint32_t>(length));
+        if(parent.external) {
+            const auto ad_bytes=parent.final_runs.size()*8u;
+            need(ad_bytes && ad_bytes<=block-fe.ad_offset,
+                 "UDF directory ShortAD array exceeds FE");
+            if(relocate) {
+                std::fill(parent.fe_write.begin()+
+                          static_cast<std::ptrdiff_t>(fe.ad_offset),
+                          parent.fe_write.end(),std::uint8_t{0});
+                put16(parent.fe_write,34,
+                      static_cast<std::uint16_t>(u16(parent.fe_write,34)&~7u));
+                put64(parent.fe_write,extended?72u:64u,parent.new_blocks);
+            }
+            put32(parent.fe_write,ad_length_field,static_cast<std::uint32_t>(ad_bytes));
+            std::uint64_t recorded=0,allocated_blocks=0;
+            for(std::size_t i=0;i<parent.final_runs.size();++i) {
+                const auto& run=parent.final_runs[i];
+                need(run.recorded>0 && run.recorded<=0x3fffffffu &&
+                     (i+1==parent.final_runs.size() ||
+                      run.recorded==std::uint64_t(run.blocks)*block),
+                     "invalid UDF directory ShortAD length");
+                put32(parent.fe_write,fe.ad_offset+8u*i,
+                      static_cast<std::uint32_t>(run.recorded));
+                put32(parent.fe_write,fe.ad_offset+8u*i+4u,run.logical);
+                recorded+=run.recorded;
+                allocated_blocks+=run.blocks;
+            }
+            need(recorded==length &&
+                 allocated_blocks==(relocate?parent.new_blocks:fe.capacity/block),
+                 "UDF directory ShortAD accounting mismatch");
+            tag_update(parent.fe_write,0,fe.ad_offset+ad_bytes);
         } else {
             put32(parent.fe_write,ad_length_field,
                   static_cast<std::uint32_t>(length));
+            tag_update(parent.fe_write,0,fe.ad_offset+
+                       static_cast<std::size_t>(length));
         }
-        tag_update(parent.fe_write,0,parent.external?
-                   fe.ad_offset+8u:fe.ad_offset+
-                   static_cast<std::size_t>(length));
     }
     std::uint64_t released=0;
     for(const auto& [key,parent]:parents) {
         (void)key;
         if(parent.old_blocks) {
-            volume.release_directory_blocks(
-                parent.original.at,parent.original.data_at,
-                parent.old_blocks);
+            for(const auto& run:parent.original.runs)
+                volume.release_directory_blocks(parent.original.at,run.at,run.blocks);
             released+=parent.old_blocks;
         }
     }
@@ -3437,12 +3504,23 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         (void)key;
         edit_tick(progress);
         if(parent.old_blocks)
-            staged_write(out,parent.original.data_at,
-                         Bytes(std::size_t(parent.old_blocks)*block,0));
-        if(parent.external)
-            staged_write(out,parent.new_blocks?
-                         volume.namespace_absolute(parent.final_lba,parent.new_blocks):
-                         parent.original.data_at,parent.content_write);
+            for(const auto& run:parent.original.runs)
+                staged_zero(out,run.at,std::uint64_t(run.blocks)*block,progress);
+        if(parent.external) {
+            std::size_t offset=0;
+            for(const auto& run:parent.final_runs) {
+                const auto bytes=std::size_t(run.blocks)*block;
+                need(offset<=parent.content_write.size() &&
+                     bytes<=parent.content_write.size()-offset,
+                     "UDF directory staged write exceeds planned stream");
+                staged_write(out,run.at,Bytes(
+                    parent.content_write.begin()+static_cast<std::ptrdiff_t>(offset),
+                    parent.content_write.begin()+static_cast<std::ptrdiff_t>(offset+bytes)));
+                offset+=bytes;
+            }
+            need(offset==parent.content_write.size(),
+                 "UDF directory staged write left unwritten stream bytes");
+        }
         staged_write(out,parent.original.at,parent.fe_write);
     }
     // Wipe released FE and data after FIDs lose their ICB pointers.
@@ -3512,10 +3590,12 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(!mastering)for(const auto& [key,parent]:parents) {
             (void)key;
             if(!parent.old_blocks)continue;
-            const auto start=strict.logical_of(parent.original.data_at,parent.old_blocks);
-            for(std::uint32_t i=0;i<parent.old_blocks;++i)
-                need(strict.is_free(start+i),
-                     "UDF superseded directory sector remains allocated after staging");
+            for(const auto& run:parent.original.runs) {
+                const auto start=strict.logical_of(run.at,run.blocks);
+                for(std::uint32_t i=0;i<run.blocks;++i)
+                    need(strict.is_free(start+i),
+                         "UDF superseded directory sector remains allocated after staging");
+            }
         }
         for(const auto& child:children) {
             need(child.directory?
@@ -5310,6 +5390,7 @@ void edit_udf(const std::filesystem::path& image,
         edit_tick(progress);
         const auto& target=volume.files().at(edit_path(change.path));
         if(change.remove) {
+            need(target.fid_at!=0,"UDF fragmented directory deletion requires the batch allocator");
             auto fid=staged_read(out,target.fid_at,target.fid_bytes);
             tag_check(fid,0,257);
             need(!(fid[18]&0x0cu),"UDF directory entry is already deleted");
