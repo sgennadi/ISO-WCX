@@ -2649,8 +2649,9 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             run(inspector,image,'--extract',out)
             assert (out/'hello').read_bytes()==b'world'
             assert all((out/name).read_bytes()==replacement.read_bytes() for name in names)
-        # Fail closed when only defective packets are free.
-        no_safe=bytearray(raw);set_free(no_safe,[(16,16)])
+        # Fail closed when the only available active spare block is
+        # insufficient for a new external file's FE plus payload.
+        no_safe=bytearray(raw);set_free(no_safe,[(16,1)])
         # Valid remapped live object: replacement and reclamation
         # must address its active physical spare, not its defective
         # nominal sector.
@@ -2865,6 +2866,93 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'AGAIN.BIN').read_bytes()==body
         assert image.read_bytes()[316*B:332*B]==fallback[316*B:332*B]
 
+        # No identity blocks are free. New FEs, directory FID streams
+        # and file payloads must use the already active replacement map.
+        only_spare=bytearray(raw)
+        initial=set_free(only_spare,[(16,16)])
+        image.write_bytes(only_spare)
+        replacement.write_bytes(b'MAPPED FE AND DIRECTORY')
+        result=run(editor,image,'batchcancelstagedfixed','mkdir','FOLDER',
+                   'add','FOLDER/NEW.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==only_spare
+        run(editor,image,'batch','mkdir','FOLDER','add','FOLDER/NEW.BIN',replacement)
+        active=image.read_bytes()
+        dir_at=560*B;file_at=561*B
+        assert struct.unpack_from('<H',active,dir_at)[0]==261
+        assert active[dir_at+27]==4
+        assert struct.unpack_from('<I',active,dir_at+12)[0]==16
+        assert struct.unpack_from('<I',active,dir_at+176+12)[0]==16
+        assert struct.unpack_from('<I',active,dir_at+176+24)[0]==17
+        assert struct.unpack_from('<I',active,file_at+12)[0]==17
+        assert active[file_at+27]==5
+        assert active[file_at+176:file_at+176+replacement.stat().st_size]==replacement.read_bytes()
+        assert active[562*B:592*B]==only_spare[562*B:592*B]
+        assert struct.unpack_from('<I',active,lvid+80)[0]==len(initial)-2
+        out=root/f'mapped-new-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert (out/'FOLDER'/'NEW.BIN').read_bytes()==replacement.read_bytes()
+        run(editor,image,'delete','FOLDER/NEW.BIN')
+        run(editor,image,'delete','FOLDER')
+        cleared=image.read_bytes()
+        assert cleared[560*B:562*B]==bytes(2*B)
+        assert cleared[562*B:592*B]==only_spare[562*B:592*B]
+        assert struct.unpack_from('<I',cleared,lvid+80)[0]==len(initial)
+
+        # Force the new mapped directory to spill its FID stream out
+        # of the embedded FE. Fourteen 144-byte FIDs need one sector.
+        image.write_bytes(only_spare)
+        names=[f'N{i:02d}-'+'x'*99 for i in range(14)]
+        args=['mkdir','DATA']
+        for name in names:args.extend(('add','DATA/'+name,replacement))
+        run(editor,image,'batch',*args)
+        full=image.read_bytes()
+        assert struct.unpack_from('<H',full,dir_at+34)[0]&7==0
+        assert struct.unpack_from('<II',full,dir_at+176)==(2016,31)
+        assert struct.unpack_from('<Q',full,dir_at+64)[0]==1
+        assert struct.unpack_from('<I',full,lvid+80)[0]==0
+        assert full[316*B:332*B]==only_spare[316*B:332*B]
+        assert full[280*B:282*B]==only_spare[280*B:282*B]
+        assert full[576*B:592*B]==only_spare[576*B:592*B]
+        for offset in range(0,2016,144):
+            assert struct.unpack_from('<I',full,575*B+offset+12)[0]==31
+        out=root/f'mapped-full-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert all((out/'DATA'/name).read_bytes()==replacement.read_bytes() for name in names)
+        run(editor,image,'add','DATA/EXTRA.BIN',replacement,success=False)
+        assert image.read_bytes()==full
+        run(editor,image,'delete','DATA/'+names[0])
+        run(editor,image,'add','DATA/'+names[0],replacement)
+        reused_dir=image.read_bytes()
+        assert struct.unpack_from('<I',reused_dir,lvid+80)[0]==0
+        assert struct.unpack_from('<II',reused_dir,dir_at+176)==(2016,31)
+        args=[]
+        for name in names:args.extend(('delete','DATA/'+name))
+        run(editor,image,'batch',*args)
+        run(editor,image,'delete','DATA')
+        final=image.read_bytes()
+        assert final[560*B:576*B]==bytes(16*B)
+        assert final[576*B:592*B]==only_spare[576*B:592*B]
+        assert final[316*B:332*B]==only_spare[316*B:332*B]
+        assert final[280*B:282*B]==only_spare[280*B:282*B]
+        assert struct.unpack_from('<I',final,lvid+80)[0]==len(initial)
+
+        # Reject allocation into a free mapped ICB still named by a
+        # dangling deleted FID. Inactive spare space is not capacity.
+        dangling=bytearray(raw)
+        tomb=fid(316,'OLD.BIN')
+        tomb[18]|=4
+        update_tag(tomb,0,len(tomb),1)
+        payload=fid(302,'hello')+tomb
+        globals()['fe'](dangling,301,payload,directory=True)
+        set_free(dangling,[(16,1)])
+        image.write_bytes(dangling)
+        run(editor,image,'add','BLOCKED.BIN',replacement,success=False)
+        assert image.read_bytes()==dangling
+
+        # Restore a sufficiently large source for the insufficient-space
+        # and corrupt-layout negative cases below.
+        replacement.write_bytes(body)
         # Reject a logical AD crossing the end of a redirected packet
         # instead of extending a physical write past its spare pool.
         crossing=bytearray(live)

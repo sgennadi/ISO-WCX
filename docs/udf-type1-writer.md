@@ -1112,6 +1112,24 @@ allocation, a new identity-only run is reserved before releasing the
 old one; FIDs are retagged and the old external spare blocks are
 scrubbed and returned to the allocator. Nominal defective sectors,
 sparing tables, inactive spare packets and neighboring sectors are
-unchanged. New mapped FE allocation, new mapped directory allocation,
-multi-extent directories and mapped volume descriptors remain outside
-this profile.
+unchanged. The original identity-only allocation restriction is
+extended by the fallback below. Multi-extent directories and mapped
+volume descriptors remain outside this profile.
+
+### New namespace allocation in active Sparable packets
+
+The standalone single-map batch writer can now create regular-file FEs,
+directory FEs and contiguous directory ShortAD runs in already active
+replacement packets when no suitable identity run is available. Each
+allocation must fit entirely within one packet, have free logical
+bitmap/table entries, exclude dangling deleted ICBs and have no live
+physical overlap. Logical FID and AD addresses are retained; staged
+writes use explicitly resolved physical addresses. Newly reserved mapped
+ranges are authorized once, including a newly created embedded directory
+FE that is subsequently populated in the same batch. Old directory
+runs are independently checked free after relocation. Tests cover
+mapped-only F5/F7, staged cancellation, a fully occupied packet with
+external directory data, full-capacity refusal, tombstone-slot reuse,
+deletion and exact reclamation with both bitmap and table allocators.
+No new sparing entries, inactive-packet allocation, multi-extent
+directories, mapped volume descriptors, or ISO/UDF bridges are enabled.

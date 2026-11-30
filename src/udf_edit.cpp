@@ -275,8 +275,8 @@ public:
             if(tag==8) break;
         }
         // Identify recognized Type-2 maps before generic rejection.
-        // A separate bounded sparable profile below authorizes only
-        // identity-mapped live objects; virtual LBAs never use Type1.
+        // A separate bounded sparable profile below authorizes validated
+        // active replacement packets; virtual LBAs never use Type1.
         bool sparable=false;
         if(!lvd.empty()) {
             const auto bytes=u32(lvd,264), count=u32(lvd,268);
@@ -823,7 +823,8 @@ public:
     // validated run before writing any staged file content; bitmap changes
     // stay in memory until the entire image transaction is committed.
     [[nodiscard]] std::uint32_t allocate_blocks(std::uint32_t count,
-            std::uint64_t limit_lba=std::numeric_limits<std::uint64_t>::max()) {
+            std::uint64_t limit_lba=std::numeric_limits<std::uint64_t>::max(),
+            bool allow_mapped_namespace=false) {
         need(bitmap_.has_value(),
              "UDF creation requires a validated bitmap or Unallocated Space Table");
         need(count>0 && count<=partition_blocks_,
@@ -851,12 +852,57 @@ public:
             if(run==end-start)break;
             start+=run+1;
         }
+        // Only namespace FE/directory allocation in the standalone
+        // Sparable profile may fall back to an active spare. A bounded
+        // absolute-LBA request (e.g. ISO metadata) never uses this path.
+        // Search each packet separately, never coalesce adjacent maps.
+        if(allow_mapped_namespace && sparing_packet_ &&
+           limit_lba==std::numeric_limits<std::uint64_t>::max() &&
+           count<=sparing_packet_) {
+            need(external_blocks_.empty(),
+                 "UDF mapped namespace allocation requires standalone media");
+            for(const auto& [logical,spare]:sparing_redirects_) {
+                (void)spare;
+                const auto packet_end=logical+sparing_packet_;
+                const auto available=[&](std::uint32_t at) {
+                    return bitmap_free(bitmap,at) &&
+                           !deleted_icbs_.count(physical(at,1,true));
+                };
+                for(auto start=std::max(logical,allocation_start_);
+                    start<packet_end;) {
+                    if(!available(start)){++start;continue;}
+                    std::uint32_t run=0;
+                    while(run<count && run<packet_end-start &&
+                          available(start+run))++run;
+                    if(run==count) {
+                        const Location candidate{
+                            physical(start,count,true),
+                            std::uint64_t(count)*block};
+                        need(sparing_logical(candidate)==start,
+                             "UDF mapped namespace allocation has invalid inverse mapping");
+                        for(const auto& object:reserved_)
+                            need(!intersects(candidate,object.range),
+                                 "UDF bitmap contradicts a mapped namespace extent");
+                        for(std::uint32_t i=0;i<count;++i)
+                            bitmap_reserve(bitmap,start+i);
+                        reserved_.push_back({candidate,0});
+                        sparing_authorized_writes_.push_back(candidate);
+                        return start;
+                    }
+                    if(run==packet_end-start)break;
+                    start+=run+1;
+                }
+            }
+        }
         throw EditUnsupported(external_blocks_.empty()?
             "UDF bitmap has no sufficiently long free run":
             "UDF Bridge has no safe contiguous run outside immutable ISO/boot extents");
     }
     [[nodiscard]] std::uint32_t allocate_block() {
         return allocate_blocks(1);
+    }
+    [[nodiscard]] std::uint32_t allocate_namespace_blocks(std::uint32_t count) {
+        return allocate_blocks(count,std::numeric_limits<std::uint64_t>::max(),true);
     }
     // Keep only the largest candidate free runs. UDF's 30-bit ShortAD length
     // is split on aligned block boundaries; one FE has finitely many AD slots.
@@ -1176,6 +1222,10 @@ public:
     [[nodiscard]] std::uint64_t absolute(std::uint32_t logical) const {
         return physical(logical);
     }
+    [[nodiscard]] std::uint64_t namespace_absolute(std::uint32_t logical,
+                                                   std::uint64_t count=1) const {
+        return physical(logical,count,true);
+    }
     [[nodiscard]] std::uint32_t logical_of(std::uint64_t at,
                                          std::uint64_t count=1) const {
         need(count && count<=partition_blocks_,
@@ -1465,10 +1515,10 @@ private:
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
     std::vector<Interval> reserved_;
-    // Active remapping is supported for regular-file and existing
-    // single-ShortAD directory objects within a replacement packet.
-    // New regular-file payload may use active spare sectors as fallback;
-    // newly allocated FEs and directory runs remain identity-only.
+    // Active remapping supports regular-file and single-ShortAD
+    // directory objects within validated replacement packets. New
+    // namespace allocations prefer identity sectors; active spare
+    // allocations are a bounded fallback, never a new remapping.
     std::uint32_t sparing_packet_=0;
     std::set<std::uint32_t> sparing_defects_;
     std::map<std::uint32_t,std::uint32_t> sparing_redirects_;
@@ -2917,7 +2967,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         child.source=p.change.source;
         child.directory=p.change.directory;
         child.length=p.length;
-        child.lba=volume.allocate_block();
+        child.lba=volume.allocate_namespace_blocks(1);
         record_allocation(1);
         const bool shared=coordinated &&
             coordinated->shared_additions.count(p.key)!=0;
@@ -2990,7 +3040,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(p.change.directory) {
             ParentPlan nested;
             nested.original.bytes=child.fe;
-            nested.original.at=volume.absolute(child.lba);
+            nested.original.at=volume.namespace_absolute(child.lba);
             nested.original.data_at=nested.original.at+fe_header;
             nested.original.size=0;
             nested.original.capacity=block-fe_header;
@@ -3167,7 +3217,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         parent.old_blocks=relocate && fe.storage==0?
             static_cast<std::uint32_t>(fe.capacity/block):0u;
         parent.final_lba=relocate?
-            volume.allocate_blocks(parent.new_blocks):
+            volume.allocate_namespace_blocks(parent.new_blocks):
             (fe.storage==0?volume.logical_of(fe.data_at):0u);
         record_allocation(parent.new_blocks);
 
@@ -3332,7 +3382,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                     coordinated->iso_metadata_blocks*block,progress);
     for(const auto& child:children) {
         edit_tick(progress);
-        staged_write(out,volume.absolute(child.lba),child.fe);
+        staged_write(out,volume.namespace_absolute(child.lba),child.fe);
         if(!child.runs.empty()) {
             std::ifstream source(child.source,std::ios::binary);
             need(bool(source),"cannot open UDF batch data source");
@@ -3390,7 +3440,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             staged_write(out,parent.original.data_at,
                          Bytes(std::size_t(parent.old_blocks)*block,0));
         if(parent.external)
-            staged_write(out,parent.new_blocks?volume.absolute(parent.final_lba):
+            staged_write(out,parent.new_blocks?
+                         volume.namespace_absolute(parent.final_lba,parent.new_blocks):
                          parent.original.data_at,parent.content_write);
         staged_write(out,parent.original.at,parent.fe_write);
     }
@@ -3457,6 +3508,14 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             for(std::uint64_t i=0;i<region.bytes/block;++i)
                 need(strict.is_free(start+static_cast<std::uint32_t>(i)),
                      "UDF reclaimed sector remains allocated after staging");
+        }
+        if(!mastering)for(const auto& [key,parent]:parents) {
+            (void)key;
+            if(!parent.old_blocks)continue;
+            const auto start=strict.logical_of(parent.original.data_at,parent.old_blocks);
+            for(std::uint32_t i=0;i<parent.old_blocks;++i)
+                need(strict.is_free(start+i),
+                     "UDF superseded directory sector remains allocated after staging");
         }
         for(const auto& child:children) {
             need(child.directory?
