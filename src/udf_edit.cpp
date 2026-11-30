@@ -2718,7 +2718,8 @@ std::uint64_t replacement_capacity(const Fe& fe) {
 void validate_udf_existing_change(const Type1& volume,
                                   const ArchiveChange& change,
                                   bool allow_relocation=false,
-                                  bool preserve_shared_payload=false) {
+                                  bool preserve_shared_payload=false,
+                                  const std::set<std::string>* subtree_deletions=nullptr) {
         const auto name=edit_path(change.path);
         const auto file_it=volume.files().find(name);
         const auto dir_it=volume.directory_links().find(name);
@@ -2726,24 +2727,22 @@ void validate_udf_existing_change(const Type1& volume,
         need(file_it!=volume.files().end() || directory,
              "UDF existing edit target does not exist");
         need(directory?change.remove:!change.directory,
-             "UDF only supports removing empty directories, not replacing them");
+             "UDF cannot replace an existing directory");
         const auto& target=directory?dir_it->second:file_it->second;
         need(target.fe.type==(directory?4u:5u),
              "UDF existing entry type does not match namespace");
         if(directory) {
             need(volume.has_allocation_map(),
-                 "UDF empty directory deletion needs allocation map/LVID");
+                 "UDF directory deletion needs allocation map/LVID");
             const auto prefix=name+"/";
-            for(const auto& [key,entry]:volume.files()) {
-                (void)entry;
-                need(!key.starts_with(prefix),
-                     "UDF directory is not empty (contains a file)");
-            }
-            for(const auto& [key,entry]:volume.directories()) {
-                (void)entry;
-                need(!key.starts_with(prefix),
-                     "UDF directory is not empty (contains a subdirectory)");
-            }
+            const auto validate_descendants=[&](const auto& entries) {
+                for(auto it=entries.lower_bound(prefix);
+                    it!=entries.end() && it->first.starts_with(prefix);++it)
+                    need(subtree_deletions && subtree_deletions->count(it->first),
+                         "UDF directory deletion omits a live descendant");
+            };
+            validate_descendants(volume.files());
+            validate_descendants(volume.directories());
         }
         // A differently named UDF alias can point at an ISO-owned file.
         // Refuse changes and reclamation before the expensive staged copy.
@@ -2843,6 +2842,16 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     // Only Sparable files that outgrow their original allocation are
     // relocated. Other replacements keep their bounded in-place path.
     std::set<std::string> sparing_relocated;
+    // Only a fixed mirrored Sparable delete-only tree may remove a
+    // nonempty directory. The strict UDF namespace independently
+    // validates that every original descendant is in this exact set.
+    const auto* subtree_deletions=volume.has_sparing() && !mastering &&
+        coordinated && coordinated->type1_fixed_shared_existing &&
+        coordinated->type1_fixed_shared_add && coordinated->type1_fixed_metadata &&
+        coordinated->shared_deletions.size()==changes.size() &&
+        std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
+            return c.remove;
+        })?&coordinated->shared_deletions:nullptr;
     for(const auto& change:changes) {
         const auto key=edit_path(change.path);
         need(changed_names.insert(fold(key)).second,
@@ -2891,7 +2900,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             // complete UDF directory allocation to be independently owned.
             validate_udf_existing_change(volume,change,mastering!=nullptr ||
                                          fixed_shared || sparing_growth,
-                                         shared && !fixed_shared_directory);
+                                         shared && !fixed_shared_directory,
+                                         fixed_shared_directory?subtree_deletions:nullptr);
             if(sparing_growth) {
                 need(!mastering && !coordinated && volume.has_allocation_map() &&
                      std::filesystem::file_size(change.source)<=volume.image_size(),
@@ -3230,6 +3240,17 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         const auto slash=key.rfind('/');
         const auto parent_key=slash==std::string::npos?
                               std::string{}:key.substr(0,slash);
+        if(subtree_deletions && subtree_deletions->count(parent_key)) {
+            // This FID disappears with its entire parent allocation.
+            // Do not stage or authorize a second write to the same FE
+            // or data extent that reclamation will scrub.
+            const auto parent=volume.directories().find(parent_key);
+            need(parent!=volume.directories().end() &&
+                 volume.directory_links().count(parent_key) &&
+                 parent->second.at==existing.parent_at,
+                 "Sparable subtree deletion has inconsistent parent ownership");
+            continue;
+        }
         auto at=parents.find(parent_key);
         if(at==parents.end()) {
             const auto old=volume.directories().find(parent_key);

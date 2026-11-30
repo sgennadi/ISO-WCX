@@ -3199,14 +3199,15 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B
 
         # A shared empty directory has a mapped UDF FE but a separate
-        # optical directory. Nonempty removal is refused; after deleting
-        # its file, only the UDF allocation is reclaimed while a new
+        # optical directory. Conflicting add/remove requests are refused;
+        # after deleting its file, only the UDF allocation is reclaimed while a new
         # identity-mapped optical tree removes the old directory entry.
         directory_delete=bytearray(tree_image)
         initial_dir_delete=set_free(directory_delete,[
             (20+blocks,32-(20+blocks)),(64,3)])
         bridge_image.write_bytes(directory_delete)
-        run(editor,bridge_image,'delete','FOLDER',success=False)
+        run(editor,bridge_image,'batch','delete','FOLDER',
+            'add','FOLDER/CONFLICT.BIN',replacement,success=False)
         assert bridge_image.read_bytes()==directory_delete
         run(editor,bridge_image,'delete','FOLDER/NEW.BIN')
         empty_dir=bridge_image.read_bytes()
@@ -3233,6 +3234,43 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         for start,end in ((24,27),(280,282),(316,332),(560,562),(563,592)):
             assert deleted_dir[start*B:end*B]==empty_dir[start*B:end*B]
         out=root/f'sparable-shared-empty-dir-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert not (out/'FOLDER').exists()
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+
+        # Recursive shared deletion: three mapped FEs (folder, subfolder,
+        # file) are removed in a single transaction. Old optical payload
+        # bytes remain intact; only the private UDF allocations are wiped.
+        nested=bytearray(mirrored)
+        set_free(nested,[(18,14),(40,5)])
+        bridge_image.write_bytes(nested)
+        run(editor,bridge_image,'batch','mkdir','FOLDER','mkdir','FOLDER/SUB',
+            'add','FOLDER/SUB/NEW.BIN',replacement)
+        nested=bytearray(bridge_image.read_bytes())
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,'FOLDER/':None,
+            'FOLDER/SUB/':None,'FOLDER/SUB/NEW.BIN':payload_bytes}
+        assert struct.unpack_from('<I',nested,562*B+12)[0]==18
+        assert struct.unpack_from('<I',nested,563*B+12)[0]==19
+        assert struct.unpack_from('<II',nested,564*B+176)==(len(payload_bytes),21)
+        initial_nested=set_free(nested,[(21+blocks,32-(21+blocks)),(64,3)])
+        bridge_image.write_bytes(nested)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','delete','FOLDER',
+            'delete','FOLDER/SUB/NEW.BIN',success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==nested
+        run(editor,bridge_image,'batch','delete','FOLDER',
+            'delete','FOLDER/SUB/NEW.BIN')
+        removed_nested=bridge_image.read_bytes()
+        assert len(removed_nested)==len(nested)
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
+        assert removed_nested[562*B:565*B]==bytes(3*B)
+        assert removed_nested[565*B:(565+blocks)*B]==nested[565*B:(565+blocks)*B]
+        assert struct.unpack_from('<I',removed_nested,lvid+80)[0]==len(initial_nested)+blocks
+        assert removed_nested[340*B:345*B]==nested[340*B:345*B]
+        for start,end in ((24,27),(280,282),(316,332),(560,562),(565,592)):
+            assert removed_nested[start*B:end*B]==nested[start*B:end*B]
+        validate_path_tables(bridge_image)
+        out=root/f'sparable-shared-recursive-{table_allocator}'
         run(inspector,bridge_image,'--extract',out)
         assert not (out/'FOLDER').exists()
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B

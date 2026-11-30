@@ -1240,3 +1240,21 @@ bit. Tests cover mapped directory FE reclamation, nonempty refusal,
 insufficient identity metadata space, rollback, path tables and free-space
 accounting for bitmap and table media. Recursive deletion and batches
 mixing directory and regular-file mutations remain unsupported.
+
+
+### Recursive mirrored Sparable subtree deletion
+
+Delete-only requests selecting a directory now expand to its complete
+mirrored subtree, with exact UDF paths, type and independent optical
+view validation. Explicitly selected descendants are deduplicated; case
+collisions, mixed add/replace operations and incomplete descendants are
+refused. The optical planner verifies full deletion coverage and removes
+children before parents. The strict UDF allocator separately verifies
+coverage, unique ownership and protected physical ranges for every FE
+and run. FIDs inside a reclaimed parent are not rewritten or authorized
+a second time; only links in surviving parents are tombstoned. Old
+shared payload bytes and optical metadata remain intact. Tests cover
+nested mapped directories, duplicate selection through a parent,
+rollback, exact reclamation and independent ISO/UDF readback for both
+allocators. Mixed addition/replacement/deletion and split-namespace
+subtree edits remain outside this profile.
