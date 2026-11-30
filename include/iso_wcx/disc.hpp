@@ -69,6 +69,9 @@ public:
     [[nodiscard]] bool udf_has_virtual_partition() const noexcept {
         return udf_virtual_partition_;
     }
+    [[nodiscard]] bool udf_has_sparable_partition() const noexcept {
+        return udf_sparable_partition_;
+    }
     // Close idle native WIM file handles before a WCX write. No-op for ISO
     // and other formats, and never invalidates the cached panel listing.
     void release_wim_handles_for_edit();
@@ -80,6 +83,7 @@ private:
     std::vector<Item> entries_;
     std::string format_;
     bool udf_virtual_partition_=false;
+    bool udf_sparable_partition_=false;
     std::shared_ptr<VirtualArchive> virtual_archive_;
     std::shared_ptr<WimArchive> wim_archive_;
     std::shared_ptr<ChdStream> chd_audio_;

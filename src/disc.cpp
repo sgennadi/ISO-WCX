@@ -1165,6 +1165,7 @@ public:
         return false;
     }
     bool has_virtual_partition() const noexcept {return !virtual_.empty();}
+    bool has_sparable_partition() const noexcept {return !sparable_.empty();}
     std::vector<Item> take() {return std::move(entries_);}
 };
 
@@ -1378,6 +1379,7 @@ Disc::Disc(std::filesystem::path image,
     Udf udf(source);
     if(udf.parse()) {
         udf_virtual_partition_=udf.has_virtual_partition();
+        udf_sparable_partition_=udf.has_sparable_partition();
         entries_=udf.take();format_="UDF";
     }
     else {

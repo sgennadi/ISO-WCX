@@ -3006,6 +3006,69 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert reclaimed[348*B:364*B]==fragmented[348*B:364*B]
         assert struct.unpack_from('<I',reclaimed,lvid+80)[0]==len(initial_frag)
 
+        # Split ISO/UDF bridge. ISO owns physical sector 560 in the
+        # spare pool and ordinary sector 340, despite free UDF bits.
+        from test_iso_edit import fixture, both, read_image
+        from test_images import iso_record
+        bridge=bytearray(raw)
+        optical=fixture(boot=True,boot_efi=True)
+        for start,end in ((16,19),(20,22),(24,27)):
+            bridge[start*B:end*B]=optical[start*B:end*B]
+        both(bridge,16*B+80,len(bridge)//B)
+        p16(bridge,24*B+38,4);p16(bridge,24*B+102,4)
+        at=20*B
+        while bridge[at]:at+=bridge[at]
+        extra=iso_record(560,B,0,b'SPARE.BIN;1')+iso_record(340,B,0,b'ORDINARY.BIN;1')
+        bridge[at:at+len(extra)]=extra
+        bridge[560*B:561*B]=b'I'*B
+        bridge[340*B:341*B]=b'O'*B
+        original_bridge=set_free(bridge,[(16,16),(40,1)])
+        bridge_image=root/f'sparable-bridge-{table_allocator}.iso'
+        bridge_image.write_bytes(bridge)
+        expected_iso=read_image(bridge_image)
+        assert expected_iso['SPARE.BIN']==b'I'*B
+        assert expected_iso['ORDINARY.BIN']==b'O'*B
+        replacement.write_bytes(b'PRIVATE DATA'*550)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','mkdir','PRIVATE',
+                   'add','PRIVATE/DATA.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==bridge
+        run(editor,bridge_image,'batch','mkdir','PRIVATE','add','PRIVATE/DATA.BIN',replacement)
+        edited=bridge_image.read_bytes()
+        assert struct.unpack_from('<I',edited,561*B+12)[0]==17
+        assert struct.unpack_from('<I',edited,562*B+12)[0]==18
+        assert struct.unpack_from('<I',edited,562*B+180)[0]==19
+        assert struct.unpack_from('<I',edited,lvid+80)[0]==len(original_bridge)-2-4
+        assert edited[:256*B]==bridge[:256*B]
+        assert edited[560*B:561*B]==bridge[560*B:561*B]
+        assert edited[340*B:341*B]==bridge[340*B:341*B]
+        assert edited[280*B:282*B]==bridge[280*B:282*B]
+        assert edited[316*B:332*B]==bridge[316*B:332*B]
+        assert edited[576*B:592*B]==bridge[576*B:592*B]
+        assert read_image(bridge_image)==expected_iso
+        out=root/f'sparable-bridge-extract-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'PRIVATE'/'DATA.BIN').read_bytes()==replacement.read_bytes()
+        run(editor,bridge_image,'delete','PRIVATE/DATA.BIN')
+        run(editor,bridge_image,'delete','PRIVATE')
+        freed_bridge=bridge_image.read_bytes()
+        assert struct.unpack_from('<I',freed_bridge,lvid+80)[0]==len(original_bridge)
+        assert read_image(bridge_image)==expected_iso
+        # A same-name optical target is never silently created in UDF.
+        run(editor,bridge_image,'add','SPARE.BIN',replacement,success=False)
+        assert bridge_image.read_bytes()==freed_bridge
+        # A differently named UDF alias of the protected spare sector
+        # must also be refused, including the old equal-length shortcut.
+        alias_bridge=bytearray(bridge)
+        p16(alias_bridge,fe+34,0);p32(alias_bridge,fe+172,8)
+        p32(alias_bridge,fe+176,5);p32(alias_bridge,fe+180,16)
+        p64(alias_bridge,fe+64,1);update_tag(alias_bridge,fe,184,2)
+        set_free(alias_bridge,[(17,15),(40,1)])
+        bridge_image.write_bytes(alias_bridge)
+        replacement.write_bytes(b'ABCDE')
+        run(editor,bridge_image,'add','hello',replacement,success=False)
+        assert bridge_image.read_bytes()==alias_bridge
+
         # Reject allocation into a free mapped ICB still named by a
         # dangling deleted FID. Inactive spare space is not capacity.
         dangling=bytearray(raw)

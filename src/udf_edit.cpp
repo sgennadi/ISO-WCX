@@ -307,8 +307,8 @@ public:
                                 "standalone sequential append transaction");
                         if(identifier=="*UDF Sparable Partition") {
                             need(count==1 && bytes==64 && at==440 &&
-                                 !allow_bridge && !bounded_partitioned_bridge,
-                                 "UDF Sparable Partition needs a standalone single-map profile");
+                                 !bounded_partitioned_bridge,
+                                 "UDF Sparable Partition needs a single-map nonpartitioned profile");
                             sparable=true;
                         }
                         if(identifier=="*UDF Metadata Partition")
@@ -768,6 +768,7 @@ public:
     // original bitmap or the independent LVID free-block accounting.
     void protect_external_ranges(const EditProtectedRanges& physical) {
         external_blocks_.clear();
+        external_physical_.clear();
         const auto base=std::uint64_t(partition_)*block;
         const auto limit=base+std::uint64_t(partition_blocks_)*block;
         need(physical.size()<=max_items*2u,
@@ -776,6 +777,9 @@ public:
             need(at<=size_ && length<=size_-at,
                  "ISO/UDF protected range exceeds image size");
             if(!length)continue;
+            // Spare packets lie OUTSIDE the nominal partition. Clipping
+            // protection to the partition would miss ISO-owned spare bytes.
+            if(sparing_packet_)external_physical_.push_back({at,length});
             const auto first=std::max(at,base);
             const auto last=std::min(at+length,limit);
             if(first>=last)continue;
@@ -795,12 +799,30 @@ public:
             else merged.push_back(range);
         }
         external_blocks_=std::move(merged);
+        std::sort(external_physical_.begin(),external_physical_.end(),
+                  [](const Location& a,const Location& b){return a.at<b.at;});
+        std::vector<Location> physical_merged;
+        for(const auto& range:external_physical_) {
+            if(!physical_merged.empty() &&
+               range.at<=physical_merged.back().at+physical_merged.back().bytes) {
+                auto& back=physical_merged.back();
+                back.bytes=std::max(back.at+back.bytes,range.at+range.bytes)-back.at;
+            } else physical_merged.push_back(range);
+        }
+        external_physical_=std::move(physical_merged);
     }
     [[nodiscard]] bool overlaps_external(std::uint64_t at,
                                           std::uint64_t length) const {
         if(!length)return false;
         need(at<=size_ && length<=size_-at,
              "UDF candidate exceeds image boundary");
+        if(sparing_packet_) {
+            const auto it=std::lower_bound(external_physical_.begin(),
+                external_physical_.end(),at,[](const Location& range,std::uint64_t pos) {
+                    return range.at+range.bytes<=pos;
+                });
+            return it!=external_physical_.end() && it->at<at+length;
+        }
         const auto base=std::uint64_t(partition_)*block;
         const auto limit=base+std::uint64_t(partition_blocks_)*block;
         const auto first=std::max(at,base);
@@ -868,14 +890,14 @@ public:
         if(allow_mapped_namespace && sparing_packet_ &&
            limit_lba==std::numeric_limits<std::uint64_t>::max() &&
            count<=sparing_packet_) {
-            need(external_blocks_.empty(),
-                 "UDF mapped namespace allocation requires standalone media");
             for(const auto& [logical,spare]:sparing_redirects_) {
                 (void)spare;
                 const auto packet_end=logical+sparing_packet_;
                 const auto available=[&](std::uint32_t at) {
+                    const auto target=physical(at,1,true);
                     return bitmap_free(bitmap,at) &&
-                           !deleted_icbs_.count(physical(at,1,true));
+                           !deleted_icbs_.count(target) &&
+                           !overlaps_external(target,block);
                 };
                 for(auto start=std::max(logical,allocation_start_);
                     start<packet_end;) {
@@ -1520,6 +1542,8 @@ private:
     std::string allocation_status_;
     // Sorted, merged half-open Type-1 partition sectors owned by ISO.
     std::vector<std::pair<std::uint32_t,std::uint32_t>> external_blocks_;
+    // Full physical protection is mandatory for external spare pools.
+    std::vector<Location> external_physical_;
     std::map<std::uint64_t,std::size_t> references_;
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
@@ -5224,6 +5248,11 @@ void edit_udf(const std::filesystem::path& image,
                            coordinated->vat_tree_deletions.empty()),
          "VAT-only coordination plan cannot use Type-1");
     auto& volume=*owner;
+    if(volume.has_sparing() && allow_bridge)
+        need(!coordinated && !bounded_partitioned_bridge &&
+             !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
+             validate_stage && !protected_ranges.empty(),
+             "UDF Sparable Bridge requires fixed-size independent namespace validation");
     if(bounded_partitioned_bridge) {
         const bool rom=(mbr_append_alignment_blocks || gpt_append_trailer_blocks) &&
             volume.partition_access_type()==1 && !volume.has_allocation_map();

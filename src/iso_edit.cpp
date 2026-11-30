@@ -5231,6 +5231,56 @@ void edit_iso_vat_bridge(const std::filesystem::path& path,Image& image,
              mbr || gpt_plan!=nullptr,mbr_alignment,gpt_plan?gpt_plan->trailer_blocks:0);
 }
 
+// Initially enable only demonstrably split, nonpartitioned Sparable
+// bridges. Never send a Sparable file through the legacy payload-only
+// shortcut: that shortcut cannot validate sparing tables or FE ownership.
+void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
+        const Disc& udf,const std::vector<ArchiveChange>& changes,
+        const EditProgress& progress) {
+    need(!image.hybrid_system_area && !image.iso_system_use &&
+         image.boot_regions_bounded,
+         "UDF Sparable Bridge needs bounded plain ISO/Joliet geometry");
+    auto immutable=bridge_metadata_protected_ranges(image);
+    std::set<std::string> optical_paths;
+    // Explicitly enumerate BOTH ISO views, including primary-only files
+    // outside the preferred Joliet tree. Protect physical ranges outside
+    // the UDF partition as well as ordinary partition sectors.
+    for(bool primary:{true,false}) {
+        const auto view=inspect_iso_namespace(path,primary);
+        need(view.format=="ISO 9660" || view.format=="Joliet",
+             "UDF Sparable Bridge cannot validate both ISO views");
+        for(const auto& item:view.items) {
+            optical_paths.insert(upper(item.path));
+            for(const auto& e:item.extents)
+                if(e.length && !e.sparse)
+                    immutable.emplace_back(e.offset,e.length);
+        }
+    }
+    need(std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
+        return !item.directory && !optical_paths.count(upper(item.path));
+    }),"UDF Sparable Bridge requires a demonstrably independent UDF namespace");
+    for(const auto& change:changes) {
+        const auto key=upper(edit_path(change.path));
+        need(!optical_paths.count(key),
+             "UDF Sparable Bridge shared-path coordination is not yet supported");
+        if(change.remove) {
+            const auto it=optical_paths.lower_bound(key+"/");
+            need(it==optical_paths.end() || !it->starts_with(key+"/"),
+                 "UDF Sparable Bridge removal would affect an ISO subtree");
+        }
+    }
+    OpticalEditGuard guard(image.size);
+    for(const auto& [at,length]:immutable)guard.protect(at,length);
+    const EditStageValidator validate=[&](const std::filesystem::path& staged) {
+        need(std::filesystem::file_size(staged)==image.size,
+             "UDF Sparable Bridge cannot resize the physical image");
+        protect_iso_udf_stage(path,staged,image,progress);
+        guard.verify(path,staged,progress);
+    };
+    image.file.close();
+    edit_udf(path,changes,progress,true,validate,immutable,nullptr);
+}
+
 void edit_iso_udf_bridge_metadata(const std::filesystem::path& path,
                                   Image& image,
                                   const std::vector<ArchiveChange>& changes,
@@ -5585,6 +5635,10 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
         // Type-1 write preflight, determines this routing.
         if(udf.udf_has_virtual_partition()) {
             edit_iso_vat_bridge(path,image,udf,changes,progress);
+            return;
+        }
+        if(udf.udf_has_sparable_partition()) {
+            edit_iso_sparable_bridge(path,image,udf,changes,progress);
             return;
         }
         bool same_size_replace=!changes.empty();

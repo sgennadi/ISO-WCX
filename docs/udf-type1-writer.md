@@ -1147,3 +1147,21 @@ Tests cover both allocators, two active replacement packets, cross-run
 FID deletion and reuse, cancellation, malformed intermediate lengths
 and complete reclamation. Non-Sparable multi-extent directories,
 mapped volume descriptors and bridge editing remain unsupported.
+
+
+### Fixed-size split ISO/UDF Sparable bridges
+
+For a nonpartitioned, plain ISO/Joliet bridge with bounded El Torito
+resources and demonstrably independent UDF paths, the Sparable writer
+can edit UDF-private files and directories. Both ISO views are inspected
+before allocation. All ISO and boot ranges are protected in physical
+coordinates, including ISO-owned blocks outside the nominal partition
+that intersect an active spare packet. The strict UDF allocator excludes
+these blocks for both namespace and payload allocation. A separate
+byte-exact guard verifies the full optical envelope before commit. The
+legacy same-length shortcut is bypassed on all Sparable bridges so that
+Sparing Tables and FE ownership are checked. Tests exercise mapped-only
+allocation, cancellation, deletion, exact free counts, independent ISO
+payload protection and differently named aliases. Shared-path edits,
+partition-bearing bridges, Rock Ridge and multiple map families remain
+outside this initial profile.
