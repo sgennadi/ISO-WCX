@@ -3128,6 +3128,76 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert not (out/'SPARE.BIN').exists()
         assert (out/'hello').read_bytes()==b'world'
 
+        # Fully mirrored optical/UDF tree, with a shared file in the
+        # active spare packet. An ordinary ISO directory can be updated
+        # in place even when the only free UDF sectors are mapped.
+        from test_iso_edit import validate_path_tables
+        mirrored=bytearray(shared_bridge)
+        records=iso_record(20,B,2,b'\x00')+iso_record(20,B,2,b'\x01')+iso_record(560,B,0,b'SPARE.BIN;1')
+        mirrored[20*B:21*B]=bytes(B)
+        mirrored[20*B:20*B+len(records)]=records
+        globals()['fe'](mirrored,301,shared_fid,directory=True)
+        initial_mirror=set_free(mirrored,[(18,14)])
+        bridge_image.write_bytes(mirrored)
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
+        replacement.write_bytes(b'MIRRORED ADDITION'*400)
+        payload_bytes=replacement.read_bytes()
+        blocks=(len(payload_bytes)+B-1)//B
+        result=run(editor,bridge_image,'batchcancelstagedfixed','add',
+                   'NEW.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==mirrored
+        run(editor,bridge_image,'add','NEW.BIN',replacement)
+        added=bridge_image.read_bytes()
+        assert len(added)==len(mirrored)
+        assert struct.unpack_from('<I',added,562*B+12)[0]==18
+        assert struct.unpack_from('<II',added,562*B+176)==(len(payload_bytes),19)
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,'NEW.BIN':payload_bytes}
+        assert struct.unpack_from('<I',added,lvid+80)[0]==len(initial_mirror)-1-blocks
+        assert added[24*B:27*B]==mirrored[24*B:27*B]
+        assert added[280*B:282*B]==mirrored[280*B:282*B]
+        assert added[316*B:332*B]==mirrored[316*B:332*B]
+        assert added[560*B:562*B]==mirrored[560*B:562*B]
+        assert added[576*B:592*B]==mirrored[576*B:592*B]
+        out=root/f'sparable-mirror-added-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'NEW.BIN').read_bytes()==payload_bytes
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+
+        # A new optical directory and path tables require four ordinary
+        # sectors; a spare-only free map must fail without a private
+        # UDF downgrade, even though the UDF mkdir alone would fit.
+        bridge_image.write_bytes(mirrored)
+        run(editor,bridge_image,'mkdir','FOLDER',success=False)
+        assert bridge_image.read_bytes()==mirrored
+        with_tree=bytearray(mirrored)
+        initial_tree=set_free(with_tree,[(18,14),(40,4)])
+        bridge_image.write_bytes(with_tree)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','mkdir','FOLDER',
+                   'add','FOLDER/NEW.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==with_tree
+        run(editor,bridge_image,'batch','mkdir','FOLDER','add','FOLDER/NEW.BIN',replacement)
+        tree_image=bridge_image.read_bytes()
+        assert len(tree_image)==len(with_tree)
+        assert read_image(bridge_image)=={
+            'SPARE.BIN':b'I'*B,'FOLDER/':None,'FOLDER/NEW.BIN':payload_bytes}
+        validate_path_tables(bridge_image)
+        assert struct.unpack_from('<I',tree_image,16*B+158)[0]==340
+        assert struct.unpack_from('<I',tree_image,562*B+12)[0]==18
+        assert struct.unpack_from('<I',tree_image,563*B+12)[0]==19
+        assert struct.unpack_from('<II',tree_image,563*B+176)==(len(payload_bytes),20)
+        assert struct.unpack_from('<I',tree_image,lvid+80)[0]==len(initial_tree)-4-2-blocks
+        assert tree_image[24*B:27*B]==with_tree[24*B:27*B]
+        assert tree_image[280*B:282*B]==with_tree[280*B:282*B]
+        assert tree_image[316*B:332*B]==with_tree[316*B:332*B]
+        assert tree_image[560*B:562*B]==with_tree[560*B:562*B]
+        assert tree_image[576*B:592*B]==with_tree[576*B:592*B]
+        out=root/f'sparable-mirror-tree-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+
         # Reject allocation into a free mapped ICB still named by a
         # dangling deleted FID. Inactive spare space is not capacity.
         dangling=bytearray(raw)

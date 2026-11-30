@@ -1183,3 +1183,22 @@ Tests cover mapped FE and payload replacement, both namespaces, deletion,
 free-space counts and staged rollback for both allocators. Shared additions,
 fragmented optical record reauthoring and mixed private/shared transactions
 remain unsupported in this profile.
+
+
+### Shared creation in fully mirrored fixed-size Sparable bridges
+
+New regular files and directories can be added to both optical and UDF
+namespaces when the original trees and all shared payload mappings agree.
+The existing fixed-size mirrored planner handles ISO directory records,
+path tables and volume descriptor fields. New ISO metadata is reserved
+only in ordinary identity-mapped sectors within the optical volume;
+new UDF FEs and contiguous file payloads may use active spare packets.
+The source ISO envelope must remain byte-identical before the callback,
+and the final strict UDF parse validates the new ISO reservation. A
+Sparable bridge with a fully mirrored namespace cannot silently fall
+back to private UDF creation if the shared planner rejects the edit.
+Tests cover in-place F5, F7 with a relocated optical tree, nested F5,
+insufficient ordinary metadata capacity and staged cancellation, for
+both bitmap and table allocators. Fragmented shared payload authoring,
+mixed shared/private requests and shared directory deletion remain
+unsupported by this initial Sparable bridge profile.
