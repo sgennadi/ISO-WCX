@@ -576,13 +576,16 @@ public:
         // allocator and the before/after layout protection checks.
         reserved_.push_back({{fsd_start,fsd_blocks*block},0});
         walk(u32(fsd,404),u16(fsd,408),"",0);
-        // Absolute metadata cannot reside inside any sparing resource.
-        // The only exception is a regular file's independently mapped
-        // FE or data run, wholly inside its active spare packet.
+        // Absolute metadata cannot reside inside a sparing resource.
+        // Only independently mapped file/directory FE and data runs,
+        // wholly inside an active spare packet, are eligible.
         if(sparable) {
-            std::set<std::uint64_t> regular_owners;
+            std::set<std::uint64_t> mapped_owners;
             for(const auto& [key,file]:files_) {
-                (void)key;regular_owners.insert(file.fe.at);
+                (void)key;mapped_owners.insert(file.fe.at);
+            }
+            for(const auto& [key,directory]:directory_files_) {
+                (void)key;mapped_owners.insert(directory.at);
             }
             std::vector<std::pair<Location,bool>> ordered;
             ordered.reserve(reserved_.size());
@@ -595,7 +598,7 @@ public:
                         return range.at+range.bytes<=at;
                     });
                 need(found==sparing_immutable_.end() || !intersects(*found,target) ||
-                     (mapped && regular_owners.count(occupied.owner)),
+                     (mapped && mapped_owners.count(occupied.owner)),
                      "UDF Sparable Partition overlaps a live descriptor or file");
                 ordered.emplace_back(target,mapped);
             }
@@ -677,6 +680,29 @@ public:
                 sparing_authorized_writes_.push_back({run.at,count});
             left-=count;
         }
+    }
+    void authorize_sparing_directory_update(const Fe& directory,
+                                             bool retain_data) {
+        if(!sparing_packet_)return;
+        need(directory.type==4,"Sparable directory authorization requires a directory");
+        const auto allow=[&](Location range) {
+            if(!sparing_logical(range))return;
+            unsigned matches=0;
+            for(const auto& interval:reserved_) {
+                if(!intersects(range,interval.range))continue;
+                need(interval.owner==directory.at &&
+                     interval.range.at==range.at &&
+                     interval.range.bytes==range.bytes,
+                     "Sparable directory mutation aliases another allocation");
+                ++matches;
+            }
+            need(matches==1 && !deleted_icbs_.count(directory.at),
+                 "Sparable directory mutation lacks unique live ownership");
+            sparing_authorized_writes_.push_back(range);
+        };
+        allow({directory.at,block});
+        if(retain_data && directory.storage==0)
+            allow({directory.data_at,directory.capacity});
     }
     void verify_sparing_stage(const std::filesystem::path& original,
                               const std::filesystem::path& staged,
@@ -946,7 +972,7 @@ public:
                                   std::uint64_t data_at,
                                   std::uint32_t count) {
         need(bitmap_.has_value(),"UDF directory release requires a validated allocation map");
-        const auto start=logical_of(data_at);
+        const auto start=logical_of(data_at,count);
         need(count>0 && count<=partition_blocks_-start,
              "UDF directory release exceeds partition");
         const Location target{data_at,std::uint64_t(count)*block};
@@ -963,6 +989,11 @@ public:
         for(std::uint32_t i=0;i<count;++i)
             need(!bitmap_free(*bitmap_,start+i),
                  "UDF old directory sector was already free");
+        if(sparing_logical(target)) {
+            need(!deleted_icbs_.count(owner),
+                 "Sparable directory release has a dangling deleted FID");
+            sparing_authorized_writes_.push_back(target);
+        }
         for(std::uint32_t i=0;i<count;++i)
             bitmap_->bytes[24u+(start+i)/8u] |=
                 static_cast<std::uint8_t>(1u<<((start+i)%8u));
@@ -1440,10 +1471,10 @@ private:
     std::set<std::uint64_t> deleted_icbs_;
     std::set<std::uint32_t> directories_;
     std::vector<Interval> reserved_;
-    // Active remapping is supported for regular-file FE/ShortAD
-    // objects wholly inside one replacement packet. New regular-file
-    // payload allocation can use active spare sectors as a fallback;
-    // new FEs and directory metadata remain identity-only.
+    // Active remapping supports existing file and single-run directory
+    // FE/ShortAD objects wholly inside one replacement packet. New file
+    // payload allocation may use active spare sectors as a fallback;
+    // new FEs and relocated directory data remain identity-only.
     std::uint32_t sparing_packet_=0;
     std::set<std::uint32_t> sparing_defects_;
     std::map<std::uint32_t,std::uint32_t> sparing_redirects_;
@@ -1572,12 +1603,12 @@ private:
         return result;
     }
     std::uint64_t physical(std::uint32_t logical,std::uint64_t count=1,
-                           bool allow_mapped_file=false) const {
+                           bool allow_mapped_object=false) const {
         need(logical<partition_blocks_ && count && count<=partition_blocks_-logical,
              "UDF extent outside partition");
         if(sparing_redirected(logical,count)) {
-            need(allow_mapped_file,
-                 "UDF Sparable Partition remapped metadata is not writable");
+            need(allow_mapped_object,
+                 "UDF Sparable Partition remapped volume metadata is not writable");
             const auto start=logical/sparing_packet_*sparing_packet_;
             const auto it=sparing_redirects_.find(start);
             need(it!=sparing_redirects_.end() &&
@@ -1597,8 +1628,6 @@ private:
         fe.type=fe.bytes[27];
         need(fe.type==4 || fe.type==5,
              "UDF special files/symlinks are not writable");
-        need(!sparing_logical({offset,block}) || fe.type==5,
-             "UDF Sparable Partition remapped directory FE is not writable");
         fe.storage=u16(fe.bytes,34)&7u;
         need(fe.storage==0 || fe.storage==3,
              "UDF LongAD/extended allocation is read-only");
@@ -1627,7 +1656,7 @@ private:
                 need(lba_data<partition_blocks_ &&
                      sectors<=partition_blocks_-lba_data,
                      "UDF ShortAD data outside partition");
-                const auto at=physical(lba_data,sectors,fe.type==5);
+                const auto at=physical(lba_data,sectors,true);
                 need(sectors*block<=size_-at,
                      "UDF ShortAD extent exceeds image");
                 const Location candidate{at,sectors*block};
@@ -1655,7 +1684,7 @@ private:
            })) {
             need(u32(fe.bytes,12)==lba &&
                  16u+u16(fe.bytes,10)>=fe.ad_offset+fe.ads,
-                 "UDF Sparable Partition remapped file lacks valid logical tag/AD CRC coverage");
+                 "UDF Sparable Partition remapped object lacks valid logical tag/AD CRC coverage");
         }
         return fe;
     }
@@ -1678,6 +1707,11 @@ private:
             reserved_.push_back({{run.at,std::uint64_t(run.blocks)*block},
                                   directory.at});
         const auto data=directory_data(directory);
+        const bool mapped_directory=sparing_logical({directory.at,block}).has_value() ||
+            (directory.storage==0 &&
+             sparing_logical({directory.data_at,directory.capacity}).has_value());
+        const auto data_logical=mapped_directory?
+            (directory.storage==3?lba:logical_of(directory.data_at,directory.capacity/block)):0u;
         for(std::size_t p=0;p<data.size();) {
             const auto remaining=data.size()-p;
             if(remaining<38) {
@@ -1709,6 +1743,14 @@ private:
             // logical sector containing the start of the descriptor.
             need(len>=40 && len<=remaining,
                  "UDF FID exceeds directory logical length");
+            if(mapped_directory) {
+                const auto expected=std::uint64_t(data_logical)+
+                    (directory.storage==3?0:p/block);
+                const auto covered=16u+u16(data,p+10);
+                need(u32(data,p+12)==expected &&
+                     covered>=38u+impl+n && covered<=len,
+                     "Sparable directory FID logical tag or CRC coverage is invalid");
+            }
             const auto characteristics=data[p+18];
             const auto child_lba=u32(data,p+24);
             const auto child_map=u16(data,p+28);
@@ -3132,8 +3174,10 @@ void create_udf_type1_batch(const std::filesystem::path& image,
             static_cast<std::uint32_t>(fe.capacity/block):0u;
         parent.final_lba=relocate?
             volume.allocate_blocks(parent.new_blocks):
-            (fe.storage==0?volume.logical_of(fe.data_at):0u);
+            (fe.storage==0?volume.logical_of(fe.data_at,fe.capacity/block):0u);
         record_allocation(parent.new_blocks);
+        if(parent.preexisting)
+            volume.authorize_sparing_directory_update(fe,!relocate);
 
         parent.fe_write=fe.bytes;
         if(!parent.external) {
@@ -3353,9 +3397,13 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         if(parent.old_blocks)
             staged_write(out,parent.original.data_at,
                          Bytes(std::size_t(parent.old_blocks)*block,0));
-        if(parent.external)
-            staged_write(out,volume.absolute(parent.final_lba),
-                         parent.content_write);
+        if(parent.external) {
+            // A retained directory run may reside in an active spare.
+            // Relocated runs use the identity-only metadata allocator.
+            const auto destination=parent.old_blocks || parent.new_blocks?
+                volume.absolute(parent.final_lba):parent.original.data_at;
+            staged_write(out,destination,parent.content_write);
+        }
         staged_write(out,parent.original.at,parent.fe_write);
     }
     // Wipe released FE and data after FIDs lose their ICB pointers.

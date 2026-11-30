@@ -2794,6 +2794,142 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'AGAIN.BIN').read_bytes()==body
         assert image.read_bytes()[316*B:332*B]==fallback[316*B:332*B]
 
+        # Existing directory FE and external FIDs may be remapped.
+        # The root remains at the same logical ICB, and a large F5
+        # batch spills its FID stream to fresh identity sectors.
+        for external in (False,True):
+            mapped_root=bytearray(raw)
+            fsd=300*B
+            p32(mapped_root,fsd+404,16)
+            update_tag(mapped_root,fsd,416,0)
+            root_at=560*B
+            mapped_root[root_at:root_at+B]=raw[301*B:302*B]
+            root_payload=bytearray(raw[301*B+176:301*B+220])
+            update_tag(root_payload,0,44,17 if external else 16)
+            if external:
+                mapped_root[561*B:562*B]=root_payload.ljust(B,b'\0')
+                mapped_root[root_at+176:root_at+B]=bytes(B-176)
+                p16(mapped_root,root_at+34,0)
+                p64(mapped_root,root_at+64,1)
+                p32(mapped_root,root_at+172,8)
+                p32(mapped_root,root_at+176,len(root_payload))
+                p32(mapped_root,root_at+180,17)
+                update_tag(mapped_root,root_at,184,16)
+            else:
+                mapped_root[root_at+176:root_at+220]=root_payload
+                update_tag(mapped_root,root_at,220,16)
+            initial_directory=set_free(mapped_root,
+                [(18,94)] if external else [(17,95)])
+            # Contradictory logical free bit or physical TagLocation
+            # must fail before a directory or data write.
+            bad=bytearray(mapped_root)
+            set_free(bad,[(16,96)])
+            replacement.write_bytes(b'DIRECTORY MAPPED')
+            image.write_bytes(bad)
+            run(editor,image,'add','BAD.BIN',replacement,success=False)
+            assert image.read_bytes()==bad
+            bad=bytearray(mapped_root)
+            fid_at=561*B if external else root_at+176
+            update_tag(bad,fid_at,44,560)
+            if not external:update_tag(bad,root_at,220,16)
+            image.write_bytes(bad)
+            run(editor,image,'add','BAD.BIN',replacement,success=False)
+            assert image.read_bytes()==bad
+            image.write_bytes(mapped_root)
+            out=root/f'sparable-root-before-{table_allocator}-{external}'
+            run(inspector,image,'--extract',out)
+            assert (out/'hello').read_bytes()==b'world'
+            result=run(editor,image,'batchcancelstagedfixed','mkdir','DATA',
+                       'add','DATA/FILE.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert image.read_bytes()==mapped_root
+            run(editor,image,'batch','mkdir','DATA','add','DATA/FILE.BIN',replacement)
+            edited=image.read_bytes()
+            assert edited[316*B:332*B]==mapped_root[316*B:332*B]
+            assert edited[280*B:282*B]==mapped_root[280*B:282*B]
+            assert edited[(562 if external else 561)*B:592*B]==mapped_root[(562 if external else 561)*B:592*B]
+            assert edited[301*B:302*B]==mapped_root[301*B:302*B]
+            assert struct.unpack_from('<I',edited,root_at+12)[0]==16
+            assert struct.unpack_from('<I',edited,lvid+80)[0]==len(initial_directory)-2
+            out=root/f'sparable-root-f7-{table_allocator}-{external}'
+            run(inspector,image,'--extract',out)
+            assert (out/'DATA'/'FILE.BIN').read_bytes()==replacement.read_bytes()
+            # Directory records exceed both one FE and one sector.
+            names=[f'L{i:02d}-'+('q'*65)+'.txt' for i in range(23)]
+            batch=['batch']
+            for name in names:batch.extend(('add',name,replacement))
+            run(editor,image,*batch)
+            grown_root=image.read_bytes()
+            assert struct.unpack_from('<H',grown_root,root_at+34)[0]&7==0
+            assert struct.unpack_from('<I',grown_root,root_at+12)[0]==16
+            size,logical=struct.unpack_from('<II',grown_root,root_at+176)
+            blocks=(size+B-1)//B
+            assert size>B and logical>=32
+            assert grown_root[root_at+160:root_at+168]==mapped_root[root_at+160:root_at+168]
+            assert grown_root[316*B:332*B]==mapped_root[316*B:332*B]
+            assert grown_root[280*B:282*B]==mapped_root[280*B:282*B]
+            if external:assert grown_root[561*B:562*B]==bytes(B)
+            else:assert grown_root[561*B:562*B]==mapped_root[561*B:562*B]
+            assert grown_root[562*B:592*B]==mapped_root[562*B:592*B]
+            assert struct.unpack_from('<I',grown_root,lvid+80)[0]==len(initial_directory)-2-len(names)-blocks+int(external)
+            pos=(PARTITION+logical)*B
+            end=pos+size
+            start=pos
+            while pos<end:
+                n=grown_root[pos+19]
+                impl=struct.unpack_from('<H',grown_root,pos+36)[0]
+                assert struct.unpack_from('<I',grown_root,pos+12)[0]==logical+(pos-start)//B
+                pos+=(38+impl+n+3)&~3
+            assert pos==end
+            out=root/f'sparable-root-grown-{table_allocator}-{external}'
+            run(inspector,image,'--extract',out)
+            assert (out/'hello').read_bytes()==b'world'
+            for name in names:assert (out/name).read_bytes()==replacement.read_bytes()
+            run(editor,image,'batch','delete','DATA/FILE.BIN','delete',names[0])
+            after_delete=image.read_bytes()
+            assert after_delete[560*B+160:560*B+168]==mapped_root[560*B+160:560*B+168]
+            assert after_delete[561*B:592*B]==grown_root[561*B:592*B]
+            run(editor,image,'delete','DATA')
+            out=root/f'sparable-root-deleted-{table_allocator}-{external}'
+            run(inspector,image,'--extract',out)
+            assert not (out/'DATA').exists() and not (out/names[0]).exists()
+
+        # Existing mapped non-root directory FE can be edited and then
+        # reclaimed by its logical FID pointer without touching neighbors.
+        mapped_child=bytearray(raw)
+        child_at=562*B
+        # Copy a directory FE header, then explicitly build an empty
+        # embedded directory. The local 'fe' variable above is an offset.
+        mapped_child[child_at:child_at+B]=raw[301*B:302*B]
+        mapped_child[child_at+176:child_at+B]=bytes(B-176)
+        p64(mapped_child,child_at+56,0)
+        p32(mapped_child,child_at+172,0)
+        update_tag(mapped_child,child_at,176,18)
+        root_records=fid(302,'hello')+fid(318,'SUB',directory=True)
+        mapped_child[301*B+176:302*B]=root_records.ljust(B-176,b'\0')
+        p64(mapped_child,301*B+56,len(root_records))
+        p32(mapped_child,301*B+172,len(root_records))
+        update_tag(mapped_child,301*B,176+len(root_records),1)
+        initial_child=set_free(mapped_child,[(16,2),(19,29)])
+        image.write_bytes(mapped_child)
+        replacement.write_bytes(b'CHILD')
+        run(editor,image,'add','SUB/NEW.BIN',replacement)
+        child_added=image.read_bytes()
+        assert child_added[child_at+176:child_at+B]!=mapped_child[child_at+176:child_at+B]
+        assert child_added[560*B:562*B]==mapped_child[560*B:562*B]
+        assert child_added[563*B:592*B]==mapped_child[563*B:592*B]
+        run(editor,image,'delete','SUB/NEW.BIN')
+        run(editor,image,'delete','SUB')
+        child_deleted=image.read_bytes()
+        assert child_deleted[child_at:child_at+B]==bytes(B)
+        assert child_deleted[560*B:562*B]==mapped_child[560*B:562*B]
+        assert child_deleted[563*B:592*B]==mapped_child[563*B:592*B]
+        assert child_deleted[316*B:332*B]==mapped_child[316*B:332*B]
+        assert struct.unpack_from('<I',child_deleted,lvid+80)[0]==len(initial_child)+1
+        out=root/f'sparable-child-deleted-{table_allocator}'
+        run(inspector,image,'--extract',out)
+        assert not (out/'SUB').exists() and (out/'hello').read_bytes()==b'world'
+
         # Reject a logical AD crossing the end of a redirected packet
         # instead of extending a physical write past its spare pool.
         crossing=bytearray(live)

@@ -1100,3 +1100,25 @@ old/new extent bytes, exact free counts, logical tags, unique IDs, mixed
 mkdir, subsequent deletion, insufficient capacity and staged rollback.
 Mapped directories and metadata remain unsupported, as do new packet
 remapping and multiple-map bridges.
+
+### Existing Sparable directory FE and single-extent FID stream
+
+An existing root or child directory may reside in a validated active
+replacement packet, either its FE or its one contiguous external FID
+extent. Both the FE and complete FID records must have correct logical
+tag locations and CRC coverage; the full mapped physical run must be
+allocated and exclusively owned. Absolute volume metadata (FSD,
+allocator, integrity and descriptor sequences) still cannot be mapped.
+The atomic batch writer authorizes only the selected directory FE and
+retained external allocation; an overflowing directory relocates its
+FID stream to fresh identity sectors, retags all FIDs, releases and
+clears the old mapped data only after successful allocation planning.
+Existing mapped empty directories can be unlinked and reclaimed. All
+Sparing Tables, original defective packets, unrelated mapped and unused
+spare bytes remain byte-exact. Tests cover mapped embedded/external
+roots, nested F7/F5, directory overflow, FID logical tags, mapped child
+creation/removal, logical free-bit contradictions, invalid FID tags,
+free counters and cancellation on bitmap and table media. New directory
+allocations remain identity-only; multi-extent mapped directories,
+mapped volume metadata, multiple maps and in-partition spare pools are
+not enabled by this extension.
