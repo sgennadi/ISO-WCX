@@ -1224,3 +1224,19 @@ bitmap and table media. Fragmentation retry is limited to fully mirrored
 namespaces; it never retries validation failures or cancellation. Shared
 directory deletion, mixed scopes, partitioned and Rock Ridge bridges
 remain outside this profile.
+
+
+### Shared empty-directory deletion on mirrored Sparable bridges
+
+Originally empty directories can be removed from both namespaces in a
+fixed-size transaction. The optical planner verifies the exact directory
+path and both views, and reserves a new identity-mapped directory tree
+and path tables. The strict UDF planner separately checks that the target
+is empty, uniquely owned, and does not overlap the old ISO/boot envelope.
+The UDF FE and any directory data runs are reclaimed; the old optical
+directory and path-table bytes remain unchanged. The request type is
+normalized from the validated optical tree when a Delete lacks a directory
+bit. Tests cover mapped directory FE reclamation, nonempty refusal,
+insufficient identity metadata space, rollback, path tables and free-space
+accounting for bitmap and table media. Recursive deletion and batches
+mixing directory and regular-file mutations remain unsupported.

@@ -3198,6 +3198,45 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B
 
+        # A shared empty directory has a mapped UDF FE but a separate
+        # optical directory. Nonempty removal is refused; after deleting
+        # its file, only the UDF allocation is reclaimed while a new
+        # identity-mapped optical tree removes the old directory entry.
+        directory_delete=bytearray(tree_image)
+        initial_dir_delete=set_free(directory_delete,[
+            (20+blocks,32-(20+blocks)),(64,3)])
+        bridge_image.write_bytes(directory_delete)
+        run(editor,bridge_image,'delete','FOLDER',success=False)
+        assert bridge_image.read_bytes()==directory_delete
+        run(editor,bridge_image,'delete','FOLDER/NEW.BIN')
+        empty_dir=bridge_image.read_bytes()
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,'FOLDER/':None}
+        assert struct.unpack_from('<I',empty_dir,lvid+80)[0]==len(initial_dir_delete)+1+blocks
+        no_tree=bytearray(empty_dir)
+        set_free(no_tree,[(19,13)])
+        bridge_image.write_bytes(no_tree)
+        run(editor,bridge_image,'delete','FOLDER',success=False)
+        assert bridge_image.read_bytes()==no_tree
+        bridge_image.write_bytes(empty_dir)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','delete',
+                   'FOLDER',success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==empty_dir
+        run(editor,bridge_image,'delete','FOLDER')
+        deleted_dir=bridge_image.read_bytes()
+        assert len(deleted_dir)==len(empty_dir)
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
+        assert deleted_dir[562*B:563*B]==bytes(B)
+        assert deleted_dir[340*B:344*B]==empty_dir[340*B:344*B]
+        assert struct.unpack_from('<I',deleted_dir,lvid+80)[0]==len(initial_dir_delete)+blocks-1
+        validate_path_tables(bridge_image)
+        for start,end in ((24,27),(280,282),(316,332),(560,562),(563,592)):
+            assert deleted_dir[start*B:end*B]==empty_dir[start*B:end*B]
+        out=root/f'sparable-shared-empty-dir-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert not (out/'FOLDER').exists()
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+
         # Fragmented mirrored creation: the second active spare is
         # physically separate from the first run. The initial in-place
         # plan must retry with a Level-3 optical tree reservation.

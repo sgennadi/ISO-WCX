@@ -2853,12 +2853,15 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                  coordinated->shared_deletions.count(key)!=0);
             const bool fixed_shared=shared && !mastering &&
                                      coordinated->type1_fixed_shared_existing;
-            need(!shared || (!change.directory &&
+            const bool fixed_shared_directory=fixed_shared && volume.has_sparing() &&
+                coordinated->type1_fixed_shared_add && coordinated->type1_fixed_metadata &&
+                change.remove && change.directory && volume.directory_links().count(key);
+            need(!shared || ((!change.directory || fixed_shared_directory) &&
                  (mastering || fixed_shared) &&
                  (change.remove?coordinated->shared_deletions.count(key):
                                 coordinated->shared_replacements.count(key))),
                  "shared ISO/UDF edit needs matching mastering or fixed edit plan");
-            if(fixed_shared) {
+            if(fixed_shared && !fixed_shared_directory) {
                 const auto& fe=volume.files().at(key).fe;
                 // Disc's visible length may truncate excess ShortAD
                 // storage. Never reclaim allocation beyond the complete
@@ -2883,8 +2886,12 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                 std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
                 std::filesystem::file_size(change.source)>
                     replacement_capacity(volume.files().at(key).fe);
+            // Unlike a shared regular file, an optical directory and
+            // its UDF FID stream never share allocation. Require the
+            // complete UDF directory allocation to be independently owned.
             validate_udf_existing_change(volume,change,mastering!=nullptr ||
-                                         fixed_shared || sparing_growth,shared);
+                                         fixed_shared || sparing_growth,
+                                         shared && !fixed_shared_directory);
             if(sparing_growth) {
                 need(!mastering && !coordinated && volume.has_allocation_map() &&
                      std::filesystem::file_size(change.source)<=volume.image_size(),
@@ -3448,10 +3455,21 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         const auto regions=volume.reclaim_entry_blocks(entry,is_directory,preserve,
                                                        relocated);
         if(fixed_existing) {
-            need(!mastering && !is_directory && !entry.fe.runs.empty(),
-                 "fixed shared edit requires external regular-file data");
-            for(const auto& run:entry.fe.runs)
-                retained_shared_bytes.emplace(run.at,std::uint64_t(run.blocks)*block);
+            need(!mastering,"fixed shared edit cannot master an append-only volume");
+            if(is_directory) {
+                need(volume.has_sparing() && change.remove && change.directory &&
+                     coordinated->type1_fixed_shared_add &&
+                     coordinated->type1_fixed_metadata &&
+                     coordinated->shared_deletions.count(key),
+                     "fixed shared directory removal lacks validated tree contract");
+                // The old ISO directory and path tables are distinct,
+                // protected optical bytes; scrub only the UDF allocation.
+            } else {
+                need(!entry.fe.runs.empty(),
+                     "fixed shared edit requires external regular-file data");
+                for(const auto& run:entry.fe.runs)
+                    retained_shared_bytes.emplace(run.at,std::uint64_t(run.blocks)*block);
+            }
         }
         for(const auto& region:regions) {
             need(region.bytes%block==0 &&
@@ -5349,10 +5367,15 @@ void edit_udf(const std::filesystem::path& image,
         for(const auto& change:changes) {
             const auto key=edit_path(change.path);
             const bool existing=volume.files().count(key)!=0;
+            const bool existing_directory=volume.directory_links().count(key)!=0;
             need(existing?
                     (!change.directory &&
                      (change.remove?coordinated->shared_deletions.count(key):
                                     coordinated->shared_replacements.count(key))):
+                 existing_directory?
+                    (volume.has_sparing() && fixed_existing && fixed_tree &&
+                     change.directory && change.remove &&
+                     coordinated->shared_deletions.count(key)):
                     (!change.remove && !volume.directories().count(key) &&
                      (change.directory?coordinated->shared_directories.count(key):
                                        coordinated->shared_additions.count(key))),

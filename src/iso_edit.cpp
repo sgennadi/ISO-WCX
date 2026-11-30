@@ -2994,6 +2994,7 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
     std::set<std::string> udf_names,independent_iso;
     const bool partial_partitioned=sequential_vat && image.hybrid_system_area;
     bool shared_multi_mapping=false,multi_mapping_conflict=false;
+    bool sparable_empty_directory_removal=false;
     if((iso_only_remaster || mixed) && !partial_partitioned)return false;
     need(!mixed || (!iso_only_remaster && mixed_udf_changes),
          "invalid mixed VAT coordinator contract");
@@ -3001,6 +3002,16 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         const Disc udf(path);
         if(udf.format()!="UDF" ||
            (!partial_partitioned && udf.items().size()!=iso_files.size()))return false;
+        // Only the explicitly forced, fully mirrored fixed-tree Sparable
+        // route may unlink originally empty directories. Recursive and
+        // mixed directory/file deletions are intentionally separate.
+        sparable_empty_directory_removal=!sequential_vat && fragmented_payload &&
+            udf.udf_has_sparable_partition() &&
+            std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+                const auto found=iso_files.find(upper(edit_path(c.path)));
+                return c.remove && c.directory && found!=iso_files.end() &&
+                       found->second->directory && found->second->children.empty();
+            });
         std::size_t common_count=0;
         bool common_data=false;
         for(const auto& item:udf.items()) {
@@ -3037,8 +3048,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                 if(!udf_names.count(key))independent_iso.insert(key);
             }
         }
-        if(!common_data && (!sequential_vat || !independent.empty() ||
-                            !independent_iso.empty()))return false;
+        if(!common_data && !sparable_empty_directory_removal &&
+           (!sequential_vat || !independent.empty() ||
+            !independent_iso.empty()))return false;
         if(sequential_vat && !udf.udf_has_virtual_partition())return false;
         if(type1_existing && !shared_multi_mapping && !type1_level3 &&
            !fragmented_payload)return false;
@@ -3284,8 +3296,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                    !fragmented_payload)return false;
                 for(const auto& change:changes) {
                     const auto found=iso_files.find(upper(edit_path(change.path)));
-                    if(found==iso_files.end() || found->second->directory ||
-                       change.directory)return false;
+                    if(found==iso_files.end() ||
+                       (!sparable_empty_directory_removal &&
+                        (found->second->directory || change.directory)))return false;
                 }
                 plan.type1_fixed_shared_existing=true;
             } else if(!std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
@@ -3323,10 +3336,14 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                     continue;
                 }
                 const auto udf=original_udf_paths.find(key);
-                need(!old->second->directory && !change.directory &&
-                     udf!=original_udf_paths.end() && !udf->second,
-                     "fragmented Type-1 edits require exact regular-file paths");
-                if(plan.type1_fixed_shared_existing)
+                need(udf!=original_udf_paths.end() &&
+                     (sparable_empty_directory_removal?
+                         (old->second->directory && udf->second &&
+                          change.remove && change.directory &&
+                          old->second->children.empty()):
+                         (!old->second->directory && !change.directory && !udf->second)),
+                     "fixed Type-1 edits require exact validated paths");
+                if(plan.type1_fixed_shared_existing && !old->second->directory)
                     validate_writable_shared_reclaim(image,iso_files,*old->second);
             }
         }
@@ -3549,8 +3566,9 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                     });
                 if(c->remove) {
                     if(type1_existing) {
-                        need(!n->directory && plan.shared_deletions.insert(key).second,
-                             "invalid fragmented Type-1 deletion");
+                        need((!n->directory || sparable_empty_directory_removal) &&
+                             plan.shared_deletions.insert(key).second,
+                             "invalid fixed Type-1 deletion");
                     } else {
                         need(private_iso?iso_removals.count(upper(key))!=0:
                                              plan.vat_tree_deletions.count(key)!=0,
@@ -5236,8 +5254,9 @@ void edit_iso_vat_bridge(const std::filesystem::path& path,Image& image,
 // use a fixed-size optical tree reservation. Never use the legacy
 // payload-only shortcut: it cannot validate sparing tables or FE ownership.
 void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
-        const Disc& udf,const std::vector<ArchiveChange>& changes,
+        const Disc& udf,const std::vector<ArchiveChange>& requested_changes,
         const EditProgress& progress,bool fragmented_payload=false) {
+    auto changes=requested_changes;
     need(!image.hybrid_system_area && !image.iso_system_use &&
          image.boot_regions_bounded,
          "UDF Sparable Bridge needs bounded plain ISO/Joliet geometry");
@@ -5273,6 +5292,24 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         if(!udf_paths.insert(key).second || found==optical.end() ||
            found->second->directory!=item.directory)mirrored=false;
     }
+    const bool directory_removal=std::any_of(changes.begin(),changes.end(),
+        [&](const ArchiveChange& change) {
+            const auto found=optical.find(upper(edit_path(change.path)));
+            return change.remove && found!=optical.end() && found->second->directory;
+        });
+    if(directory_removal) {
+        need(mirrored,"shared Sparable directory deletion requires a mirrored namespace");
+        for(auto& change:changes) {
+            const auto found=optical.find(upper(edit_path(change.path)));
+            need(change.remove && found!=optical.end() &&
+                 found->second->directory && found->second->children.empty(),
+                 "shared Sparable directory deletion requires only originally empty directories");
+            // WCX and the fixture can express Delete without a type bit.
+            // Normalize from the independently validated optical tree.
+            change.directory=true;
+        }
+        fragmented_payload=true; // reserve a fresh optical tree/path tables
+    }
     need(!fragmented_payload || mirrored,
          "fragmented Sparable Bridge needs a fully mirrored namespace");
     OpticalEditGuard guard(image.size);
@@ -5301,12 +5338,17 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             const auto key=edit_path(change.path);
             const auto found=optical.find(upper(key));
             if(shared) {
-                need(found!=optical.end() && !found->second->directory &&
-                     !change.directory &&
+                need(found!=optical.end() &&
+                     (directory_removal?
+                         (found->second->directory && change.remove &&
+                          change.directory && found->second->children.empty()):
+                         (!found->second->directory && !change.directory)) &&
                      std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
-                         return item.path==key && !item.directory &&
-                                shared_physical_mapping(item,*found->second,!mirrored);
-                     }),"UDF Sparable Bridge requires existing shared regular files");
+                         return item.path==key &&
+                             (directory_removal?item.directory:
+                              (!item.directory &&
+                               shared_physical_mapping(item,*found->second,!mirrored)));
+                     }),"UDF Sparable Bridge requires validated existing shared paths");
             } else {
                 need(!change.remove && found==optical.end() &&
                      !udf_paths.count(upper(key)),
