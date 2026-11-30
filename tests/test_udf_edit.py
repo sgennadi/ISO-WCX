@@ -2578,6 +2578,77 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         run(inspector,image,'--extract',out)
         assert (out/'hello').read_bytes()==b'HELLO'
         check_protected(image.read_bytes())
+        # An existing directory FE may itself be mapped; alternatively
+        # only its external FID stream may occupy the active spare.
+        # Construct both independently, with logical rather than physical
+        # descriptor locations and full CRC coverage.
+        for embedded_root in (True,False):
+            directory=bytearray(raw)
+            root_fe=301*B
+            root_data=fid(302,'hello')
+            update_tag(root_data,0,len(root_data),16)
+            if embedded_root:
+                globals()['fe'](directory,560,root_data,directory=True)
+                update_tag(directory,560*B,176+len(root_data),16)
+                p32(directory,300*B+404,16)
+                update_tag(directory,300*B,512,0)
+            else:
+                globals()['fe'](directory,301,b'',directory=True)
+                p16(directory,root_fe+34,0)
+                p64(directory,root_fe+56,len(root_data))
+                p64(directory,root_fe+64,1)
+                p32(directory,root_fe+172,8)
+                p32(directory,root_fe+176,len(root_data))
+                p32(directory,root_fe+180,16)
+                update_tag(directory,root_fe,184,1)
+                directory[560*B:561*B]=root_data+bytes(B-len(root_data))
+            initial_dir=set_free(directory,[(17,23),(48,8),(64,8)])
+            image.write_bytes(directory)
+            out=root/f'sparable-dir-before-{table_allocator}-{embedded_root}'
+            run(inspector,image,'--extract',out)
+            assert (out/'hello').read_bytes()==b'world'
+            replacement.write_bytes(b'DIRECTORY PAYLOAD')
+            result=run(editor,image,'batchcancelstagedfixed','mkdir','MAPPED',
+                       'add','MAPPED/NEW.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert image.read_bytes()==directory
+            run(editor,image,'batch','mkdir','MAPPED',
+                'add','MAPPED/NEW.BIN',replacement)
+            changed=image.read_bytes()
+            assert changed[316*B:332*B]==directory[316*B:332*B]
+            assert changed[280*B:282*B]==directory[280*B:282*B]
+            assert changed[561*B:592*B]==directory[561*B:592*B]
+            assert struct.unpack_from('<I',changed,lvid+80)[0]==len(initial_dir)-2
+            out=root/f'sparable-dir-edited-{table_allocator}-{embedded_root}'
+            run(inspector,image,'--extract',out)
+            assert (out/'MAPPED'/'NEW.BIN').read_bytes()==replacement.read_bytes()
+            assert (out/'hello').read_bytes()==b'world'
+            run(editor,image,'delete','MAPPED/NEW.BIN')
+            run(editor,image,'delete','MAPPED')
+            cleared=image.read_bytes()
+            assert struct.unpack_from('<I',cleared,lvid+80)[0]==len(initial_dir)
+            assert cleared[561*B:592*B]==directory[561*B:592*B]
+            # Force a relocation into ordinary free sectors. The mapped
+            # embedded FE remains live, while mapped external payload
+            # is reclaimed and scrubbed. Batch allocation precedes release.
+            image.write_bytes(directory)
+            args=[]
+            names=[f'N{i:02d}-'+'x'*69 for i in range(19)]
+            for name in names:args.extend(('add',name,replacement))
+            run(editor,image,'batch',*args)
+            expanded=image.read_bytes()
+            at=560*B if embedded_root else root_fe
+            assert struct.unpack_from('<H',expanded,at+34)[0]&7==0
+            logical=struct.unpack_from('<I',expanded,at+180)[0]
+            assert not 16<=logical<32
+            assert expanded[316*B:332*B]==directory[316*B:332*B]
+            assert expanded[561*B:592*B]==directory[561*B:592*B]
+            if not embedded_root:
+                assert expanded[560*B:561*B]==bytes(B)
+            out=root/f'sparable-dir-expanded-{table_allocator}-{embedded_root}'
+            run(inspector,image,'--extract',out)
+            assert (out/'hello').read_bytes()==b'world'
+            assert all((out/name).read_bytes()==replacement.read_bytes() for name in names)
         # Fail closed when only defective packets are free.
         no_safe=bytearray(raw);set_free(no_safe,[(16,16)])
         # Valid remapped live object: replacement and reclamation

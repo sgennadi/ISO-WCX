@@ -1098,5 +1098,20 @@ file creation and unlink. Regression cases force growth of an external
 mapped file and a mapped embedded FE into active spare space, verify
 old/new extent bytes, exact free counts, logical tags, unique IDs, mixed
 mkdir, subsequent deletion, insufficient capacity and staged rollback.
-Mapped directories and metadata remain unsupported, as do new packet
-remapping and multiple-map bridges.
+Existing single-ShortAD directories are described below. New packet
+remapping, multiple-map bridges and mapped volume metadata remain unsupported.
+
+### Existing mapped directory objects
+
+An existing embedded directory FE or a contiguous external directory
+ShortAD may reside in a validated active spare packet. The strict
+parser verifies logical FE/FID tag locations, CRC coverage and unique
+physical ownership. Add, mkdir and unlink authorize only the exact
+retained FE and its existing data run. If the directory outgrows its
+allocation, a new identity-only run is reserved before releasing the
+old one; FIDs are retagged and the old external spare blocks are
+scrubbed and returned to the allocator. Nominal defective sectors,
+sparing tables, inactive spare packets and neighboring sectors are
+unchanged. New mapped FE allocation, new mapped directory allocation,
+multi-extent directories and mapped volume descriptors remain outside
+this profile.
