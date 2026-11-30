@@ -2995,6 +2995,7 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
     const bool partial_partitioned=sequential_vat && image.hybrid_system_area;
     bool shared_multi_mapping=false,multi_mapping_conflict=false;
     bool sparable_subtree_removal=false;
+    bool sparable_mixed_shared=false;
     if((iso_only_remaster || mixed) && !partial_partitioned)return false;
     need(!mixed || (!iso_only_remaster && mixed_udf_changes),
          "invalid mixed VAT coordinator contract");
@@ -3002,6 +3003,14 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
         const Disc udf(path);
         if(udf.format()!="UDF" ||
            (!partial_partitioned && udf.items().size()!=iso_files.size()))return false;
+        // A forced fixed-tree plan may combine new and existing shared
+        // regular-file edits on a fully mirrored Sparable volume.
+        // Existing directory deletion remains a separate delete-only route.
+        sparable_mixed_shared=!sequential_vat && fragmented_payload &&
+            type1_existing && udf.udf_has_sparable_partition() &&
+            std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+                return !c.remove && !iso_files.count(upper(edit_path(c.path)));
+            });
         // The Sparable entry point expands an entire selected subtree.
         // The optical planner independently proves deletion coverage
         // and exact mirrored paths before cloning or reserving anything.
@@ -3312,9 +3321,13 @@ bool plan_shared_additions(const std::filesystem::path& path,Image& image,
                    !fragmented_payload)return false;
                 for(const auto& change:changes) {
                     const auto found=iso_files.find(upper(edit_path(change.path)));
-                    if(found==iso_files.end() ||
-                       (!sparable_subtree_removal &&
-                        (found->second->directory || change.directory)))return false;
+                    if(found==iso_files.end()) {
+                        if(!sparable_mixed_shared || change.remove ||
+                           udf_names.count(upper(edit_path(change.path))))return false;
+                        continue;
+                    }
+                    if(!sparable_subtree_removal &&
+                       (found->second->directory || change.directory))return false;
                 }
                 plan.type1_fixed_shared_existing=true;
             } else if(!std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
@@ -5358,6 +5371,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         }
         fragmented_payload=true; // reserve a fresh optical tree/path tables
     }
+    const bool mixed_shared=shared && mirrored && !directory_removal &&
+        std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+            return !c.remove && !optical.count(upper(edit_path(c.path)));
+        });
+    if(mixed_shared)fragmented_payload=true; // reserve complete optical tree once
     need(!fragmented_payload || mirrored,
          "fragmented Sparable Bridge needs a fully mirrored namespace");
     OpticalEditGuard guard(image.size);
@@ -5385,7 +5403,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         for(const auto& change:changes) {
             const auto key=edit_path(change.path);
             const auto found=optical.find(upper(key));
-            if(shared) {
+            if(shared && !(mixed_shared && found==optical.end())) {
                 need(found!=optical.end() &&
                      (directory_removal?
                          (change.remove && found->second->directory==change.directory):
@@ -5410,8 +5428,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const bool existing_tree=shared && mirrored && edit->adding_shared &&
             plan.type1_fixed_shared_existing && plan.type1_fixed_shared_add &&
             plan.type1_fixed_metadata && plan.iso_metadata_blocks &&
-            plan.shared_additions.empty() && plan.shared_directories.empty() &&
-            plan.shared_replacements.size()+plan.shared_deletions.size()==changes.size();
+            (mixed_shared?
+                (!plan.shared_additions.empty() || !plan.shared_directories.empty()):
+                (plan.shared_additions.empty() && plan.shared_directories.empty())) &&
+            plan.shared_replacements.size()+plan.shared_deletions.size()+
+                plan.shared_additions.size()+plan.shared_directories.size()==changes.size();
         need((shared?((!edit->adding_shared &&
                        plan.type1_fixed_shared_existing &&
                        edit->shared.size()==changes.size()) || existing_tree):

@@ -3198,6 +3198,55 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B
 
+        # Fully mirrored mixed transaction: replace one shared file,
+        # delete another, add a sibling and create a new directory with
+        # a file. One reserved optical tree and one UDF transaction.
+        mixed_tree=bytearray(tree_image)
+        initial_mixed=set_free(mixed_tree,[(20+blocks,32-(20+blocks)),(64,5)])
+        bridge_image.write_bytes(mixed_tree)
+        replace_source=root/f'sparable-mixed-replace-{table_allocator}.bin'
+        replace_body=b'REPLACED'*400
+        replace_source.write_bytes(replace_body)
+        add_source=root/f'sparable-mixed-add-{table_allocator}.bin'
+        add_body=b'ADDED SHARED FILE'
+        add_source.write_bytes(add_body)
+        args=['add','SPARE.BIN',replace_source,'delete','FOLDER/NEW.BIN',
+              'add','FOLDER/ADDED.BIN',add_source,'mkdir','SECOND',
+              'add','SECOND/CHILD.BIN',add_source]
+        result=run(editor,bridge_image,'batchcancelstagedfixed',*args,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==mixed_tree
+        run(editor,bridge_image,'batch',*args)
+        mixed_result=bridge_image.read_bytes()
+        expected_mixed={'SPARE.BIN':replace_body,'FOLDER/':None,
+            'FOLDER/ADDED.BIN':add_body,'SECOND/':None,'SECOND/CHILD.BIN':add_body}
+        assert len(mixed_result)==len(mixed_tree)
+        assert read_image(bridge_image)==expected_mixed
+        assert struct.unpack_from('<I',mixed_result,561*B+12)[0]==17
+        assert mixed_result[563*B:564*B]==bytes(B)
+        assert struct.unpack_from('<I',mixed_result,lvid+80)[0]==(
+            len(initial_mixed)-5-3-2-2+1+blocks+1)
+        for start,end in ((24,27),(280,282),(316,332),(340,344),(560,561),
+                          (564,564+blocks),(576,592)):
+            assert mixed_result[start*B:end*B]==mixed_tree[start*B:end*B]
+        validate_path_tables(bridge_image)
+        out=root/f'sparable-mixed-shared-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'SPARE.BIN').read_bytes()==replace_body
+        assert not (out/'FOLDER'/'NEW.BIN').exists()
+        assert (out/'FOLDER'/'ADDED.BIN').read_bytes()==add_body
+        assert (out/'SECOND'/'CHILD.BIN').read_bytes()==add_body
+        # Fail closed if the original tree is not mirrored or a request
+        # attempts to remove and re-create the same path in one batch.
+        bridge_image.write_bytes(mixed_tree)
+        run(editor,bridge_image,'batch','delete','FOLDER/NEW.BIN',
+            'add','FOLDER/NEW.BIN',add_source,success=False)
+        assert bridge_image.read_bytes()==mixed_tree
+        bridge_image.write_bytes(shared_bridge)
+        run(editor,bridge_image,'batch','add','SPARE.BIN',replace_source,
+            'add','PRIVATE.BIN',add_source,success=False)
+        assert bridge_image.read_bytes()==shared_bridge
+
         # A shared empty directory has a mapped UDF FE but a separate
         # optical directory. Conflicting add/remove requests are refused;
         # after deleting its file, only the UDF allocation is reclaimed while a new

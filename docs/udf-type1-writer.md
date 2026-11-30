@@ -1258,3 +1258,18 @@ nested mapped directories, duplicate selection through a parent,
 rollback, exact reclamation and independent ISO/UDF readback for both
 allocators. Mixed addition/replacement/deletion and split-namespace
 subtree edits remain outside this profile.
+
+
+### Mixed mirrored shared-file transactions on Sparable bridges
+
+A fully mirrored Sparable image may combine new regular files and new
+directories with replacement and deletion of existing shared regular
+files. Mixed requests use one bounded fixed-size optical tree reservation
+and one UDF allocator transaction, with all destination allocations made
+before reclamation. Existing shared payload bytes and old optical metadata
+remain protected; the final ISO and UDF mappings and free counts must agree.
+Duplicate paths, split namespace requests, and directory subtree deletion
+mixed with add/replace operations are still refused. Tests exercise adding
+a sibling while deleting a file in the same directory, replacement of a
+mapped FE, a new directory and child, cancellation, both allocator types,
+exact accounting and complete readback.

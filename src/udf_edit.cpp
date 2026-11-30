@@ -5356,6 +5356,10 @@ void edit_udf(const std::filesystem::path& image,
         const bool fixed_add=coordinated->type1_fixed_shared_add;
         const bool fixed=fixed_existing || fixed_add;
         const bool fixed_tree=fixed_add && coordinated->iso_metadata_blocks!=0;
+        const bool fixed_mixed_sparable=volume.has_sparing() && fixed_existing &&
+            fixed_tree && coordinated->type1_fragmented_payload &&
+            (!coordinated->shared_additions.empty() || !coordinated->shared_directories.empty()) &&
+            (!coordinated->shared_replacements.empty() || !coordinated->shared_deletions.empty());
         need((!coordinated->type1_fragmented_payload || fixed_tree) &&
              (coordinated->type1_fixed_metadata!=nullptr)==fixed_tree &&
              (!fixed_tree || (!coordinated->type1_fixed_metadata->first_lba &&
@@ -5369,10 +5373,11 @@ void edit_udf(const std::filesystem::path& image,
                      volume.has_allocation_map() &&
                      (volume.partition_access_type()==3 || volume.partition_access_type()==4) &&
                      (!coordinated->iso_metadata_blocks || fixed_tree) &&
-                     (fixed_existing?(coordinated->shared_additions.empty() &&
-                                    coordinated->shared_directories.empty() &&
-                                    coordinated->shared_deletions.size()+
-                                        coordinated->shared_replacements.size()==changes.size()):
+                     (fixed_existing?(fixed_mixed_sparable ||
+                                    (coordinated->shared_additions.empty() &&
+                                     coordinated->shared_directories.empty() &&
+                                     coordinated->shared_deletions.size()+
+                                         coordinated->shared_replacements.size()==changes.size())):
                                    (coordinated->shared_replacements.empty() &&
                                     coordinated->shared_deletions.empty() &&
                                     (fixed_tree || coordinated->shared_directories.empty()) &&
@@ -5395,7 +5400,7 @@ void edit_udf(const std::filesystem::path& image,
                                     coordinated->shared_replacements.count(key))):
                  existing_directory?
                     (volume.has_sparing() && fixed_existing && fixed_tree &&
-                     change.directory && change.remove &&
+                     !fixed_mixed_sparable && change.directory && change.remove &&
                      coordinated->shared_deletions.count(key)):
                     (!change.remove && !volume.directories().count(key) &&
                      (change.directory?coordinated->shared_directories.count(key):
