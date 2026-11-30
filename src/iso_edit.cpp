@@ -5231,9 +5231,9 @@ void edit_iso_vat_bridge(const std::filesystem::path& path,Image& image,
              mbr || gpt_plan!=nullptr,mbr_alignment,gpt_plan?gpt_plan->trailer_blocks:0);
 }
 
-// Initially enable only demonstrably split, nonpartitioned Sparable
-// bridges. Never send a Sparable file through the legacy payload-only
-// shortcut: that shortcut cannot validate sparing tables or FE ownership.
+// Nonpartitioned Sparable bridges: private UDF namespace edits and
+// existing shared regular-file coordination. Never use the legacy
+// payload-only shortcut: it cannot validate sparing tables or FE ownership.
 void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const Disc& udf,const std::vector<ArchiveChange>& changes,
         const EditProgress& progress) {
@@ -5256,21 +5256,70 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     immutable.emplace_back(e.offset,e.length);
         }
     }
+    const bool shared=std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
+        return optical_paths.count(upper(edit_path(change.path)))!=0;
+    });
+    OpticalEditGuard guard(image.size);
+    for(const auto& [at,length]:immutable)guard.protect(at,length);
+    if(shared) {
+        // The existing-record coordinator requires identical optical
+        // namespaces, not a union of potentially hidden primary aliases.
+        const auto optical=index_iso_tree(*image.root);
+        for(bool primary:{true,false}) {
+            const auto view=inspect_iso_namespace(path,primary);
+            std::set<std::string> seen;
+            for(const auto& item:view.items) {
+                const auto key=upper(item.path);
+                if(!image.boot_descriptor_lbas.empty() &&
+                   !optical.count("BOOT.IMAGES") &&
+                   (key=="BOOT.IMAGES" || key.starts_with("BOOT.IMAGES/")))continue;
+                const auto found=optical.find(key);
+                need(found!=optical.end() && seen.insert(key).second &&
+                     item.directory==found->second->directory &&
+                     (item.directory || iso_item_matches_sections(item,*found->second)),
+                     "UDF Sparable Bridge optical views disagree");
+            }
+            need(seen.size()==optical.size(),
+                 "UDF Sparable Bridge optical view omits a path");
+        }
+        for(const auto& change:changes) {
+            const auto key=edit_path(change.path);
+            const auto found=optical.find(upper(key));
+            need(found!=optical.end() && !found->second->directory &&
+                 !change.directory &&
+                 std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
+                     return item.path==key && !item.directory &&
+                            shared_physical_mapping(item,*found->second,true);
+                 }),"UDF Sparable Bridge requires existing shared regular files");
+        }
+        auto edit=prepare_bridge_metadata_edit(path,image,changes);
+        need(edit && !edit->adding_shared && !edit->mbr_append &&
+             !edit->gpt_append && edit->plan.type1_fixed_shared_existing &&
+             edit->shared.size()==changes.size(),
+             "UDF Sparable Bridge shared edit needs a fixed existing-record plan");
+        const EditStageValidator validate=[&](const std::filesystem::path& staged) {
+            need(std::filesystem::file_size(staged)==image.size,
+                 "UDF Sparable Bridge cannot resize the physical image");
+            // The UDF transaction must preserve the whole old optical
+            // envelope until the explicitly authorized record patch.
+            guard.verify(path,staged,progress);
+            validate_bridge_metadata_stage(path,staged,image,*edit,progress);
+        };
+        image.file.close();
+        edit_udf(path,changes,progress,true,validate,immutable,&edit->plan);
+        return;
+    }
     need(std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
         return !item.directory && !optical_paths.count(upper(item.path));
     }),"UDF Sparable Bridge requires a demonstrably independent UDF namespace");
     for(const auto& change:changes) {
         const auto key=upper(edit_path(change.path));
-        need(!optical_paths.count(key),
-             "UDF Sparable Bridge shared-path coordination is not yet supported");
         if(change.remove) {
             const auto it=optical_paths.lower_bound(key+"/");
             need(it==optical_paths.end() || !it->starts_with(key+"/"),
                  "UDF Sparable Bridge removal would affect an ISO subtree");
         }
     }
-    OpticalEditGuard guard(image.size);
-    for(const auto& [at,length]:immutable)guard.protect(at,length);
     const EditStageValidator validate=[&](const std::filesystem::path& staged) {
         need(std::filesystem::file_size(staged)==image.size,
              "UDF Sparable Bridge cannot resize the physical image");

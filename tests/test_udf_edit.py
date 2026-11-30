@@ -3069,6 +3069,65 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         run(editor,bridge_image,'add','hello',replacement,success=False)
         assert bridge_image.read_bytes()==alias_bridge
 
+        # A shared regular file has a mapped FE AND mapped payload.
+        # Both namespaces must be retargeted in one fixed-size edit.
+        shared_bridge=bytearray(bridge)
+        shared_fid=fid(317,'SPARE.BIN')
+        update_tag(shared_fid,0,len(shared_fid),1)
+        root_fids=fid(302,'hello')+shared_fid
+        globals()['fe'](shared_bridge,301,root_fids,directory=True)
+        shared_fe=561*B
+        globals()['fe'](shared_bridge,561,b'')
+        p16(shared_bridge,shared_fe+34,0)
+        p64(shared_bridge,shared_fe+56,B)
+        p64(shared_bridge,shared_fe+64,1)
+        p32(shared_bridge,shared_fe+172,8)
+        p32(shared_bridge,shared_fe+176,B)
+        p32(shared_bridge,shared_fe+180,16)
+        update_tag(shared_bridge,shared_fe,184,17)
+        initial_shared=set_free(shared_bridge,[(18,14),(40,1)])
+        bridge_image.write_bytes(shared_bridge)
+        before_shared=read_image(bridge_image)
+        new_shared=b'SHARED'*1000
+        replacement.write_bytes(new_shared)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','add',
+                   'SPARE.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==shared_bridge
+        run(editor,bridge_image,'add','SPARE.BIN',replacement)
+        updated_shared=bridge_image.read_bytes()
+        assert len(updated_shared)==len(shared_bridge)
+        assert struct.unpack_from('<I',updated_shared,shared_fe+12)[0]==17
+        assert struct.unpack_from('<II',updated_shared,shared_fe+176)==(len(new_shared),18)
+        assert updated_shared[560*B:561*B]==shared_bridge[560*B:561*B]
+        assert updated_shared[562*B:562*B+len(new_shared)]==new_shared
+        assert struct.unpack_from('<I',updated_shared,lvid+80)[0]==len(initial_shared)-3+1
+        before_shared['SPARE.BIN']=new_shared
+        assert read_image(bridge_image)==before_shared
+        out=root/f'sparable-shared-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'SPARE.BIN').read_bytes()==new_shared
+        assert (out/'hello').read_bytes()==b'world'
+        assert updated_shared[24*B:27*B]==shared_bridge[24*B:27*B]
+        assert updated_shared[280*B:282*B]==shared_bridge[280*B:282*B]
+        assert updated_shared[316*B:332*B]==shared_bridge[316*B:332*B]
+        assert updated_shared[576*B:592*B]==shared_bridge[576*B:592*B]
+        result=run(editor,bridge_image,'batchcancelstagedfixed','delete',
+                   'SPARE.BIN',success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==updated_shared
+        run(editor,bridge_image,'delete','SPARE.BIN')
+        deleted_shared=bridge_image.read_bytes()
+        del before_shared['SPARE.BIN']
+        assert read_image(bridge_image)==before_shared
+        assert deleted_shared[561*B:562*B]==bytes(B)
+        assert deleted_shared[562*B:565*B]==updated_shared[562*B:565*B]
+        assert struct.unpack_from('<I',deleted_shared,lvid+80)[0]==len(initial_shared)+2
+        out=root/f'sparable-shared-deleted-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert not (out/'SPARE.BIN').exists()
+        assert (out/'hello').read_bytes()==b'world'
+
         # Reject allocation into a free mapped ICB still named by a
         # dangling deleted FID. Inactive spare space is not capacity.
         dangling=bytearray(raw)

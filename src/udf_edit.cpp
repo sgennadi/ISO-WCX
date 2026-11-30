@@ -737,6 +737,14 @@ public:
         guard.verify(original,staged,progress);
     }
     [[nodiscard]] bool has_sparing() const noexcept {return sparing_packet_!=0;}
+    // ISO coordination may never patch a spare, defective packet or
+    // sparing table as optical directory metadata, even if no live
+    // UDF object currently owns that byte range.
+    void validate_sparing_optical_write(std::uint64_t at,std::uint64_t length) const {
+        for(const auto& range:sparing_immutable_)
+            need(!intersects({at,length},range),
+                 "ISO metadata write overlaps protected UDF sparing resources");
+    }
     [[nodiscard]] bool has_bitmap() const noexcept {
         return bitmap_.has_value() && !table_.has_value();
     }
@@ -2870,7 +2878,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                     next=run.at+run.recorded;
                 }
             }
-            const bool sparing_growth=volume.has_sparing() && !change.remove &&
+            const bool sparing_growth=volume.has_sparing() && !fixed_shared && !change.remove &&
                 !change.directory && volume.files().count(key) &&
                 std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
                 std::filesystem::file_size(change.source)>
@@ -2885,6 +2893,11 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                 // Only the retained FE may be rewritten in place.
                 // Its old payload will be authorized separately after
                 // unique-ownership reclamation; new runs by allocation.
+                volume.authorize_sparing_replacement(volume.files().at(key),0);
+            } else if(!change.remove && fixed_shared && volume.has_sparing()) {
+                // Fixed shared replacements relocate their data; only
+                // the retained FE is rewritten. The former allocation
+                // is reclaimed separately, retaining optical bytes.
                 volume.authorize_sparing_replacement(volume.files().at(key),0);
             } else if(!change.remove && !mastering && !fixed_shared)
                 volume.authorize_sparing_replacement(volume.files().at(key),
@@ -3147,7 +3160,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         plan.fe=old.bytes;
         // Sparable FE tags always describe logical addresses, even
         // when the FE itself or its new data uses an active spare.
-        if(sparing_relocated.count(key))
+        if(volume.has_sparing())
             put32(plan.fe,12,volume.logical_of(old.at));
         const bool extended=u16(plan.fe,0)==266;
         const auto header=old.ad_offset;
@@ -3678,6 +3691,14 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     }
     volume.verify_sparing_stage(image,tx.output,progress);
     if(validate_stage)validate_stage(tx.output);
+    if(volume.has_sparing() && coordinated) {
+        // The optical callback changes directory record fields after
+        // UDF staging. Recheck the sparing guard AND strict UDF parser
+        // before the single atomic commit, not merely before callback.
+        volume.verify_sparing_stage(image,tx.output,progress);
+        Type1 final_volume(tx.output,allow_bridge,volume.bounded_partitioned_bridge());
+        need(final_volume.has_sparing(),"coordinated image lost Sparable map");
+    }
     if(coordinated && coordinated->type1_fixed_metadata) {
         Type1 final_volume(tx.output,allow_bridge,volume.bounded_partitioned_bridge());
         validate_fixed_iso_metadata(final_volume,*coordinated);
@@ -5249,10 +5270,16 @@ void edit_udf(const std::filesystem::path& image,
          "VAT-only coordination plan cannot use Type-1");
     auto& volume=*owner;
     if(volume.has_sparing() && allow_bridge)
-        need(!coordinated && !bounded_partitioned_bridge &&
+        need((!coordinated ||
+              (coordinated->type1_fixed_shared_existing &&
+               !coordinated->type1_fixed_shared_add &&
+               !coordinated->type1_fixed_metadata &&
+               !coordinated->type1_fragmented_payload &&
+               !coordinated->iso_metadata_blocks)) &&
+             !bounded_partitioned_bridge &&
              !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
              validate_stage && !protected_ranges.empty(),
-             "UDF Sparable Bridge requires fixed-size independent namespace validation");
+             "UDF Sparable Bridge requires validated fixed-size split or existing shared edits");
     if(bounded_partitioned_bridge) {
         const bool rom=(mbr_append_alignment_blocks || gpt_append_trailer_blocks) &&
             volume.partition_access_type()==1 && !volume.has_allocation_map();
@@ -5330,6 +5357,7 @@ void edit_udf(const std::filesystem::path& image,
             need(bytes && at<=volume.image_size() &&
                  bytes<=volume.image_size()-at,
                  "coordinated ISO field outside source image");
+            volume.validate_sparing_optical_write(at,bytes);
             for(const auto& object:volume.intervals())
                 need(!intersects({at,bytes},object.range),
                      "coordinated ISO field overlaps a live UDF object");

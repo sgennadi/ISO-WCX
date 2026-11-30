@@ -1165,3 +1165,21 @@ allocation, cancellation, deletion, exact free counts, independent ISO
 payload protection and differently named aliases. Shared-path edits,
 partition-bearing bridges, Rock Ridge and multiple map families remain
 outside this initial profile.
+
+
+### Existing shared files in fixed-size Sparable bridges
+
+Plain nonpartitioned Sparable bridges can additionally relocate or unlink
+existing shared regular files when the original ISO/UDF extent mappings
+agree, both ISO views describe the same paths and no unrelated optical
+resource aliases the allocation. This uses the existing-record coordinator,
+not a general tree rebuild. The retained mapped FE is separately authorized;
+old shared payload bytes remain intact while their UDF blocks are reclaimed.
+New data must fit an ISO-compatible contiguous physical extent. Optical
+record updates cannot intersect any spare packet, nominal defective packet
+or sparing table. The old optical envelope is verified before the approved
+record patch; the sparing guard and strict UDF parser run again afterwards.
+Tests cover mapped FE and payload replacement, both namespaces, deletion,
+free-space counts and staged rollback for both allocators. Shared additions,
+fragmented optical record reauthoring and mixed private/shared transactions
+remain unsupported in this profile.
