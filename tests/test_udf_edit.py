@@ -3198,6 +3198,109 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B
 
+        # Fragmented mirrored creation: the second active spare is
+        # physically separate from the first run. The initial in-place
+        # plan must retry with a Level-3 optical tree reservation.
+        level3=bytearray(mirrored)
+        for loc in (280,281):
+            p32(level3,loc*B+64,48)
+            update_tag(level3,loc*B,72,loc)
+        level3[348*B:364*B]=b'Q'*(16*B)
+        fragment_body=b''.join(bytes([i+33])*B for i in range(4))+b'LAST'
+        replacement.write_bytes(fragment_body)
+        no_metadata=bytearray(level3)
+        set_free(no_metadata,[(18,3),(48,3)])
+        bridge_image.write_bytes(no_metadata)
+        run(editor,bridge_image,'add','FRAG.BIN',replacement,success=False)
+        assert bridge_image.read_bytes()==no_metadata
+        initial_level3=set_free(level3,[(18,3),(40,3),(48,3)])
+        bridge_image.write_bytes(level3)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','add',
+                   'FRAG.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==level3
+        run(editor,bridge_image,'add','FRAG.BIN',replacement)
+        created_level3=bridge_image.read_bytes()
+        assert len(created_level3)==len(level3)
+        new_fe=562*B
+        assert struct.unpack_from('<I',created_level3,new_fe+12)[0]==18
+        assert struct.unpack_from('<I',created_level3,new_fe+172)[0]==16
+        assert struct.unpack_from('<IIII',created_level3,new_fe+176)==(
+            3*B,48,B+4,19)
+        assert struct.unpack_from('<I',created_level3,lvid+80)[0]==len(initial_level3)-9
+        assert struct.unpack_from('<I',created_level3,16*B+158)[0]==340
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,'FRAG.BIN':fragment_body}
+        validate_path_tables(bridge_image)
+        def optical_sections(raw_image,identifier):
+            start,length=struct.unpack_from('<I',raw_image,16*B+158)[0],struct.unpack_from('<I',raw_image,16*B+166)[0]
+            at=start*B;end=at+length;sections=[]
+            while at<end:
+                n=raw_image[at]
+                if not n:at=(at//B+1)*B;continue
+                rec=raw_image[at:at+n];at+=n
+                if rec[33:33+rec[32]]==identifier:
+                    sections.append((*struct.unpack_from('<I',rec,2),
+                                     struct.unpack_from('<I',rec,10)[0],rec[25]&0x80))
+            return sections
+        assert optical_sections(created_level3,b'FRAG.BIN;1')==[
+            (576,3*B,0x80),(563,B+4,0)]
+        out=root/f'sparable-level3-add-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'FRAG.BIN').read_bytes()==fragment_body
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+        for start,end in ((24,27),(280,282),(316,332),(348,364),(560,562),(579,592)):
+            assert created_level3[start*B:end*B]==level3[start*B:end*B]
+
+        # Replacing an existing fragmented shared file needs a fresh
+        # optical tree as well. Reserve only three new ordinary sectors
+        # and force the new payload into separated active spare runs.
+        replace_level3=bytearray(created_level3)
+        initial_replace=set_free(replace_level3,[(21,2),(51,1),(64,3)])
+        bridge_image.write_bytes(replace_level3)
+        replacement_body=b'A'*B+b'B'*B+b'REPLACED'
+        replacement.write_bytes(replacement_body)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','add',
+                   'FRAG.BIN',replacement,success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==replace_level3
+        run(editor,bridge_image,'add','FRAG.BIN',replacement)
+        replaced_level3=bridge_image.read_bytes()
+        assert struct.unpack_from('<IIII',replaced_level3,new_fe+176)==(
+            2*B,21,8,51)
+        assert optical_sections(replaced_level3,b'FRAG.BIN;1')==[
+            (565,2*B,0x80),(579,8,0)]
+        assert struct.unpack_from('<I',replaced_level3,lvid+80)[0]==len(initial_replace)-3-3+5
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,'FRAG.BIN':replacement_body}
+        validate_path_tables(bridge_image)
+        assert replaced_level3[563*B:565*B]==replace_level3[563*B:565*B]
+        assert replaced_level3[576*B:579*B]==replace_level3[576*B:579*B]
+        out=root/f'sparable-level3-replace-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert (out/'FRAG.BIN').read_bytes()==replacement_body
+
+        # Deleting a shared multi-extent record unlinks all ISO records,
+        # releases the mapped FE and payload, and preserves old bytes.
+        delete_level3=bytearray(replaced_level3)
+        initial_delete=set_free(delete_level3,[(72,3)])
+        bridge_image.write_bytes(delete_level3)
+        result=run(editor,bridge_image,'batchcancelstagedfixed','delete',
+                   'FRAG.BIN',success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert bridge_image.read_bytes()==delete_level3
+        run(editor,bridge_image,'delete','FRAG.BIN')
+        removed_level3=bridge_image.read_bytes()
+        assert not optical_sections(removed_level3,b'FRAG.BIN;1')
+        assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
+        assert removed_level3[new_fe:new_fe+B]==bytes(B)
+        assert removed_level3[565*B:567*B]==delete_level3[565*B:567*B]
+        assert removed_level3[579*B:580*B]==delete_level3[579*B:580*B]
+        assert struct.unpack_from('<I',removed_level3,lvid+80)[0]==len(initial_delete)-3+4
+        validate_path_tables(bridge_image)
+        out=root/f'sparable-level3-delete-{table_allocator}'
+        run(inspector,bridge_image,'--extract',out)
+        assert not (out/'FRAG.BIN').exists()
+        assert (out/'SPARE.BIN').read_bytes()==b'I'*B
+
         # Reject allocation into a free mapped ICB still named by a
         # dangling deleted FID. Inactive spare space is not capacity.
         dangling=bytearray(raw)

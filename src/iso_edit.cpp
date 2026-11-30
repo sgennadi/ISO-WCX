@@ -5232,11 +5232,12 @@ void edit_iso_vat_bridge(const std::filesystem::path& path,Image& image,
 }
 
 // Nonpartitioned Sparable bridges: private UDF namespace edits,
-// existing shared files and fully mirrored additions. Never use the legacy
+// existing shared files and fully mirrored additions. Fragmented payloads
+// use a fixed-size optical tree reservation. Never use the legacy
 // payload-only shortcut: it cannot validate sparing tables or FE ownership.
 void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const Disc& udf,const std::vector<ArchiveChange>& changes,
-        const EditProgress& progress) {
+        const EditProgress& progress,bool fragmented_payload=false) {
     need(!image.hybrid_system_area && !image.iso_system_use &&
          image.boot_regions_bounded,
          "UDF Sparable Bridge needs bounded plain ISO/Joliet geometry");
@@ -5272,6 +5273,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         if(!udf_paths.insert(key).second || found==optical.end() ||
            found->second->directory!=item.directory)mirrored=false;
     }
+    need(!fragmented_payload || mirrored,
+         "fragmented Sparable Bridge needs a fully mirrored namespace");
     OpticalEditGuard guard(image.size);
     for(const auto& [at,length]:immutable)guard.protect(at,length);
     if(shared || mirrored) {
@@ -5302,7 +5305,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      !change.directory &&
                      std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
                          return item.path==key && !item.directory &&
-                                shared_physical_mapping(item,*found->second,true);
+                                shared_physical_mapping(item,*found->second,!mirrored);
                      }),"UDF Sparable Bridge requires existing shared regular files");
             } else {
                 need(!change.remove && found==optical.end() &&
@@ -5310,16 +5313,25 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      "UDF Sparable Bridge mirrored creation requires new paths");
             }
         }
-        auto edit=prepare_bridge_metadata_edit(path,image,changes);
-        need(edit && !edit->mbr_append && !edit->gpt_append &&
-             (shared?(!edit->adding_shared &&
-                      edit->plan.type1_fixed_shared_existing &&
-                      edit->shared.size()==changes.size()):
-                     (edit->adding_shared &&
-                      edit->plan.type1_fixed_shared_add &&
-                      !edit->plan.type1_fixed_shared_existing &&
-                      edit->plan.shared_additions.size()+
-                          edit->plan.shared_directories.size()==changes.size())),
+        auto edit=prepare_bridge_metadata_edit(path,image,changes,false,
+                                                false,nullptr,fragmented_payload);
+        need(edit && !edit->mbr_append && !edit->gpt_append,
+             "UDF Sparable Bridge requires a fixed shared namespace plan");
+        const auto& plan=edit->plan;
+        const bool existing_tree=shared && mirrored && edit->adding_shared &&
+            plan.type1_fixed_shared_existing && plan.type1_fixed_shared_add &&
+            plan.type1_fixed_metadata && plan.iso_metadata_blocks &&
+            plan.shared_additions.empty() && plan.shared_directories.empty() &&
+            plan.shared_replacements.size()+plan.shared_deletions.size()==changes.size();
+        need((shared?((!edit->adding_shared &&
+                       plan.type1_fixed_shared_existing &&
+                       edit->shared.size()==changes.size()) || existing_tree):
+                      (edit->adding_shared && plan.type1_fixed_shared_add &&
+                       !plan.type1_fixed_shared_existing &&
+                       plan.shared_additions.size()+
+                           plan.shared_directories.size()==changes.size())) &&
+             (!fragmented_payload || (edit->adding_shared &&
+                 plan.type1_fragmented_payload && plan.type1_fixed_metadata)),
              "UDF Sparable Bridge requires a fixed shared namespace plan");
         const EditStageValidator validate=[&](const std::filesystem::path& staged) {
             need(std::filesystem::file_size(staged)==image.size,
@@ -5330,7 +5342,24 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             validate_bridge_metadata_stage(path,staged,image,*edit,progress);
         };
         image.file.close();
-        edit_udf(path,changes,progress,true,validate,immutable,&edit->plan);
+        try {
+            edit_udf(path,changes,progress,true,validate,immutable,&edit->plan);
+        } catch(const EditSharedFragmentationRequired&) {
+            // The allocator emits this only before the stage exists.
+            // Reparse the original once and reserve bounded Level-3
+            // records. Never retry failed validation, cancellation,
+            // ordinary capacity errors or a split namespace.
+            need(mirrored && !fragmented_payload,
+                 "fragmented Sparable Bridge needs a mirrored fixed-size tree");
+            edit_tick(progress);
+            Image retry(path,true);
+            const Disc retry_udf(path);
+            need(retry_udf.format()=="UDF" &&
+                 retry_udf.udf_has_sparable_partition() &&
+                 retry.size==image.size,
+                 "Sparable Bridge changed before fragmented retry");
+            edit_iso_sparable_bridge(path,retry,retry_udf,changes,progress,true);
+        }
         return;
     }
     need(std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {

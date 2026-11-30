@@ -5271,13 +5271,16 @@ void edit_udf(const std::filesystem::path& image,
     auto& volume=*owner;
     if(volume.has_sparing() && allow_bridge)
         need((!coordinated ||
-              (!coordinated->type1_fragmented_payload &&
-               ((coordinated->type1_fixed_shared_existing &&
-                 !coordinated->type1_fixed_shared_add &&
-                 !coordinated->type1_fixed_metadata &&
-                 !coordinated->iso_metadata_blocks) ||
-                (coordinated->type1_fixed_shared_add &&
-                 !coordinated->type1_fixed_shared_existing)))) &&
+              ((coordinated->type1_fixed_shared_existing &&
+                !coordinated->type1_fixed_shared_add &&
+                !coordinated->type1_fragmented_payload &&
+                !coordinated->type1_fixed_metadata &&
+                !coordinated->iso_metadata_blocks) ||
+               (coordinated->type1_fixed_shared_add &&
+                ((!coordinated->type1_fixed_shared_existing &&
+                  !coordinated->type1_fragmented_payload) ||
+                 (coordinated->type1_fixed_metadata &&
+                  coordinated->iso_metadata_blocks))))) &&
              !bounded_partitioned_bridge &&
              !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
              validate_stage && !protected_ranges.empty(),

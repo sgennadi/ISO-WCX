@@ -1202,3 +1202,25 @@ insufficient ordinary metadata capacity and staged cancellation, for
 both bitmap and table allocators. Fragmented shared payload authoring,
 mixed shared/private requests and shared directory deletion remain
 unsupported by this initial Sparable bridge profile.
+
+
+### Fragmented shared payloads in fixed-size Sparable bridges
+
+A fully mirrored nonpartitioned Sparable bridge can also author ISO
+Level-3 continuation records for noncontiguous shared file data. If an
+ordinary coordinated allocation cannot supply contiguous physical bytes,
+the allocator signals before creating any staged image. The source is
+reparsed once, and the fixed optical-tree planner reserves enough records
+for the bounded UDF ShortAD chain. Only ordinary identity sectors may be
+reserved for ISO metadata. Existing multi-extent shared regular files
+use the mirrored fixed-tree route for replacement and deletion; retained
+mapped FEs and released allocations remain under the sparing guard.
+The full logical-to-physical mapping must agree across ISO and UDF, and
+both optical views and the final UDF allocator are revalidated. Tests
+exercise two active spare packets, actual continuation flags and offsets,
+replacement, deletion, protected old payload bytes, exact free-space
+counts, insufficient ordinary metadata space and staged rollback for
+bitmap and table media. Fragmentation retry is limited to fully mirrored
+namespaces; it never retries validation failures or cancellation. Shared
+directory deletion, mixed scopes, partitioned and Rock Ridge bridges
+remain outside this profile.
