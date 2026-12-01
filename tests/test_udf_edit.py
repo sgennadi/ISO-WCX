@@ -3535,6 +3535,76 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     replacement.write_bytes(resize_payload)
                     run(editor,bridge_image,'add','rr-spare',replacement,success=False)
                     assert bridge_image.read_bytes()==insufficient
+        # RRIP/Joliet resize with both record locations in ordinary
+        # sectors, distinct names, and a CE continuation in active spare.
+        # A mapped supplementary directory must still fail preflight.
+        for rr_resize_kind in ('plain','mbr','gpt'):
+            rr_resize=bytearray(rr_joliet)
+            both(rr_resize,18*B+158,341)
+            jdot=iso_record(341,B,2,b'\x00')
+            jparent=iso_record(341,B,2,b'\x01')
+            jtarget=iso_record(560,B,0,'joliet-spare;1'.encode('utf-16-be'))
+            jdata=jdot+jparent+jtarget+iso_record(
+                340,B,0,'joliet-ordinary;1'.encode('utf-16-be'))
+            if rr_resize_kind!='plain':
+                # Partitioned views can have an unrelated extra entry.
+                jdata+=iso_record(565,B,0,'joliet-only;1'.encode('utf-16-be'))
+                rr_resize[565*B:566*B]=b'J'*B
+            rr_resize[341*B:342*B]=bytes(B)
+            rr_resize[341*B:341*B+len(jdata)]=jdata
+            globals()['fe'](rr_resize,301,fid(302,'hello')+shared_rr_fid,directory=True)
+            rr_resize[561*B:562*B]=shared_bridge[561*B:562*B]
+            if rr_resize_kind!='plain':
+                rr_resize=partition_envelope(rr_resize,rr_resize_kind,575)
+            initial_dual=set_free(rr_resize,[(18,14)])
+            bridge_image.write_bytes(rr_resize)
+            dual_body=b'RRIP JOLIET SHARED'*400
+            replacement.write_bytes(dual_body)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'add','rr-spare',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_resize
+            run(editor,bridge_image,'add','rr-spare',replacement)
+            dual=bridge_image.read_bytes()
+            primary_at=20*B+len(dot)+len(iso_record(20,B,2,b'\x01'))
+            joliet_at=341*B+len(jdot)+len(jparent)
+            new_lba=struct.unpack_from('<I',dual,primary_at+2)[0]
+            for record_at in (primary_at,joliet_at):
+                assert struct.unpack_from('<I',dual,record_at+2)[0]==new_lba
+                assert int.from_bytes(dual[record_at+6:record_at+10],'big')==new_lba
+                assert struct.unpack_from('<I',dual,record_at+10)[0]==len(dual_body)
+                assert int.from_bytes(dual[record_at+14:record_at+18],'big')==len(dual_body)
+            assert len(dual)==len(rr_resize)
+            assert dual[new_lba*B:new_lba*B+len(dual_body)]==dual_body
+            restored=bytearray(dual[:256*B])
+            restored[primary_at+2:primary_at+18]=rr_resize[primary_at+2:primary_at+18]
+            assert restored==rr_resize[:256*B]
+            restored=bytearray(dual[341*B:342*B])
+            relative=joliet_at-341*B+2
+            restored[relative:relative+16]=rr_resize[joliet_at+2:joliet_at+18]
+            assert restored==rr_resize[341*B:342*B]
+            for start,end in ((24,27),(280,282),(316,332),(560,561),(563,564),(575,592)):
+                if end<=256:continue
+                assert dual[start*B:end*B]==rr_resize[start*B:end*B]
+            if rr_resize_kind!='plain':
+                assert dual[565*B:566*B]==rr_resize[565*B:566*B]
+            allocated=(len(dual_body)+B-1)//B
+            assert struct.unpack_from('<I',dual,lvid+80)[0]==len(initial_dual)-allocated+1
+            out=root/f'sparable-rrip-dual-resize-{rr_resize_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'rr-spare').read_bytes()==dual_body
+            assert read_image(bridge_image)['SPARE.BIN']==dual_body
+
+            # An independent Joliet-only alias of the same extent is
+            # ambiguous; it must not be silently retargeted.
+            alias=bytearray(rr_resize)
+            pos=341*B+len(jdata)
+            extra=iso_record(560,B,0,'second-alias;1'.encode('utf-16-be'))
+            alias[pos:pos+len(extra)]=extra
+            bridge_image.write_bytes(alias)
+            run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+            assert bridge_image.read_bytes()==alias
+
         replacement.write_bytes(payload_bytes)
 
         # Fully mirrored mixed transaction: replace one shared file,

@@ -1363,3 +1363,21 @@ unchanged metadata. Tests exercise growth, shrink, cancellation,
 protected old payloads, exact free counts and capacity refusal on plain,
 MBR and GPT media. Resizing with Joliet, fragmented RRIP payloads,
 shared deletion and optical directory creation remain unsupported.
+
+
+### Independent RRIP and Joliet record resizing
+
+The fixed-size RRIP resize route additionally supports supplementary
+Joliet records when every original namespace references one exact shared
+extent. The literal supplementary tree is retained even for partitioned
+RRIP hybrids whose optical names do not pair. Both original record
+locations, both-endian fields and sector-rounded payload exclusivity are
+validated independently. The staged UDF allocation is contiguous and
+within both declared volume limits. Exactly 16 bytes per approved record
+may change; all other optical and partition bytes are protected and all
+three namespace snapshots are checked. The strict UDF sparing guard
+continues to prohibit optical metadata writes into spare resources.
+Tests cover ordinary primary and Joliet record sectors, different names,
+independent supplementary payloads, mapped supplementary record refusal,
+ambiguous aliases, free counts and rollback on plain and MBR/GPT images.
+No shared RRIP creation, deletion or multi-extent authoring is enabled.

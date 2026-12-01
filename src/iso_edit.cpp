@@ -229,6 +229,9 @@ public:
     EditProtectedRanges joliet_directory_regions;
     std::uint32_t terminator_lba=0;
     std::unique_ptr<Node> root;
+    // RRIP bridges may expose independent primary and Joliet names.
+    // Retain the literal supplementary tree for exact record patches.
+    std::unique_ptr<Node> rr_bridge_joliet_root;
     bool joliet=false;
     bool udf_bridge=false;
     bool hybrid_system_area=false; // MBR/GPT present; partition-aware edits only
@@ -520,6 +523,8 @@ public:
             // Strict RRIP remastering requires a provable pairing.
             if(!(hybrid_system_area && iso_system_use && !hybrid_rr_strict))
                 pair(*root,*other);
+            if(udf_bridge && iso_system_use)
+                rr_bridge_joliet_root=std::move(other);
         }
         if(hybrid_rr_strict)
             need(hybrid_system_area && !udf_bridge && rr_rebuild,
@@ -5399,9 +5404,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         EditProtectedRanges writable_payloads;
         CoordinatedIsoUpdate rr_plan;
         IsoNodeIndex rr_targets;
-        // Resizing requires fresh shared allocation and a coordinated
-        // record patch. Start with the unambiguous primary-only RRIP
-        // layout; independent Joliet records need their own planner.
+        IsoNodeIndex rr_joliet_targets;
+        const auto joliet_index=image.rr_bridge_joliet_root?
+            index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
+        // Resizing requires fresh shared allocation and an exact record
+        // patch in each literal optical tree. Match by physical mapping,
+        // not by a guessed pairing of RRIP, ISO aliases and Joliet names.
         const bool resize_shared=shared_payload &&
             std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
                 if(c.remove || c.directory ||
@@ -5413,8 +5421,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return item!=udf.items().end() &&
                        std::filesystem::file_size(c.source)!=item->size;
             });
-        need(!resize_shared || !image.joliet,
-             "shared RRIP resizing with Joliet requires a separate record planner");
+        need(!resize_shared || !image.joliet || image.rr_bridge_joliet_root,
+             "shared RRIP resize lacks a validated supplementary tree");
         if(resize_shared) {
             rr_plan.type1_fixed_shared_existing=true;
             rr_plan.type1_fixed_partitioned=partitioned;
@@ -5471,15 +5479,44 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 need(raw_matches==1 && raw_target,
                      "shared RRIP payload has ambiguous primary allocation");
                 if(resize_shared) {
-                    validate_writable_shared_reclaim(image,optical,*raw_target);
-                    need(raw_target->record_at &&
-                         raw_target->record_at<=image.size &&
-                         raw_target->record.size()<=image.size-raw_target->record_at,
-                         "shared RRIP record has no bounded physical location");
+                    // The independent sector-rounded checks above and
+                    // below cover both raw trees, including directories.
+                    // Do not use paired Joliet fields on an unpaired hybrid.
+                    const auto add_record=[&](const Node& target) {
+                        need(target.record_at && target.record.size()>=34 &&
+                             target.record_at<=image.size &&
+                             target.record.size()<=image.size-target.record_at &&
+                             target.record_at%block+target.record.size()<=block,
+                             "shared RRIP record has no bounded physical location");
+                        auto expected=target.record;
+                        both(expected,2,target.lba);
+                        both(expected,10,static_cast<std::uint32_t>(target.size));
+                        need(expected==target.record,
+                             "shared RRIP record byte orders disagree");
+                        rr_plan.metadata_writes.emplace_back(target.record_at+2,16);
+                    };
                     need(rr_targets.emplace(key,raw_target).second &&
                          rr_plan.shared_replacements.insert(key).second,
                          "duplicate shared RRIP resize target");
-                    rr_plan.metadata_writes.emplace_back(raw_target->record_at+2,16);
+                    add_record(*raw_target);
+                    if(image.joliet) {
+                        const Node* supplementary_target=nullptr;
+                        each_extent(*image.rr_bridge_joliet_root,exclusive);
+                        for(const auto& [name,node]:joliet_index) {
+                            (void)name;
+                            if(!node->directory && node->sections.size()==1 &&
+                               std::uint64_t(node->sections.front().lba)*block==at &&
+                               node->sections.front().length==bytes && node->size==bytes) {
+                                need(!supplementary_target,
+                                     "shared RRIP resize has ambiguous Joliet allocation");
+                                supplementary_target=node;
+                            } else each_extent(*node,exclusive);
+                        }
+                        need(supplementary_target &&
+                             rr_joliet_targets.emplace(key,supplementary_target).second,
+                             "shared RRIP resize has no unique Joliet record");
+                        add_record(*supplementary_target);
+                    }
                 }
                 for(const auto& snapshot:rr_snapshots) {
                     unsigned matches=0;
@@ -5528,13 +5565,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         for(const auto& [start,bytes]:*ranges)
                             need(!intersect(at,length,start,bytes),
                                  "shared RRIP record field aliases protected metadata");
-                    for(const auto& [name,node]:optical) {
-                        (void)name;
-                        if(!node->directory)each_extent(*node,[&](auto start,auto bytes) {
-                            need(!intersect(at,length,start,bytes),
-                                 "shared RRIP record field aliases file payload");
-                        });
-                    }
+                    const auto check_payloads=[&](const IsoNodeIndex& nodes) {
+                        for(const auto& [name,node]:nodes) {
+                            (void)name;
+                            if(!node->directory)each_extent(*node,[&](auto start,auto bytes) {
+                                need(!intersect(at,length,start,bytes),
+                                     "shared RRIP record field aliases file payload");
+                            });
+                        }
+                    };
+                    check_payloads(optical);
+                    check_payloads(joliet_index);
+                    // The strict UDF preflight additionally refuses
+                    // any optical write into a sparing resource.
                 }
             }
         } else {
@@ -5558,27 +5601,73 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // source payload and allocation before this callback.
             std::map<std::pair<std::uint64_t,std::uint64_t>,Extent> relocated;
             if(resize_shared) {
-                coordinate_shared_bridge_stage(path,staged,image,rr_targets,
-                    rr_plan,SharedIsoDeleteSectors{},progress);
                 const Disc final_udf(staged);
+                need(final_udf.format()=="UDF" && final_udf.udf_has_sparable_partition(),
+                     "resized RRIP stage lost its Sparable namespace");
+                const auto payload_limit=std::uint64_t(image.joliet?
+                    std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
+                    image.primary_volume_blocks)*block;
+                std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
+                need(bool(out),"cannot open staged RRIP record fields");
+                const auto patch_record=[&](const Node& node,const Extent& data) {
+                    edit_tick(progress);
+                    need(std::find(rr_plan.metadata_writes.begin(),rr_plan.metadata_writes.end(),
+                                  std::pair<std::uint64_t,std::uint64_t>{node.record_at+2,16})!=
+                             rr_plan.metadata_writes.end(),
+                         "unplanned RRIP directory record write");
+                    Bytes actual(node.record.size());
+                    out.clear();
+                    out.seekg(static_cast<std::streamoff>(node.record_at));
+                    out.read(reinterpret_cast<char*>(actual.data()),
+                             static_cast<std::streamsize>(actual.size()));
+                    need(bool(out) && actual==node.record,
+                         "RRIP directory record changed during UDF staging");
+                    auto replacement=node.record;
+                    both(replacement,2,static_cast<std::uint32_t>(data.offset/block));
+                    both(replacement,10,static_cast<std::uint32_t>(data.length));
+                    out.clear();
+                    out.seekp(static_cast<std::streamoff>(node.record_at+2));
+                    write(out,Bytes(replacement.begin()+2,replacement.begin()+18));
+                };
                 for(const auto& [key,node]:rr_targets) {
                     const auto found=std::find_if(final_udf.items().begin(),final_udf.items().end(),
                         [&](const Item& item){return item.path==key && !item.directory;});
                     need(found!=final_udf.items().end() && found->size &&
+                         found->size<=0xffffffffull && found->inline_data.empty() &&
                          !found->extents.empty(),"resized shared RRIP file is absent");
                     const auto start=found->extents.front().offset;
+                    need(start>=257ull*block && start%block==0 &&
+                         start<=payload_limit && found->size<=payload_limit-start,
+                         "resized RRIP payload exceeds a declared optical volume");
                     auto next=start;
                     for(const auto& run:found->extents) {
                         need(!run.sparse && run.offset==next &&
+                             next-start<=found->size &&
                              run.length<=found->size-(next-start),
                              "resized RRIP payload is not contiguous");
                         next+=run.length;
                     }
                     need(next-start==found->size,
                          "resized RRIP recorded length differs");
-                    relocated.emplace(std::pair{std::uint64_t(node->lba)*block,node->size},
-                                      Extent{start,found->size,false});
+                    const Extent data{start,found->size,false};
+                    need(relocated.emplace(std::pair{std::uint64_t(node->lba)*block,node->size},
+                                             data).second,
+                         "duplicate RRIP relocation mapping");
+                    patch_record(*node,data);
+                    if(image.joliet)patch_record(*rr_joliet_targets.at(key),data);
                 }
+                out.flush();
+                need(bool(out),"cannot flush staged RRIP record fields");
+                out.close();
+                const Image checked(staged,true);
+                need(checked.udf_bridge && checked.descriptors==image.descriptors &&
+                     checked.iso_system_use && checked.rr_bridge_preservable &&
+                     checked.boot_regions==image.boot_regions &&
+                     checked.boot_entries==image.boot_entries &&
+                     checked.boot_lbas==image.boot_lbas &&
+                     checked.boot_descriptor_lbas==image.boot_descriptor_lbas,
+                     "resized RRIP stage changed optical envelope");
+                verify_fixed_partition_envelope(path,staged,image,checked,progress);
                 // Verify every protected byte after the callback,
                 // excluding precisely the planned 16-byte fields.
                 // This includes the old shared payload and CE records.
