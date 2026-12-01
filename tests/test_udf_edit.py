@@ -3424,6 +3424,62 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert bridge_image.read_bytes()==malformed
         replacement.write_bytes(payload_bytes)
 
+        # Equal-length shared RRIP replacement uses the actual mapped
+        # payload and keeps the CE name, both optical trees and all
+        # partition bytes unchanged. The mapped FE remains at 561.
+        shared_rr_fid=fid(317,'rr-spare')
+        update_tag(shared_rr_fid,0,len(shared_rr_fid),1)
+        for rr_kind in ('rr-only','plain','mbr','gpt'):
+            rr_equal=bytearray(rr_bridge if rr_kind=='rr-only' else rr_joliet)
+            if rr_kind!='rr-only':
+                jdir=iso_record(564,B,2,b'\x00')+iso_record(564,B,2,b'\x01')
+                jdir+=iso_record(560,B,0,'joliet-spare;1'.encode('utf-16-be'))
+                jdir+=iso_record(340,B,0,'joliet-ordinary;1'.encode('utf-16-be'))
+                rr_equal[564*B:565*B]=bytes(B)
+                rr_equal[564*B:564*B+len(jdir)]=jdir
+            if rr_kind in ('mbr','gpt'):
+                rr_equal=partition_envelope(rr_equal,rr_kind,575)
+            globals()['fe'](rr_equal,301,fid(302,'hello')+shared_rr_fid,directory=True)
+            rr_equal[561*B:562*B]=shared_bridge[561*B:562*B]
+            initial_equal=set_free(rr_equal,[(18,14)])
+            bridge_image.write_bytes(rr_equal)
+            equal_source=b'R'*B
+            replacement.write_bytes(equal_source)
+            result=run(editor,bridge_image,'batchcancelstagedfixed','add',
+                       'rr-spare',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_equal
+            run(editor,bridge_image,'add','rr-spare',replacement)
+            replaced_rr=bridge_image.read_bytes()
+            assert len(replaced_rr)==len(rr_equal)
+            assert replaced_rr[560*B:561*B]==equal_source
+            assert replaced_rr[561*B:562*B]==rr_equal[561*B:562*B]
+            assert replaced_rr[:560*B]==rr_equal[:560*B]
+            assert replaced_rr[561*B:]==rr_equal[561*B:]
+            assert struct.unpack_from('<I',replaced_rr,lvid+80)[0]==len(initial_equal)
+            out=root/f'sparable-rrip-equal-{rr_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'rr-spare').read_bytes()==equal_source
+            replacement.write_bytes(equal_source+b'X')
+            run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+            assert bridge_image.read_bytes()==replaced_rr
+            replacement.write_bytes(equal_source)
+            run(editor,bridge_image,'delete','rr-spare',success=False)
+            assert bridge_image.read_bytes()==replaced_rr
+            if rr_kind=='rr-only':
+                alias=bytearray(rr_equal)
+                pos=20*B+len(original_root)
+                rec=iso_record(560,B,0,b'ALIAS.BIN;1')
+                alias[pos:pos+len(rec)]=rec
+                bridge_image.write_bytes(alias)
+                run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+                assert bridge_image.read_bytes()==alias
+                partition_alias=partition_envelope(rr_equal,'mbr',560)
+                bridge_image.write_bytes(partition_alias)
+                run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+                assert bridge_image.read_bytes()==partition_alias
+        replacement.write_bytes(payload_bytes)
+
         # Fully mirrored mixed transaction: replace one shared file,
         # delete another, add a sibling and create a new directory with
         # a file. One reserved optical tree and one UDF transaction.

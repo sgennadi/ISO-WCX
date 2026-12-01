@@ -1325,3 +1325,23 @@ independent MBR/GPT views, mapped Joliet metadata and payload exclusion,
 name collisions, cancellation, reclamation and malformed Joliet refusal
 with both allocators. Nonpartitioned unpaired optical trees, unsupported
 SUSP extensions, and edits to shared RRIP records remain unsupported.
+
+
+### Equal-length shared RRIP payload replacement
+
+The recognized RRIP Sparable bridge profile now permits an existing,
+nonembedded, single-extent shared UDF regular file to be replaced at
+exactly its original size. The RRIP name must match the UDF path and
+each optical namespace (literal primary, RRIP and Joliet if present)
+must independently reference exactly one identical physical extent.
+Sector-rounded overlap checks exclude directory blocks, CE and path
+metadata, El Torito, MBR/GPT and every other optical file. Only the
+exact recorded payload is removed from the immutable byte guard. The
+strict Sparable writer still verifies unique UDF ownership, the map,
+allocator, FE and replacement bytes; no allocation or optical record
+changes are authorized. The staged optical envelope and all snapshots
+are independently checked. Tests cover plain and MBR/GPT images,
+shared RRIP and Joliet aliases, protected partition overlap, repeated
+physical aliases, cancellation and size-changing/deletion refusal.
+RRIP directory reauthoring, size changes and mixed private/shared
+operations remain unsupported.

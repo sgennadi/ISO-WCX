@@ -226,6 +226,7 @@ public:
     // Joliet directories may occupy different sectors from Primary ISO.
     // Retain both namespaces' extents when protecting hidden boot media.
     std::vector<std::pair<std::uint64_t,std::uint64_t>> joliet_regions;
+    EditProtectedRanges joliet_directory_regions;
     std::uint32_t terminator_lba=0;
     std::unique_ptr<Node> root;
     bool joliet=false;
@@ -505,7 +506,10 @@ public:
             for(std::size_t i=0;i<supplementary_nodes.size();++i) {
                 const auto* node=supplementary_nodes[i];
                 each_extent(*node,[&](std::uint64_t at,std::uint64_t length) {
-                    if(length)joliet_regions.emplace_back(at,length);
+                    if(length) {
+                        joliet_regions.emplace_back(at,length);
+                        if(node->directory)joliet_directory_regions.emplace_back(at,length);
+                    }
                 });
                 for(const auto& child:node->children)
                     supplementary_nodes.push_back(child.get());
@@ -2094,7 +2098,15 @@ void protect_iso_udf_stage(const std::filesystem::path& original,
                            const std::filesystem::path& staged,
                            const Image& before,const EditProgress& progress,
                            const MbrGrowthPlan* mbr_growth=nullptr,
-                           const GptGrowthPlan* gpt_growth=nullptr) {
+                           const GptGrowthPlan* gpt_growth=nullptr,
+                           const EditProtectedRanges* fixed_payloads=nullptr) {
+    need(!fixed_payloads || (!mbr_growth && !gpt_growth && before.iso_system_use),
+         "fixed RRIP payload exception requires unchanged optical geometry");
+    const auto permitted=[&](std::uint64_t at,std::uint64_t bytes) {
+        return fixed_payloads &&
+            std::find(fixed_payloads->begin(),fixed_payloads->end(),
+                      std::pair{at,bytes})!=fixed_payloads->end();
+    };
     need(before.udf_bridge && before.boot_regions_bounded,
          "bootable ISO/UDF validation needs bounded boot extents");
     const auto stage_size=std::filesystem::file_size(staged);
@@ -2211,6 +2223,8 @@ void protect_iso_udf_stage(const std::filesystem::path& original,
              "UDF mastering lost new end anchors");
     }
     for(const auto& [start,length]:before.joliet_regions)
+        if(!permitted(start,length))guard.protect(start,length);
+    for(const auto& [start,length]:before.joliet_directory_regions)
         guard.protect(start,length);
     for(const auto& [start,length]:before.iso_auxiliary_regions)
         guard.protect(start,length);
@@ -2218,7 +2232,8 @@ void protect_iso_udf_stage(const std::filesystem::path& original,
     for(std::size_t at=0;at<nodes.size();++at) {
         const auto* node=nodes[at];
         each_extent(*node,[&](auto start,auto length) {
-            if(length)guard.protect(start,length);
+            if(length && (node->directory || !permitted(start,length)))
+                guard.protect(start,length);
         });
         for(const auto& child:node->children)
             nodes.push_back(child.get());
@@ -5377,19 +5392,104 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             return false;
         };
-        need(!fragmented_payload && !rr_snapshots.empty() &&
-             std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
-                 return !item.directory && item.size && !conflicts(upper(item.path));
-             }),"RRIP Sparable Bridge requires a demonstrably independent UDF namespace");
-        for(const auto& change:changes)
-            need(!conflicts(upper(edit_path(change.path))),
-                 "RRIP Sparable Bridge cannot modify an optical name or subtree");
+        need(!fragmented_payload && !rr_snapshots.empty(),
+             "RRIP Sparable Bridge requires bounded optical snapshots");
+        const bool shared_payload=std::any_of(changes.begin(),changes.end(),
+            [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
+        EditProtectedRanges writable_payloads;
+        if(shared_payload) {
+            // An exact-length replacement can preserve every optical
+            // record, including NM/PX/TF and CE. Authorize ONLY the
+            // existing recorded payload, never a whole spare packet.
+            // Every view must independently resolve it to exactly one
+            // ordinary file. No mixed shared/private operations here.
+            for(const auto& change:changes) {
+                edit_tick(progress);
+                const auto key=edit_path(change.path);
+                const auto found=std::find_if(udf.items().begin(),udf.items().end(),
+                    [&](const Item& item){return item.path==key;});
+                need(!change.remove && !change.directory && found!=udf.items().end() &&
+                     !found->directory && found->size && found->inline_data.empty() &&
+                     found->direct_source.empty() && found->extents.size()==1 &&
+                     !found->extents.front().sparse &&
+                     found->extents.front().length==found->size &&
+                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
+                     std::filesystem::file_size(change.source)==found->size,
+                     "shared RRIP edit requires an existing equal-length external UDF file");
+                const auto at=found->extents.front().offset;
+                const auto bytes=found->size;
+                need(at%block==0 && at>=257ull*block && at<=image.size &&
+                     bytes<=image.size-at,
+                     "shared RRIP payload outside bounded optical sectors");
+                const auto rounded=(bytes+block-1)/block*block;
+                need(rounded<=image.size-at,"shared RRIP sector range exceeds image");
+                const auto exclusive=[&](std::uint64_t start,std::uint64_t length) {
+                    need(!intersect(at,rounded,start,length),
+                         "shared RRIP payload intersects protected metadata or another file");
+                };
+                for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
+                                        &image.iso_auxiliary_regions,&image.hybrid_protected_regions,
+                                        &image.joliet_directory_regions})
+                    for(const auto& [start,length]:*ranges)exclusive(start,length);
+                each_extent(*image.root,exclusive);
+                unsigned raw_matches=0;
+                for(const auto& [name,node]:optical) {
+                    (void)name;
+                    if(!node->directory && node->sections.size()==1 &&
+                       std::uint64_t(node->sections.front().lba)*block==at &&
+                       node->sections.front().length==bytes && node->size==bytes) {
+                        ++raw_matches;
+                    } else each_extent(*node,exclusive);
+                }
+                need(raw_matches==1,"shared RRIP payload has ambiguous primary allocation");
+                for(const auto& snapshot:rr_snapshots) {
+                    unsigned matches=0;
+                    for(const auto& item:snapshot.view.items) {
+                        if(item.directory)continue;
+                        const bool same=item.size==bytes && item.inline_data.empty() &&
+                            item.extents.size()==1 && !item.extents.front().sparse &&
+                            item.extents.front().offset==at &&
+                            item.extents.front().length==bytes;
+                        if(same) {
+                            ++matches;
+                            if(snapshot.view.format=="Rock Ridge")
+                                need(item.path==key,"shared RRIP path differs from UDF name");
+                        } else {
+                            need(upper(item.path)!=upper(key),
+                                 "shared RRIP name points at different optical data");
+                            for(const auto& extent:item.extents)
+                                if(!extent.sparse)exclusive(extent.offset,extent.length);
+                        }
+                    }
+                    need(matches==1,"shared RRIP extent is absent or aliased in an optical view");
+                }
+                for(const auto& [start,length]:writable_payloads)
+                    exclusive(start,length);
+                writable_payloads.emplace_back(at,bytes);
+            }
+            // Remove only the exact, already proven file ranges. If an
+            // unrelated protected interval overlaps any remaining part
+            // of a sector, strict UDF allocation validation still fails.
+            immutable.erase(std::remove_if(immutable.begin(),immutable.end(),
+                [&](const auto& range) {
+                    return std::find(writable_payloads.begin(),writable_payloads.end(),range)
+                        !=writable_payloads.end();
+                }),immutable.end());
+        } else {
+            need(std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
+                     return !item.directory && item.size && !conflicts(upper(item.path));
+                 }),"RRIP Sparable Bridge requires a demonstrably independent UDF namespace");
+            for(const auto& change:changes)
+                need(!conflicts(upper(edit_path(change.path))),
+                     "RRIP Sparable Bridge cannot modify an optical name or subtree");
+        }
         OpticalEditGuard guard(image.size);
         for(const auto& [at,length]:immutable)guard.protect(at,length);
         const EditStageValidator validate=[&](const std::filesystem::path& staged) {
             need(std::filesystem::file_size(staged)==image.size,
                  "RRIP Sparable Bridge cannot resize the image");
-            protect_iso_udf_stage(path,staged,image,progress);
+            protect_iso_udf_stage(path,staged,image,progress,nullptr,nullptr,
+                                  shared_payload?&writable_payloads:nullptr);
             guard.verify(path,staged,progress);
             for(const auto& snapshot:rr_snapshots) {
                 edit_tick(progress);
