@@ -3838,6 +3838,75 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (nested_out/'SHARED'/'ZZ.BIN').read_bytes()==second.read_bytes()
             assert (nested_out/'rr-spare').read_bytes()==b'I'*B
 
+            # Root F7 requires unmapped sectors for the optical directory
+            # and fresh little/big endian path tables. Preserve the old
+            # path table bytes and validate the new topology independently.
+            mkdir_root=bytearray(rr_root)
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                table_lba=28+2*view
+                both(mkdir_root,vd_lba*B+132,10)
+                p32(mkdir_root,vd_lba*B+140,table_lba)
+                struct.pack_into('>I',mkdir_root,vd_lba*B+148,table_lba+1)
+                for big in (False,True):
+                    table=bytearray(10);table[0]=1
+                    struct.pack_into('>IH' if big else '<IH',table,2,root_lba,1)
+                    at=(table_lba+int(big))*B
+                    mkdir_root[at:at+B]=bytes(B)
+                    mkdir_root[at:at+10]=table
+            mkdir_free=set_free(mkdir_root,[(18,14),(48,12)])
+            bridge_image.write_bytes(mkdir_root)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'mkdir','NEW_DIR',success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==mkdir_root
+            run(editor,bridge_image,'mkdir','NEW_DIR')
+            created_dir=bridge_image.read_bytes()
+            assert len(created_dir)==len(mkdir_root)
+            assert read_image(bridge_image)=={'NEW_DIR/':None,'SPARE.BIN':b'I'*B}
+            assert created_dir[28*B:32*B]==mkdir_root[28*B:32*B]
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',created_dir,vd_lba*B+132)[0]
+                assert size==(32 if view else 26)
+                assert struct.unpack_from('>I',created_dir,vd_lba*B+136)[0]==size
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    table_lba=struct.unpack_from(fmt+'I',created_dir,vd_lba*B+field)[0]
+                    table=created_dir[table_lba*B:table_lba*B+size]
+                    assert table[:2]==b'\x01\x00'
+                    assert struct.unpack_from(fmt+'IH',table,2)==(root_lba,1)
+                    ident='NEW_DIR'.encode('utf-16-be' if view else 'ascii')
+                    assert table[10]==len(ident)
+                    assert table[18:18+len(ident)]==ident
+                    child_lba,parent_number=struct.unpack_from(fmt+'IH',table,12)
+                    assert parent_number==1
+                    child=created_dir[child_lba*B:(child_lba+1)*B]
+                    assert struct.unpack_from('<I',child,2)[0]==child_lba
+                    assert struct.unpack_from('<I',child,child[0]+2)[0]==root_lba
+            assert struct.unpack_from('<I',created_dir,lvid+80)[0]==(
+                len(mkdir_free)-(3 if root_kind=='rr-only' else 6)-1)
+            assert created_dir[560*B:562*B]==mkdir_root[560*B:562*B]
+            assert created_dir[563*B:564*B]==mkdir_root[563*B:564*B]
+            assert created_dir[575*B:]==mkdir_root[575*B:]
+            mkdir_out=root/f'rr-shared-mkdir-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',mkdir_out)
+            assert (mkdir_out/'NEW_DIR').is_dir()
+            run(editor,bridge_image,'add','NEW_DIR/AA.BIN',first)
+            assert read_image(bridge_image)['NEW_DIR/AA.BIN']==first.read_bytes()
+            # Without a safe unmapped metadata reservation, even a
+            # valid empty directory must leave the entire image intact.
+            no_dir_space=bytearray(mkdir_root)
+            set_free(no_dir_space,[(18,14)])
+            bridge_image.write_bytes(no_dir_space)
+            run(editor,bridge_image,'mkdir','NEW_DIR',success=False)
+            assert bridge_image.read_bytes()==no_dir_space
+            bad_table=bytearray(mkdir_root)
+            bad_table[28*B+2]^=1
+            bridge_image.write_bytes(bad_table)
+            run(editor,bridge_image,'mkdir','NEW_DIR',success=False)
+            assert bridge_image.read_bytes()==bad_table
+
             # Reject folded duplicates and excessive aggregate record
             # capacity before publishing any child. Each small source
             # would fit on its own, but their full record set cannot.

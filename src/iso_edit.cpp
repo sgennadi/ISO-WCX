@@ -5442,12 +5442,17 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             rr_visible.emplace(item.path,item.directory);
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
+        const bool root_mkdir=changes.size()==1 && changes.front().directory &&
+            !changes.front().remove &&
+            parent_path(edit_path(changes.front().path)).empty() &&
+            std::none_of(udf.items().begin(),udf.items().end(),
+                [](const Item& item){return item.directory;});
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
                 const auto parent=parent_path(key);
                 const auto old=udf_named.find(upper(parent));
-                return !change.remove && !change.directory && new_optical_path(key) &&
+                return !change.remove && (!change.directory || root_mkdir) && new_optical_path(key) &&
                        !udf_named.count(upper(key)) &&
                        (parent.empty() || (old!=udf_named.end() && old->second->directory &&
                                            old->second->path==parent));
@@ -5502,20 +5507,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             CoordinatedIsoUpdate plan;
             plan.type1_fixed_shared_add=true;
             plan.type1_fixed_partitioned=partitioned;
+            FixedIsoMetadataReservation directory_reservation;
+            if(root_mkdir) {
+                directory_reservation.limit_lba=image.joliet?
+                    std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
+                    image.primary_volume_blocks;
+                plan.iso_metadata_blocks=image.joliet?6u:3u;
+                plan.type1_fixed_metadata=&directory_reservation;
+            }
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
                 need(!key.empty() && key.back()!='.' && upper(key)!="BOOT.IMAGES" &&
-                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
-                     "RRIP root addition requires an ordinary regular file");
-                const auto length=std::filesystem::file_size(change.source);
-                need(length && length<=0xffffffffull && length<=image.size,
+                     (change.directory ||
+                      std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source))),
+                     "RRIP root addition requires a regular file or empty directory");
+                const auto length=change.directory?0ull:std::filesystem::file_size(change.source);
+                need(change.directory || (length && length<=0xffffffffull && length<=image.size),
                      "RRIP root addition requires a nonempty single-record payload");
                 RootAddition addition;
                 addition.parent=parent_path(key);
                 const auto leaf=addition.parent.empty()?key:key.substr(addition.parent.size()+1);
                 addition.node.logical=leaf;
+                addition.node.directory=change.directory;
                 addition.node.size=length;
+                if(change.directory) {
+                    need(leaf==upper(leaf),"shared RRIP directory needs identical optical names");
+                    addition.node.new_size={block,block};
+                }
                 addition.node.record.resize(34,0);
                 addition.node.record[18]=126;
                 addition.node.record[19]=1;
@@ -5529,10 +5548,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 };
                 reserve(key);
                 for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
-                    addition.ids[view]=identifier(leaf,view!=0,false);
-                    reserve(child_path(addition.parent,decode(addition.ids[view],view!=0,false)));
+                    addition.ids[view]=identifier(leaf,view!=0,change.directory);
+                    reserve(child_path(addition.parent,decode(addition.ids[view],view!=0,change.directory)));
                 }
-                need(plan.shared_additions.insert(key).second &&
+                need((change.directory?plan.shared_directories:plan.shared_additions).insert(key).second &&
                      additions.emplace(key,std::move(addition)).second,
                      "duplicate RRIP root addition");
             }
@@ -5633,6 +5652,74 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     plan_root(*supplementary,1,parent);
                 }
             }
+            // Root-only F7 keeps the old root extent and builds a fresh
+            // pair of path tables. Refuse nontrivial original topology,
+            // inconsistent dot records or PX counts hidden in CE areas.
+            auto root_table=[](std::uint32_t lba,bool big) {
+                Bytes table(10,0);table[0]=1;
+                put(table,2,lba,4,big);put(table,6,1,2,big);
+                return table;
+            };
+            const auto be32=[](const Bytes& b,std::size_t at) {
+                return (std::uint32_t(b[at])<<24)|(std::uint32_t(b[at+1])<<16)|
+                       (std::uint32_t(b[at+2])<<8)|b[at+3];
+            };
+            if(root_mkdir) {
+                need(roots.size()==(image.joliet?2u:1u),"shared RRIP F7 lacks root views");
+                for(auto& patch:roots) {
+                    const auto lba=static_cast<std::uint32_t>(patch.at/block);
+                    for(unsigned i=0;i<2;++i) {
+                        auto& dot=patch.records[i];
+                        need(dot.size()>=34 && (dot[25]&2u) &&
+                             le(dot,2)==lba && be32(dot,6)==lba &&
+                             le(dot,10)==block && be32(dot,14)==block,
+                             "shared RRIP F7 requires consistent root dot records");
+                        if(patch.view)continue;
+                        bool px=false;
+                        for(std::size_t at=34;at<dot.size() && dot[at];) {
+                            need(dot.size()-at>=4,"truncated root SUSP entry");
+                            const auto bytes=std::size_t(dot[at+2]);
+                            need(bytes>=4 && bytes<=dot.size()-at,
+                                 "invalid root SUSP entry");
+                            need(!(dot[at]=='C' && dot[at+1]=='E'),
+                                 "root PX continuation needs a specialized F7 writer");
+                            if(dot[at]=='P' && dot[at+1]=='X') {
+                                need(!px && bytes==36 &&
+                                     (le(dot,at+4)&0170000u)==0040000u &&
+                                     le(dot,at+12)==2 && be32(dot,at+16)==2,
+                                     "shared RRIP F7 has unsupported root PX link count");
+                                both(dot,at+12,3);
+                                px=true;
+                            }
+                            if(dot[at]=='S' && dot[at+1]=='T')break;
+                            at+=bytes;
+                        }
+                    }
+                    const auto vd=std::find_if(image.descriptors.begin(),image.descriptors.end(),
+                        [&](const auto& d){return (d.second[0]==2?1u:0u)==patch.view;});
+                    need(vd!=image.descriptors.end(),"shared RRIP F7 lacks volume descriptor");
+                    const auto& b=vd->second;
+                    const auto bytes=le(b,132);
+                    need(be32(b,136)==bytes && (bytes==0 || bytes==10),
+                         "shared RRIP F7 requires root-only original path tables");
+                    for(const auto offset:{140u,144u,148u,152u}) {
+                        const bool big=offset>=148;
+                        const auto table=big?be32(b,offset):le(b,offset);
+                        if(!bytes) {
+                            need(!table,"empty ISO path table has a nonzero location");
+                            continue;
+                        }
+                        need(table || offset==144u || offset==152u,
+                             "shared RRIP F7 lacks mandatory path table");
+                        if(table) {
+                            need(table<le(b,80) &&
+                                 image.read(std::uint64_t(table)*block,10)==root_table(lba,big),
+                                 "shared RRIP F7 original path table differs from root");
+                        }
+                    }
+                    plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
+                }
+            }
             std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
             OpticalEditGuard original_guard(image.size);
             for(const auto& [at,bytes]:immutable)original_guard.protect(at,bytes);
@@ -5654,6 +5741,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     const auto length=addition.node.size;
                     const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
                         [&](const Item& item){return item.path==key;});
+                    if(addition.node.directory) {
+                        need(root_mkdir && added!=final_udf.items().end() && added->directory,
+                             "shared RRIP F7 lacks staged UDF directory");
+                        continue;
+                    }
                     need(added!=final_udf.items().end() && !added->directory &&
                          added->size==length && added->inline_data.empty() &&
                          added->direct_source.empty() && !added->extents.empty(),
@@ -5683,6 +5775,79 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::map<std::uint64_t,Bytes> expected_sectors;
                 std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
                 need(bool(out),"cannot open staged RRIP root directory");
+                auto expected_descriptors=image.descriptors;
+                if(root_mkdir) {
+                    const auto first=directory_reservation.first_lba;
+                    need(first>=257 && first<=directory_reservation.limit_lba &&
+                         plan.iso_metadata_blocks<=directory_reservation.limit_lba-first,
+                         "shared RRIP F7 reservation exceeds optical volume");
+                    for(const auto& [at,bytes]:immutable)
+                        need(!intersect(first*block,plan.iso_metadata_blocks*block,at,bytes),
+                             "shared RRIP F7 reservation intersects original optical data");
+                    auto& addition=additions.begin()->second;
+                    auto write_reserved=[&](std::uint64_t lba,Bytes data) {
+                        edit_tick(progress);
+                        need(lba>=first && lba-first<plan.iso_metadata_blocks &&
+                             data.size()<=block,"shared RRIP F7 write outside reservation");
+                        data.resize(block,0);
+                        Bytes old(block);
+                        out.clear();out.seekg(static_cast<std::streamoff>(lba*block));
+                        out.read(reinterpret_cast<char*>(old.data()),block);
+                        need(bool(out) && std::all_of(old.begin(),old.end(),[](auto c){return c==0;}),
+                             "shared RRIP F7 reservation is not empty");
+                        out.clear();out.seekp(static_cast<std::streamoff>(lba*block));
+                        write(out,data);
+                        need(expected_sectors.emplace(lba*block,std::move(data)).second,
+                             "shared RRIP F7 repeated reservation write");
+                    };
+                    for(const auto& patch:roots) {
+                        const unsigned view=patch.view;
+                        const auto dir_lba=static_cast<std::uint32_t>(first+3u*view);
+                        const auto root_lba=static_cast<std::uint32_t>(patch.at/block);
+                        addition.node.new_lba[view]=dir_lba;
+                        Node parent;
+                        parent.directory=true;
+                        parent.new_lba[view]=root_lba;
+                        parent.new_size[view]=block;
+                        parent.rr_dot=patch.records[0];
+                        parent.children.push_back(std::make_unique<Node>());
+                        parent.children.back()->directory=true;
+                        const auto* rr=view?nullptr:&empty_rr;
+                        auto dots=record(addition.node,Bytes{0},view,nullptr,nullptr,false,rr,true);
+                        auto up=record(addition.node,Bytes{1},view,&parent,nullptr,false,rr,true);
+                        dots.insert(dots.end(),up.begin(),up.end());
+                        write_reserved(dir_lba,std::move(dots));
+                        std::uint32_t table_size=0;
+                        for(unsigned big=0;big<2;++big) {
+                            auto table=root_table(root_lba,big!=0);
+                            const auto& id=addition.ids[view];
+                            const auto at=table.size();
+                            table.resize(at+8+id.size()+(id.size()%2),0);
+                            table[at]=static_cast<unsigned char>(id.size());
+                            put(table,at+2,dir_lba,4,big!=0);
+                            put(table,at+6,1,2,big!=0);
+                            std::copy(id.begin(),id.end(),table.begin()+static_cast<std::ptrdiff_t>(at+8));
+                            table_size=static_cast<std::uint32_t>(table.size());
+                            write_reserved(dir_lba+1+big,std::move(table));
+                        }
+                        auto vd=std::find_if(expected_descriptors.begin(),expected_descriptors.end(),
+                            [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
+                        need(vd!=expected_descriptors.end(),"shared RRIP F7 missing descriptor patch");
+                        const auto old=vd->second;
+                        both(vd->second,132,table_size);
+                        put(vd->second,140,dir_lba+1);put(vd->second,144,0);
+                        put(vd->second,148,dir_lba+2,4,true);put(vd->second,152,0);
+                        const auto at=std::uint64_t(vd->first)*block+132;
+                        Bytes original_fields(24);
+                        out.clear();out.seekg(static_cast<std::streamoff>(at));
+                        out.read(reinterpret_cast<char*>(original_fields.data()),24);
+                        need(bool(out) && std::equal(original_fields.begin(),original_fields.end(),
+                                                     old.begin()+132),
+                             "shared RRIP F7 descriptor changed during UDF staging");
+                        out.clear();out.seekp(static_cast<std::streamoff>(at));
+                        write(out,Bytes(vd->second.begin()+132,vd->second.begin()+156));
+                    }
+                }
                 for(const auto& patch:roots) {
                     edit_tick(progress);
                     auto records=patch.records;
@@ -5717,7 +5882,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 Image checked(staged,true);
                 need(checked.udf_bridge && checked.iso_system_use &&
                      checked.rr_bridge_preservable && checked.boot_regions_bounded &&
-                     checked.descriptors==image.descriptors &&
+                     checked.descriptors==expected_descriptors &&
                      checked.boot_regions==image.boot_regions &&
                      checked.boot_entries==image.boot_entries &&
                      checked.boot_lbas==image.boot_lbas &&
@@ -5770,8 +5935,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     for(const auto& [key,addition]:additions) {
                         const auto name=snapshot.view.format=="Rock Ridge"?key:
                             child_path(addition.parent,
-                                decode(addition.ids[snapshot.primary?0:1],!snapshot.primary,false));
+                                decode(addition.ids[snapshot.primary?0:1],!snapshot.primary,
+                                       addition.node.directory));
                         const auto found=by_name.find(name);
+                        if(addition.node.directory) {
+                            need(found!=by_name.end() && found->second->directory,
+                                 "shared RRIP F7 lacks new optical directory");
+                            by_name.erase(found);
+                            continue;
+                        }
                         const auto length=addition.node.size;
                         const auto start=std::uint64_t(addition.node.lba)*block;
                         need(found!=by_name.end() &&

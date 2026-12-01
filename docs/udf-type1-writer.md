@@ -1503,3 +1503,21 @@ the existing directory topology, dot records and path tables remain
 unchanged. Tests include a mixed root/nested batch, independent
 readback, rollback and free-space accounting. Newly created shared
 directories and differing directory aliases are not enabled.
+
+### Shared RRIP root directory creation (F7)
+
+The initial topology-changing Sparable profile creates one empty root
+directory in a flat, completely mirrored RRIP/ISO9660/UDF namespace,
+with optional Joliet. The new directory uses identical literal names
+in each view. A fixed UDF allocator reservation provides one new optical
+directory sector and two path table sectors per optical view, separate
+from the UDF directory FE. Original root-only path tables (when present)
+must match their respective roots. The old tables stay protected; only
+the new table size/location fields and the existing root directory
+sectors may change. Inline root PX link counts are increased from two
+to three; unsupported serial/continuation forms are refused. The
+transaction verifies every authorized sector, the descriptor changes,
+all original optical entries and the new directory, then reparses the
+strict UDF allocation map before commit. Tests cover both allocator
+kinds, optional Joliet, MBR/GPT, cancellation, malformed path tables,
+insufficient unmapped space and a subsequent nested F5 operation.
