@@ -306,9 +306,8 @@ public:
                             throw VatWriteRequired("UDF VAT virtual partition requires a validated "
                                 "standalone sequential append transaction");
                         if(identifier=="*UDF Sparable Partition") {
-                            need(count==1 && bytes==64 && at==440 &&
-                                 !bounded_partitioned_bridge,
-                                 "UDF Sparable Partition needs a single-map nonpartitioned profile");
+                            need(count==1 && bytes==64 && at==440,
+                                 "UDF Sparable Partition needs a single-map profile");
                             sparable=true;
                         }
                         if(identifier=="*UDF Metadata Partition")
@@ -5320,7 +5319,8 @@ void edit_udf(const std::filesystem::path& image,
                   !coordinated->type1_fragmented_payload) ||
                  (coordinated->type1_fixed_metadata &&
                   coordinated->iso_metadata_blocks))))) &&
-             !bounded_partitioned_bridge &&
+             (!coordinated ||
+              coordinated->type1_fixed_partitioned==bounded_partitioned_bridge) &&
              !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
              validate_stage && !protected_ranges.empty(),
              "UDF Sparable Bridge requires a validated fixed-size namespace edit");

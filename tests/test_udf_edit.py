@@ -3198,6 +3198,104 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
         assert (out/'SPARE.BIN').read_bytes()==b'I'*B
 
+        # Fixed-size partitioned Sparable Bridge. A separately addressed
+        # partition deliberately occupies a FREE active spare sector.
+        # MBR and GPT use the same physical guard, not logical LBAs.
+        def partition_envelope(data,kind,protected_lba):
+            data=bytearray(data)
+            if kind=='gpt':
+                return vat_gpt_envelope(data,efi_lba=protected_lba)
+            data[0:32]=bytes(range(32))
+            data[446:454]=bytes((0x80,0,1,0,0x17,0xfe,0xff,0xff))
+            p32(data,454,0);p32(data,458,len(data)//512)
+            data[466]=0xef
+            p32(data,470,protected_lba*4+1);p32(data,474,1)
+            data[510:512]=b'\x55\xaa'
+            return data
+        for envelope_kind in ('mbr','gpt'):
+            partitioned=partition_envelope(bridge,envelope_kind,563)
+            initial_partitioned=set_free(partitioned,[(17,15)])
+            bridge_image.write_bytes(partitioned)
+            private_payload=b'PARTITION SAFE'*400
+            replacement.write_bytes(private_payload)
+            result=run(editor,bridge_image,'batchcancelstagedfixed','mkdir','PRIVATE',
+                'add','PRIVATE/DATA.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==partitioned
+            run(editor,bridge_image,'batch','mkdir','PRIVATE',
+                'add','PRIVATE/DATA.BIN',replacement)
+            edited_partitioned=bridge_image.read_bytes()
+            assert len(edited_partitioned)==len(partitioned)
+            assert edited_partitioned[:256*B]==partitioned[:256*B]
+            assert edited_partitioned[563*B:564*B]==partitioned[563*B:564*B]
+            assert edited_partitioned[560*B:561*B]==partitioned[560*B:561*B]
+            assert edited_partitioned[280*B:282*B]==partitioned[280*B:282*B]
+            assert edited_partitioned[316*B:332*B]==partitioned[316*B:332*B]
+            assert edited_partitioned[576*B:]==partitioned[576*B:]
+            assert struct.unpack_from('<I',edited_partitioned,561*B+12)[0]==17
+            assert struct.unpack_from('<I',edited_partitioned,562*B+12)[0]==18
+            assert struct.unpack_from('<I',edited_partitioned,562*B+180)[0]==20
+            assert read_image(bridge_image)==expected_iso
+            out=root/f'sparable-partition-private-{envelope_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'PRIVATE'/'DATA.BIN').read_bytes()==private_payload
+            run(editor,bridge_image,'delete','PRIVATE/DATA.BIN')
+            run(editor,bridge_image,'delete','PRIVATE')
+            freed=bridge_image.read_bytes()
+            assert struct.unpack_from('<I',freed,lvid+80)[0]==len(initial_partitioned)
+            assert freed[563*B:564*B]==partitioned[563*B:564*B]
+            assert freed[:256*B]==partitioned[:256*B]
+            assert freed[576*B:]==partitioned[576*B:]
+
+            # Shared additions including a new optical tree reserve only
+            # ordinary sectors. Both GPT copies and all partition bytes
+            # must survive the optical callback as well as UDF staging.
+            mirrored_partitioned=partition_envelope(mirrored,envelope_kind,563)
+            initial_partitioned_tree=set_free(mirrored_partitioned,[(18,14),(40,4)])
+            bridge_image.write_bytes(mirrored_partitioned)
+            replacement.write_bytes(payload_bytes)
+            result=run(editor,bridge_image,'batchcancelstagedfixed','mkdir','FOLDER',
+                'add','FOLDER/NEW.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==mirrored_partitioned
+            run(editor,bridge_image,'batch','mkdir','FOLDER',
+                'add','FOLDER/NEW.BIN',replacement)
+            new_partitioned=bridge_image.read_bytes()
+            assert len(new_partitioned)==len(mirrored_partitioned)
+            assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B,
+                'FOLDER/':None,'FOLDER/NEW.BIN':payload_bytes}
+            assert struct.unpack_from('<I',new_partitioned,562*B+12)[0]==18
+            assert struct.unpack_from('<I',new_partitioned,564*B+12)[0]==20
+            assert struct.unpack_from('<I',new_partitioned,564*B+180)[0]==21
+            assert struct.unpack_from('<I',new_partitioned,lvid+80)[0]==(
+                len(initial_partitioned_tree)-4-2-blocks)
+            assert new_partitioned[:16*B]==mirrored_partitioned[:16*B]
+            assert new_partitioned[24*B:27*B]==mirrored_partitioned[24*B:27*B]
+            assert new_partitioned[280*B:282*B]==mirrored_partitioned[280*B:282*B]
+            assert new_partitioned[316*B:332*B]==mirrored_partitioned[316*B:332*B]
+            assert new_partitioned[560*B:562*B]==mirrored_partitioned[560*B:562*B]
+            assert new_partitioned[563*B:564*B]==mirrored_partitioned[563*B:564*B]
+            assert new_partitioned[576*B:]==mirrored_partitioned[576*B:]
+            validate_path_tables(bridge_image)
+            out=root/f'sparable-partition-shared-{envelope_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'FOLDER'/'NEW.BIN').read_bytes()==payload_bytes
+
+            # An existing shared payload cannot be reclaimed if an
+            # independent partition owns even part of that spare sector.
+            alias_partitioned=partition_envelope(mirrored,envelope_kind,560)
+            set_free(alias_partitioned,[(18,14),(40,4)])
+            bridge_image.write_bytes(alias_partitioned)
+            run(editor,bridge_image,'add','SPARE.BIN',replacement,success=False)
+            assert bridge_image.read_bytes()==alias_partitioned
+            if envelope_kind=='gpt':
+                bad_partitioned=bytearray(mirrored_partitioned)
+                bad_partitioned[-512+16]^=1
+                bridge_image.write_bytes(bad_partitioned)
+                run(editor,bridge_image,'add','BROKEN.BIN',replacement,success=False)
+                assert bridge_image.read_bytes()==bad_partitioned
+        replacement.write_bytes(payload_bytes)
+
         # Fully mirrored mixed transaction: replace one shared file,
         # delete another, add a sibling and create a new directory with
         # a file. One reserved optical tree and one UDF transaction.

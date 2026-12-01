@@ -1273,3 +1273,19 @@ mixed with add/replace operations are still refused. Tests exercise adding
 a sibling while deleting a file in the same directory, replacement of a
 mapped FE, a new directory and child, cancellation, both allocator types,
 exact accounting and complete readback.
+
+
+### Fixed-size MBR/GPT Sparable bridges
+
+The validated fixed-size Sparable bridge routes now accept bounded MBR
+and 512-byte-sector GPT envelopes. Both GPT headers and entry arrays,
+the system area, every separately addressed MBR/GPT partition and the
+El Torito resources are protected in physical coordinates, including
+partial-sector partition intersections with active spare packets.
+The allocator excludes protected sectors for new FEs, payload and ISO
+metadata. Shared-file reclamation must also exclude protected partition
+payloads. No partition resize, growth, backup GPT relocation or new
+sparing map is authorized. The fixed-size partition envelope is checked
+again after optical coordination. Tests cover private and mirrored edits,
+mapped free-space exclusion, staged cancellation, exact accounting,
+partition aliases, and corrupt backup GPT refusal with both allocators.

@@ -5277,17 +5277,21 @@ void edit_iso_vat_bridge(const std::filesystem::path& path,Image& image,
              mbr || gpt_plan!=nullptr,mbr_alignment,gpt_plan?gpt_plan->trailer_blocks:0);
 }
 
-// Nonpartitioned Sparable bridges: private UDF namespace edits,
-// existing shared files and fully mirrored additions. Fragmented payloads
+// Fixed-size Sparable bridges, including validated MBR/GPT envelopes:
+// private UDF edits, existing shared files and mirrored additions. Fragmented payloads
 // use a fixed-size optical tree reservation. Never use the legacy
 // payload-only shortcut: it cannot validate sparing tables or FE ownership.
 void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const Disc& udf,const std::vector<ArchiveChange>& requested_changes,
         const EditProgress& progress,bool fragmented_payload=false) {
     auto changes=requested_changes;
-    need(!image.hybrid_system_area && !image.iso_system_use &&
-         image.boot_regions_bounded,
+    need(!image.iso_system_use && image.boot_regions_bounded,
          "UDF Sparable Bridge needs bounded plain ISO/Joliet geometry");
+    const bool partitioned=image.hybrid_system_area;
+    // Image construction has already validated the MBR and both GPT
+    // copies, including CRCs and independently addressed partitions.
+    // Every physical partition span remains immutable. Do not enable
+    // growth or GPT relocation in this rewritable profile.
     auto immutable=bridge_metadata_protected_ranges(image);
     std::set<std::string> optical_paths;
     // Explicitly enumerate BOTH ISO views, including primary-only files
@@ -5422,7 +5426,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         }
         auto edit=prepare_bridge_metadata_edit(path,image,changes,false,
                                                 false,nullptr,fragmented_payload);
-        need(edit && !edit->mbr_append && !edit->gpt_append,
+        need(edit && !edit->mbr_append && !edit->gpt_append &&
+             edit->plan.type1_fixed_partitioned==partitioned,
              "UDF Sparable Bridge requires a fixed shared namespace plan");
         const auto& plan=edit->plan;
         const bool existing_tree=shared && mirrored && edit->adding_shared &&
@@ -5453,7 +5458,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         };
         image.file.close();
         try {
-            edit_udf(path,changes,progress,true,validate,immutable,&edit->plan);
+            edit_udf(path,changes,progress,true,validate,immutable,&edit->plan,
+                     partitioned);
         } catch(const EditSharedFragmentationRequired&) {
             // The allocator emits this only before the stage exists.
             // Reparse the original once and reserve bounded Level-3
@@ -5466,7 +5472,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             const Disc retry_udf(path);
             need(retry_udf.format()=="UDF" &&
                  retry_udf.udf_has_sparable_partition() &&
-                 retry.size==image.size,
+                 retry.size==image.size &&
+                 retry.hybrid_system_area==partitioned &&
+                 retry.gpt_hybrid==image.gpt_hybrid &&
+                 retry.hybrid_protected_regions==image.hybrid_protected_regions &&
+                 retry.gpt_first_usable==image.gpt_first_usable &&
+                 retry.gpt_last_usable==image.gpt_last_usable,
                  "Sparable Bridge changed before fragmented retry");
             edit_iso_sparable_bridge(path,retry,retry_udf,changes,progress,true);
         }
@@ -5490,7 +5501,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         guard.verify(path,staged,progress);
     };
     image.file.close();
-    edit_udf(path,changes,progress,true,validate,immutable,nullptr);
+    edit_udf(path,changes,progress,true,validate,immutable,nullptr,partitioned);
 }
 
 void edit_iso_udf_bridge_metadata(const std::filesystem::path& path,
