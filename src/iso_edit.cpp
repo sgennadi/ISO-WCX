@@ -5442,11 +5442,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             rr_visible.emplace(item.path,item.directory);
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
+        // One new directory under an existing mirrored leaf directory.
+        // The leaf restriction avoids rewriting unrelated children's '..'
+        // RRIP PX link counts during this bounded topology change.
         const bool root_mkdir=changes.size()==1 && changes.front().directory &&
-            !changes.front().remove &&
-            parent_path(edit_path(changes.front().path)).empty() &&
-            std::none_of(udf.items().begin(),udf.items().end(),
-                [](const Item& item){return item.directory;});
+            !changes.front().remove;
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
@@ -5652,56 +5652,121 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     plan_root(*supplementary,1,parent);
                 }
             }
-            // Root-only F7 keeps the old root extent and builds a fresh
-            // pair of path tables. Refuse nontrivial original topology,
-            // inconsistent dot records or PX counts hidden in CE areas.
-            auto root_table=[](std::uint32_t lba,bool big) {
-                Bytes table(10,0);table[0]=1;
-                put(table,2,lba,4,big);put(table,6,1,2,big);
-                return table;
-            };
+            // Keep every original directory extent and rebuild just the
+            // two path tables per view. A nested leaf's own PX record
+            // lives in its parent's sector; its '.' count must agree.
             const auto be32=[](const Bytes& b,std::size_t at) {
                 return (std::uint32_t(b[at])<<24)|(std::uint32_t(b[at+1])<<16)|
                        (std::uint32_t(b[at+2])<<8)|b[at+3];
             };
+            const auto directory_node=[&](const std::string& key,unsigned view)->const Node* {
+                if(key.empty())return view?image.rr_bridge_joliet_root.get():image.root.get();
+                const auto& index=view?literal_joliet:optical;
+                const auto it=index.find(upper(key));
+                need(it!=index.end() && it->second->directory,
+                     "shared RRIP F7 missing literal directory");
+                return it->second;
+            };
+            const auto directory_table=[&](unsigned view,bool big,bool include_new) {
+                struct Entry {
+                    const Node* node;
+                    Bytes id;
+                    std::uint32_t parent;
+                };
+                const auto* root=directory_node("",view);
+                std::vector<Entry> order{{root,Bytes{0},1}};
+                const auto& addition=additions.begin()->second;
+                const auto* target=directory_node(addition.parent,view);
+                for(std::size_t i=0;i<order.size();++i) {
+                    std::vector<Entry> children;
+                    const auto* current=order[i].node;
+                    for(const auto& child:current->children)
+                        if(child->directory)
+                            children.push_back({child.get(),child->identifier,
+                                                static_cast<std::uint32_t>(i+1)});
+                    if(include_new && current==target)
+                        children.push_back({&addition.node,addition.ids[view],
+                                            static_cast<std::uint32_t>(i+1)});
+                    std::sort(children.begin(),children.end(),[](const Entry& a,const Entry& b) {
+                        return iso_identifier_less(a.id,b.id);
+                    });
+                    for(std::size_t k=0;k<children.size();++k) {
+                        need(k==0 || iso_identifier_less(children[k-1].id,children[k].id),
+                             "shared RRIP F7 has ambiguous path table identifiers");
+                        order.push_back(std::move(children[k]));
+                    }
+                    need(order.size()<=block/10,"shared RRIP F7 path table exceeds sector budget");
+                }
+                Bytes table;
+                for(const auto& entry:order) {
+                    need(!entry.id.empty() && entry.id.size()<=255 &&
+                         entry.parent && entry.parent<=65535,
+                         "shared RRIP F7 has invalid path table entry");
+                    const auto at=table.size();
+                    table.resize(at+8+entry.id.size()+(entry.id.size()%2),0);
+                    need(table.size()<=block,"shared RRIP F7 path table exceeds one sector");
+                    table[at]=static_cast<unsigned char>(entry.id.size());
+                    const auto lba=entry.node==&addition.node?
+                        addition.node.new_lba[view]:entry.node->lba;
+                    put(table,at+2,lba,4,big);
+                    put(table,at+6,entry.parent,2,big);
+                    std::copy(entry.id.begin(),entry.id.end(),
+                              table.begin()+static_cast<std::ptrdiff_t>(at+8));
+                }
+                return table;
+            };
             if(root_mkdir) {
-                need(roots.size()==(image.joliet?2u:1u),"shared RRIP F7 lacks root views");
+                const auto& addition=additions.begin()->second;
+                const auto parent=addition.parent;
+                const auto ancestor=parent_path(parent);
+                const auto increment_px=[&](Bytes& r) {
+                    const auto id=std::size_t(r[32]);
+                    bool px=false;
+                    for(auto at=33+id+(id%2==0?1u:0u);at<r.size() && r[at];) {
+                        need(r.size()-at>=4,"truncated directory SUSP entry");
+                        const auto bytes=std::size_t(r[at+2]);
+                        need(bytes>=4 && bytes<=r.size()-at,"invalid directory SUSP entry");
+                        need(!(r[at]=='C' && r[at+1]=='E'),
+                             "directory PX continuation needs a specialized F7 writer");
+                        if(r[at]=='P' && r[at+1]=='X') {
+                            need(!px && bytes==36 &&
+                                 (le(r,at+4)&0170000u)==0040000u &&
+                                 le(r,at+12)==2 && be32(r,at+16)==2,
+                                 "shared RRIP F7 has unsupported leaf PX link count");
+                            both(r,at+12,3);
+                            px=true;
+                        }
+                        if(r[at]=='S' && r[at+1]=='T')break;
+                        at+=bytes;
+                    }
+                };
+                need(roots.size()==(image.joliet?2u:1u),"shared RRIP F7 lacks parent views");
                 for(auto& patch:roots) {
-                    const auto lba=static_cast<std::uint32_t>(patch.at/block);
+                    const auto* target=directory_node(parent,patch.view);
+                    const auto* up=parent.empty()?target:directory_node(ancestor,patch.view);
+                    need(std::none_of(target->children.begin(),target->children.end(),
+                             [](const auto& child){return child->directory;}),
+                         "shared RRIP F7 requires a parent without existing subdirectories");
                     for(unsigned i=0;i<2;++i) {
                         auto& dot=patch.records[i];
+                        const auto* node=i?up:target;
                         need(dot.size()>=34 && (dot[25]&2u) &&
-                             le(dot,2)==lba && be32(dot,6)==lba &&
-                             le(dot,10)==block && be32(dot,14)==block,
-                             "shared RRIP F7 requires consistent root dot records");
-                        if(patch.view)continue;
-                        bool px=false;
-                        for(std::size_t at=34;at<dot.size() && dot[at];) {
-                            need(dot.size()-at>=4,"truncated root SUSP entry");
-                            const auto bytes=std::size_t(dot[at+2]);
-                            need(bytes>=4 && bytes<=dot.size()-at,
-                                 "invalid root SUSP entry");
-                            need(!(dot[at]=='C' && dot[at+1]=='E'),
-                                 "root PX continuation needs a specialized F7 writer");
-                            if(dot[at]=='P' && dot[at+1]=='X') {
-                                need(!px && bytes==36 &&
-                                     (le(dot,at+4)&0170000u)==0040000u &&
-                                     le(dot,at+12)==2 && be32(dot,at+16)==2,
-                                     "shared RRIP F7 has unsupported root PX link count");
-                                both(dot,at+12,3);
-                                px=true;
-                            }
-                            if(dot[at]=='S' && dot[at+1]=='T')break;
-                            at+=bytes;
-                        }
+                             le(dot,2)==node->lba && be32(dot,6)==node->lba &&
+                             le(dot,10)==node->size && be32(dot,14)==node->size,
+                             "shared RRIP F7 has inconsistent parent dot records");
+                        // For a nested directory, '..' describes its
+                        // grandparent, whose link count is unchanged.
+                        if(!patch.view && (!i || parent.empty()))increment_px(dot);
                     }
                     const auto vd=std::find_if(image.descriptors.begin(),image.descriptors.end(),
                         [&](const auto& d){return (d.second[0]==2?1u:0u)==patch.view;});
                     need(vd!=image.descriptors.end(),"shared RRIP F7 lacks volume descriptor");
                     const auto& b=vd->second;
                     const auto bytes=le(b,132);
-                    need(be32(b,136)==bytes && (bytes==0 || bytes==10),
-                         "shared RRIP F7 requires root-only original path tables");
+                    const auto expected=directory_table(patch.view,false,false);
+                    need(be32(b,136)==bytes &&
+                         (bytes==expected.size() || (!bytes && expected.size()==10)),
+                         "shared RRIP F7 original path table size differs from directory tree");
                     for(const auto offset:{140u,144u,148u,152u}) {
                         const bool big=offset>=148;
                         const auto table=big?be32(b,offset):le(b,offset);
@@ -5711,13 +5776,27 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         }
                         need(table || offset==144u || offset==152u,
                              "shared RRIP F7 lacks mandatory path table");
-                        if(table) {
+                        if(table)
                             need(table<le(b,80) &&
-                                 image.read(std::uint64_t(table)*block,10)==root_table(lba,big),
-                                 "shared RRIP F7 original path table differs from root");
-                        }
+                                 image.read(std::uint64_t(table)*block,bytes)==
+                                    directory_table(patch.view,big,false),
+                                 "shared RRIP F7 original path table differs from tree");
                     }
+                    (void)directory_table(patch.view,false,true);
                     plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
+                }
+                if(!parent.empty()) {
+                    // The parent has one incoming literal primary record.
+                    // Preserve every byte except its validated inline PX count.
+                    const auto* target=directory_node(parent,0);
+                    plan_root(*directory_node(ancestor,0),0,ancestor);
+                    auto& patch=roots.back();
+                    auto first=patch.records.begin()+2;
+                    const auto at=std::find(first,patch.records.end(),target->record);
+                    need(at!=patch.records.end() &&
+                         std::find(at+1,patch.records.end(),target->record)==patch.records.end(),
+                         "shared RRIP F7 has ambiguous incoming parent record");
+                    increment_px(*at);
                 }
             }
             std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
@@ -5801,6 +5880,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 repeated reservation write");
                     };
                     for(const auto& patch:roots) {
+                        if(patch.parent!=addition.parent)continue;
                         const unsigned view=patch.view;
                         const auto dir_lba=static_cast<std::uint32_t>(first+3u*view);
                         const auto root_lba=static_cast<std::uint32_t>(patch.at/block);
@@ -5819,14 +5899,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         write_reserved(dir_lba,std::move(dots));
                         std::uint32_t table_size=0;
                         for(unsigned big=0;big<2;++big) {
-                            auto table=root_table(root_lba,big!=0);
-                            const auto& id=addition.ids[view];
-                            const auto at=table.size();
-                            table.resize(at+8+id.size()+(id.size()%2),0);
-                            table[at]=static_cast<unsigned char>(id.size());
-                            put(table,at+2,dir_lba,4,big!=0);
-                            put(table,at+6,1,2,big!=0);
-                            std::copy(id.begin(),id.end(),table.begin()+static_cast<std::ptrdiff_t>(at+8));
+                            auto table=directory_table(view,big!=0,true);
                             table_size=static_cast<std::uint32_t>(table.size());
                             write_reserved(dir_lba+1+big,std::move(table));
                         }

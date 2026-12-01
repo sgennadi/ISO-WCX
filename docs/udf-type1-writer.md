@@ -1521,3 +1521,20 @@ all original optical entries and the new directory, then reparses the
 strict UDF allocation map before commit. Tests cover both allocator
 kinds, optional Joliet, MBR/GPT, cancellation, malformed path tables,
 insufficient unmapped space and a subsequent nested F5 operation.
+
+### Nested shared RRIP F7 beneath a mirrored leaf
+
+The single-directory creation profile now permits an existing shared
+parent below the root, including a parent with regular files. Existing
+directories must have identical literal paths in all views and the
+selected parent must have no subdirectories. This bounds PX changes
+to its dot record and its incoming primary directory record; its
+grandparent's link count and the selected parent's dot-dot record
+remain unchanged. Original path tables are compared in full with
+canonical breadth-first directory order. New tables retain original
+LBAs and assign the new child its correct parent number. Each table
+must fit in one sector. The previous path tables remain allocated and
+protected; reclaiming their blocks is not part of this profile.
+Regression coverage checks nested creation, both endian tables,
+inline PX link counts, exact old table preservation, cancellation,
+allocation accounting, and refusal of a parent with existing subdirs.

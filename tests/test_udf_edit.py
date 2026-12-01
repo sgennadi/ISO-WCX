@@ -3854,7 +3854,7 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     at=(table_lba+int(big))*B
                     mkdir_root[at:at+B]=bytes(B)
                     mkdir_root[at:at+10]=table
-            mkdir_free=set_free(mkdir_root,[(18,14),(48,12)])
+            mkdir_free=set_free(mkdir_root,[(18,14),(48,32)])
             bridge_image.write_bytes(mkdir_root)
             result=run(editor,bridge_image,'batchcancelstagedfixed',
                        'mkdir','NEW_DIR',success=False)
@@ -3894,6 +3894,70 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (mkdir_out/'NEW_DIR').is_dir()
             run(editor,bridge_image,'add','NEW_DIR/AA.BIN',first)
             assert read_image(bridge_image)['NEW_DIR/AA.BIN']==first.read_bytes()
+
+            # Nested F7 below a leaf with an existing file. Its incoming
+            # primary PX and '.' count become three; the root's count is
+            # unchanged and both new path tables use parent number two.
+            before_nested_dir=bridge_image.read_bytes()
+            free_nested=struct.unpack_from('<I',before_nested_dir,lvid+80)[0]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'mkdir','NEW_DIR/INNER',success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==before_nested_dir
+            run(editor,bridge_image,'mkdir','NEW_DIR/INNER')
+            nested_dir=bridge_image.read_bytes()
+            assert len(nested_dir)==len(before_nested_dir)
+            assert read_image(bridge_image)=={
+                'NEW_DIR/':None,'NEW_DIR/AA.BIN':first.read_bytes(),
+                'NEW_DIR/INNER/':None,'SPARE.BIN':b'I'*B}
+            def px_count(rec):
+                at=33+rec[32]+(rec[32]%2==0)
+                while at+4<=len(rec) and rec[at]:
+                    n=rec[at+2]
+                    assert n>=4 and at+n<=len(rec)
+                    if rec[at:at+2]==b'PX':
+                        count=struct.unpack_from('<I',rec,at+12)[0]
+                        assert struct.unpack_from('>I',rec,at+16)[0]==count
+                        return count
+                    at+=n
+                return None
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',nested_dir,vd_lba*B+132)[0]
+                assert size==(50 if view else 40)
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_lba=struct.unpack_from(fmt+'I',before_nested_dir,vd_lba*B+field)[0]
+                    assert nested_dir[old_lba*B:(old_lba+1)*B]==before_nested_dir[old_lba*B:(old_lba+1)*B]
+                    table_lba=struct.unpack_from(fmt+'I',nested_dir,vd_lba*B+field)[0]
+                    table=nested_dir[table_lba*B:table_lba*B+size]
+                    assert struct.unpack_from(fmt+'IH',table,2)==(root_lba,1)
+                    parent_lba,number=struct.unpack_from(fmt+'IH',table,12)
+                    assert number==1
+                    entry=10+8+table[10]+(table[10]%2)
+                    assert table[entry+8:entry+8+table[entry]]=='INNER'.encode('utf-16-be' if view else 'ascii')
+                    child_lba,number=struct.unpack_from(fmt+'IH',table,entry+2)
+                    assert number==2
+                    child=nested_dir[child_lba*B:(child_lba+1)*B]
+                    assert struct.unpack_from('<I',child,child[0]+2)[0]==parent_lba
+                    if not view:
+                        parent=nested_dir[parent_lba*B:(parent_lba+1)*B]
+                        assert px_count(parent[:parent[0]])==3
+                        root_sector=nested_dir[root_lba*B:(root_lba+1)*B]
+                        pos=root_sector[0]+root_sector[root_sector[0]]
+                        assert px_count(root_sector[pos:pos+root_sector[pos]])==3
+                        assert px_count(child[child[0]:child[0]+child[child[0]]])==3
+            assert struct.unpack_from('<I',nested_dir,lvid+80)[0]==(
+                free_nested-(3 if root_kind=='rr-only' else 6)-1)
+            assert nested_dir[560*B:562*B]==before_nested_dir[560*B:562*B]
+            assert nested_dir[563*B:564*B]==before_nested_dir[563*B:564*B]
+            assert nested_dir[575*B:]==before_nested_dir[575*B:]
+            nested_dir_out=root/f'rr-shared-nested-mkdir-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',nested_dir_out)
+            assert (nested_dir_out/'NEW_DIR'/'INNER').is_dir()
+            assert (nested_dir_out/'NEW_DIR'/'AA.BIN').read_bytes()==first.read_bytes()
+            run(editor,bridge_image,'mkdir','NEW_DIR/ANOTHER',success=False)
+            assert bridge_image.read_bytes()==nested_dir
             # Without a safe unmapped metadata reservation, even a
             # valid empty directory must leave the entire image intact.
             no_dir_space=bytearray(mkdir_root)
