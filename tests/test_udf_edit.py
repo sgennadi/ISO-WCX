@@ -3785,6 +3785,59 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (batch_out/'ZZ.BIN').read_bytes()==second.read_bytes()
             assert (batch_out/'rr-spare').read_bytes()==b'I'*B
 
+            # Mirror one existing empty directory in UDF, RRIP, primary
+            # and Joliet. A mixed root/nested addition must preserve its
+            # directory record, dot entries, and every unrelated sector.
+            nested_root=bytearray(rr_root)
+            nested_root_records=dot+iso_record(20,B,2,b'\x01')
+            nested_root_records+=iso_record(342,B,2,b'SHARED')+rr_record
+            nested_root[20*B:21*B]=bytes(B)
+            nested_root[20*B:20*B+len(nested_root_records)]=nested_root_records
+            child_records=iso_record(342,B,2,b'\x00')+iso_record(20,B,2,b'\x01')
+            nested_root[342*B:343*B]=bytes(B)
+            nested_root[342*B:342*B+len(child_records)]=child_records
+            if root_kind!='rr-only':
+                nested_jroot=iso_record(341,B,2,b'\x00')+iso_record(341,B,2,b'\x01')
+                nested_jroot+=iso_record(343,B,2,'SHARED'.encode('utf-16-be'))
+                nested_jroot+=iso_record(560,B,0,'joliet-spare;1'.encode('utf-16-be'))
+                nested_root[341*B:342*B]=bytes(B)
+                nested_root[341*B:341*B+len(nested_jroot)]=nested_jroot
+                jchild_records=iso_record(343,B,2,b'\x00')+iso_record(341,B,2,b'\x01')
+                nested_root[343*B:344*B]=bytes(B)
+                nested_root[343*B:343*B+len(jchild_records)]=jchild_records
+            directory_fid=fid(302,'SHARED',directory=True)
+            update_tag(directory_fid,0,len(directory_fid),1)
+            globals()['fe'](nested_root,301,shared_rr_fid+directory_fid,directory=True)
+            globals()['fe'](nested_root,302,b'',directory=True)
+            update_tag(nested_root,302*B,176,2)
+            nested_free=set_free(nested_root,[(18,14)])
+            bridge_image.write_bytes(nested_root)
+            nested_args=['add','SHARED/ZZ.BIN',second,'add','AA.BIN',first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *nested_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==nested_root
+            run(editor,bridge_image,'batch',*nested_args)
+            nested_added=bridge_image.read_bytes()
+            assert len(nested_added)==len(nested_root)
+            assert read_image(bridge_image)=={
+                'AA.BIN':first.read_bytes(),'SPARE.BIN':b'I'*B,
+                'SHARED/':None,'SHARED/ZZ.BIN':second.read_bytes()}
+            assert nested_added[342*B:342*B+len(child_records)]==child_records
+            if root_kind!='rr-only':
+                assert nested_added[343*B:343*B+len(jchild_records)]==jchild_records
+                p=343*B+len(jchild_records)
+                assert nested_added[p+33:p+33+nested_added[p+32]]=='ZZ.BIN;1'.encode('utf-16-be')
+            assert struct.unpack_from('<I',nested_added,lvid+80)[0]==len(nested_free)-5
+            assert nested_added[560*B:562*B]==nested_root[560*B:562*B]
+            assert nested_added[563*B:564*B]==nested_root[563*B:564*B]
+            assert nested_added[575*B:]==nested_root[575*B:]
+            nested_out=root/f'rr-nested-batch-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',nested_out)
+            assert (nested_out/'AA.BIN').read_bytes()==first.read_bytes()
+            assert (nested_out/'SHARED'/'ZZ.BIN').read_bytes()==second.read_bytes()
+            assert (nested_out/'rr-spare').read_bytes()==b'I'*B
+
             # Reject folded duplicates and excessive aggregate record
             # capacity before publishing any child. Each small source
             # would fit on its own, but their full record set cannot.

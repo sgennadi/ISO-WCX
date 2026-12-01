@@ -1489,3 +1489,17 @@ payload, and proves exact namespace coverage in all optical views.
 Tests exercise reverse input order, allocation counts, duplicate names,
 aggregate capacity refusal and cancellation. Nested shared directories
 and root sectors needing expansion remain outside this profile.
+
+### Shared RRIP additions under existing mirrored directories
+
+The fixed-sector batch authoring profile now supports root and nested
+file additions in the same transaction, provided all original
+directories have exactly matching paths in UDF and each literal optical
+namespace. File aliases may differ but must map uniquely to the same
+UDF extent under the same parent. Every touched existing optical
+directory occupies one sector with proven exclusive ownership. New
+record capacity is calculated separately for each directory and view;
+the existing directory topology, dot records and path tables remain
+unchanged. Tests include a mixed root/nested batch, independent
+readback, rollback and free-space accounting. Newly created shared
+directories and differing directory aliases are not enabled.

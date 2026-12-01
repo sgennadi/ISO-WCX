@@ -5402,9 +5402,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         };
         need(!fragmented_payload && !rr_snapshots.empty(),
              "RRIP Sparable Bridge requires bounded optical snapshots");
-        // Shared RRIP root authoring: a bounded batch of new files
-        // in a completely mirrored flat namespace. Do not infer sharing
-        // from absent paths on an otherwise split bridge.
+        // Shared RRIP authoring: a bounded batch of new files in a
+        // completely mirrored namespace. Existing parent directories
+        // must have identical paths in each literal optical view.
         const auto synthetic_boot=[&](const Item& item) {
             const auto key=upper(item.path);
             return !image.boot_descriptor_lbas.empty() &&
@@ -5422,29 +5422,46 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                    a.extents.front().length==a.size &&
                    b.extents.front().length==b.size;
         };
+        const auto parent_path=[](const std::string& key) {
+            const auto slash=key.rfind('/');
+            return slash==std::string::npos?std::string{}:key.substr(0,slash);
+        };
+        const auto child_path=[](const std::string& parent,const std::string& leaf) {
+            return parent.empty()?leaf:parent+"/"+leaf;
+        };
+        const auto new_optical_path=[&](const std::string& key) {
+            const auto folded=upper(key);
+            const auto prefix=folded+"/";
+            const auto descendant=optical_paths.lower_bound(prefix);
+            return !optical_paths.count(folded) &&
+                   (descendant==optical_paths.end() || !descendant->starts_with(prefix)) &&
+                   folded!="BOOT.IMAGES" && !folded.starts_with("BOOT.IMAGES/");
+        };
+        std::set<std::pair<std::string,bool>> rr_visible;
+        for(const auto& item:rr_snapshots.front().view.items)
+            rr_visible.emplace(item.path,item.directory);
+        std::map<std::string,const Item*> udf_named;
+        for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
-                return !change.remove && !change.directory &&
-                       key.find('/')==std::string::npos && !conflicts(upper(key)) &&
-                       std::none_of(udf.items().begin(),udf.items().end(),
-                           [&](const Item& item){return upper(item.path)==upper(key);});
+                const auto parent=parent_path(key);
+                const auto old=udf_named.find(upper(parent));
+                return !change.remove && !change.directory && new_optical_path(key) &&
+                       !udf_named.count(upper(key)) &&
+                       (parent.empty() || (old!=udf_named.end() && old->second->directory &&
+                                           old->second->path==parent));
             }) &&
             !udf.items().empty() && udf.items().size()==optical.size() &&
             std::all_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
-                return !item.directory &&
-                    std::any_of(rr_snapshots.front().view.items.begin(),
-                                rr_snapshots.front().view.items.end(),[&](const Item& rr) {
-                        return !rr.directory && rr.path==item.path;
-                    });
+                return rr_visible.count({item.path,item.directory})!=0;
             });
         if(root_add) {
-            need(changes.size()<=block/34 && image.root->size==block &&
-                 udf.items().size()<=block/34 &&
+            need(changes.size()<=block/34 && udf.items().size()<=4096 &&
+                 udf_named.size()==udf.items().size() &&
                  !image.rr_bridge_has_hardlinks &&
-                 (!image.joliet || (image.rr_bridge_joliet_root &&
-                                    image.rr_bridge_joliet_root->size==block)),
-                 "RRIP root addition requires independent bounded optical trees");
+                 (!image.joliet || image.rr_bridge_joliet_root),
+                 "RRIP addition requires independent bounded optical trees");
             // Prove each literal view and the RRIP view have a bijective
             // physical mapping to the original UDF files.
             for(const auto& snapshot:rr_snapshots) {
@@ -5454,19 +5471,22 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     if(synthetic_boot(item))continue;
                     const Item* matched=nullptr;
                     for(const auto& candidate:udf.items())
-                        if(same_extent(item,candidate)) {
-                            need(!matched,"RRIP root addition has ambiguous shared extents");
+                        if((item.directory && candidate.directory && item.path==candidate.path) ||
+                           (same_extent(item,candidate) &&
+                            parent_path(item.path)==parent_path(candidate.path))) {
+                            need(!matched,"RRIP addition has ambiguous shared extents or directories");
                             matched=&candidate;
                         }
                     need(matched && seen.insert(matched->path).second &&
                          (snapshot.view.format!="Rock Ridge" || item.path==matched->path),
-                         "RRIP root addition requires fully mirrored original files");
+                         "RRIP addition requires mirrored files and identical directory paths");
                 }
                 need(seen.size()==udf.items().size(),
                      "RRIP root addition has an incomplete optical namespace");
             }
             struct RootAddition {
                 Node node;
+                std::string parent;
                 std::array<Bytes,2> ids;
             };
             std::map<std::string,RootAddition> additions;
@@ -5474,6 +5494,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             struct RootPatch {
                 std::uint64_t at;
                 unsigned view;
+                std::string parent;
                 Bytes original;
                 std::vector<Bytes> records;
             };
@@ -5491,7 +5512,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 need(length && length<=0xffffffffull && length<=image.size,
                      "RRIP root addition requires a nonempty single-record payload");
                 RootAddition addition;
-                addition.node.logical=key;
+                addition.parent=parent_path(key);
+                const auto leaf=addition.parent.empty()?key:key.substr(addition.parent.size()+1);
+                addition.node.logical=leaf;
                 addition.node.size=length;
                 addition.node.record.resize(34,0);
                 addition.node.record[18]=126;
@@ -5499,15 +5522,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 addition.node.record[20]=1;
                 const auto reserve=[&](const std::string& name) {
                     const auto folded=upper(name);
-                    need(!conflicts(folded),"RRIP root name collides with an original optical name");
+                    need(new_optical_path(name),"RRIP addition collides with an original optical name");
                     const auto [at,inserted]=reserved_names.emplace(folded,key);
                     need(inserted || at->second==key,
                          "RRIP root addition has colliding names or optical aliases");
                 };
                 reserve(key);
                 for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
-                    addition.ids[view]=identifier(key,view!=0,false);
-                    reserve(decode(addition.ids[view],view!=0,false));
+                    addition.ids[view]=identifier(leaf,view!=0,false);
+                    reserve(child_path(addition.parent,decode(addition.ids[view],view!=0,false)));
                 }
                 need(plan.shared_additions.insert(key).second &&
                      additions.emplace(key,std::move(addition)).second,
@@ -5518,13 +5541,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return record(addition.node,addition.ids[view],view,nullptr,nullptr,false,
                               view?nullptr:&empty_rr);
             };
-            auto plan_root=[&](const Node& root,unsigned view) {
-                need(root.directory && root.size==block &&
-                     root.children.size()==udf.items().size() &&
-                     std::none_of(root.children.begin(),root.children.end(),
-                         [](const auto& child){return child->directory;}),
-                     "RRIP root addition needs one flat directory sector per view");
-                RootPatch patch{std::uint64_t(root.lba)*block,view,{},{}};
+            const auto literal_joliet=image.joliet?
+                index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
+            auto plan_root=[&](const Node& root,unsigned view,const std::string& parent) {
+                need(root.directory && root.size==block,
+                     "RRIP addition needs an existing single-sector target directory");
+                RootPatch patch{std::uint64_t(root.lba)*block,view,parent,{},{}};
+                unsigned owners=0;
+                const auto count_owner=[&](const Node& node) {
+                    if(!node.directory)return;
+                    each_extent(node,[&](auto at,auto bytes) {
+                        if(intersect(patch.at,block,at,bytes)) {
+                            need(at==patch.at && bytes==block,
+                                 "RRIP target sector intersects another directory extent");
+                            ++owners;
+                        }
+                    });
+                };
+                count_owner(*image.root);
+                for(const auto& [name,node]:optical) {
+                    (void)name;count_owner(*node);
+                }
+                if(image.joliet) {
+                    count_owner(*image.rr_bridge_joliet_root);
+                    for(const auto& [name,node]:literal_joliet) {
+                        (void)name;count_owner(*node);
+                    }
+                }
+                need(owners==1,"RRIP target directory sector lacks unique ownership");
                 for(const auto& old:roots)
                     need(!intersect(patch.at,block,old.at,block),
                          "RRIP root sectors have ambiguous ownership");
@@ -5566,6 +5610,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 auto available=block-pos;
                 for(const auto& [key,addition]:additions) {
                     (void)key;
+                    if(addition.parent!=parent)continue;
                     const auto bytes=make_record(addition,view).size();
                     need(bytes<=available,
                          "RRIP root batch exceeds existing directory record capacity");
@@ -5574,8 +5619,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 plan.metadata_writes.emplace_back(patch.at,block);
                 roots.push_back(std::move(patch));
             };
-            plan_root(*image.root,0);
-            if(image.joliet)plan_root(*image.rr_bridge_joliet_root,1);
+            std::set<std::string> parents;
+            for(const auto& [key,addition]:additions) {
+                (void)key;parents.insert(addition.parent);
+            }
+            for(const auto& parent:parents) {
+                edit_tick(progress);
+                const auto primary=parent.empty()?image.root.get():optical.at(upper(parent));
+                plan_root(*primary,0,parent);
+                if(image.joliet) {
+                    const auto supplementary=parent.empty()?image.rr_bridge_joliet_root.get():
+                        literal_joliet.at(upper(parent));
+                    plan_root(*supplementary,1,parent);
+                }
+            }
             std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
             OpticalEditGuard original_guard(image.size);
             for(const auto& [at,bytes]:immutable)original_guard.protect(at,bytes);
@@ -5631,7 +5688,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     auto records=patch.records;
                     for(const auto& [key,addition]:additions) {
                         (void)key;
-                        records.push_back(make_record(addition,patch.view));
+                        if(addition.parent==patch.parent)
+                            records.push_back(make_record(addition,patch.view));
                     }
                     std::sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
                         return iso_identifier_less(directory_identifier(a),directory_identifier(b));
@@ -5711,7 +5769,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     }
                     for(const auto& [key,addition]:additions) {
                         const auto name=snapshot.view.format=="Rock Ridge"?key:
-                            decode(addition.ids[snapshot.primary?0:1],!snapshot.primary,false);
+                            child_path(addition.parent,
+                                decode(addition.ids[snapshot.primary?0:1],!snapshot.primary,false));
                         const auto found=by_name.find(name);
                         const auto length=addition.node.size;
                         const auto start=std::uint64_t(addition.node.lba)*block;
