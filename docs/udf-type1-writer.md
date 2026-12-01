@@ -1345,3 +1345,21 @@ shared RRIP and Joliet aliases, protected partition overlap, repeated
 physical aliases, cancellation and size-changing/deletion refusal.
 RRIP directory reauthoring, size changes and mixed private/shared
 operations remain unsupported.
+
+
+### Single-record shared RRIP resizing
+
+Primary-only recognized RRIP Sparable bridges can resize existing
+shared regular files using the fixed-size shared UDF allocator. The
+original physical payload must have exactly one matching primary
+record and one matching RRIP path, with no overlap of unrelated
+optical or partition data. The old payload stays intact while new
+contiguous blocks are allocated and the UDF FE is updated. The optical
+coordinator patches only both-endian extent and data-length fields.
+Before and after the callback, the optical guard checks all protected
+bytes (excluding only the approved record fields after the callback);
+independent RRIP and primary snapshots must match the new mapping and
+unchanged metadata. Tests exercise growth, shrink, cancellation,
+protected old payloads, exact free counts and capacity refusal on plain,
+MBR and GPT media. Resizing with Joliet, fragmented RRIP payloads,
+shared deletion and optical directory creation remain unsupported.

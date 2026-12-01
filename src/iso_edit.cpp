@@ -5397,12 +5397,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const bool shared_payload=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
         EditProtectedRanges writable_payloads;
+        CoordinatedIsoUpdate rr_plan;
+        IsoNodeIndex rr_targets;
+        // Resizing requires fresh shared allocation and a coordinated
+        // record patch. Start with the unambiguous primary-only RRIP
+        // layout; independent Joliet records need their own planner.
+        const bool resize_shared=shared_payload &&
+            std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+                if(c.remove || c.directory ||
+                   !std::filesystem::is_regular_file(std::filesystem::symlink_status(c.source)))
+                    return false;
+                const auto key=edit_path(c.path);
+                const auto item=std::find_if(udf.items().begin(),udf.items().end(),
+                    [&](const Item& v){return v.path==key && !v.directory;});
+                return item!=udf.items().end() &&
+                       std::filesystem::file_size(c.source)!=item->size;
+            });
+        need(!resize_shared || !image.joliet,
+             "shared RRIP resizing with Joliet requires a separate record planner");
+        if(resize_shared) {
+            rr_plan.type1_fixed_shared_existing=true;
+            rr_plan.type1_fixed_partitioned=partitioned;
+        }
         if(shared_payload) {
-            // An exact-length replacement can preserve every optical
-            // record, including NM/PX/TF and CE. Authorize ONLY the
-            // existing recorded payload, never a whole spare packet.
-            // Every view must independently resolve it to exactly one
-            // ordinary file. No mixed shared/private operations here.
+            // Every view must independently resolve the original
+            // extent to one file. Exact-length edits preserve all
+            // optical records. Resize edits keep all original payload
+            // bytes and patch only the two both-endian record fields.
+            // No mixed shared/private operations here.
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
@@ -5413,9 +5435,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      found->direct_source.empty() && found->extents.size()==1 &&
                      !found->extents.front().sparse &&
                      found->extents.front().length==found->size &&
-                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
-                     std::filesystem::file_size(change.source)==found->size,
-                     "shared RRIP edit requires an existing equal-length external UDF file");
+                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
+                     "shared RRIP edit requires an existing external UDF file");
+                const auto new_size=std::filesystem::file_size(change.source);
+                need(new_size>0 && new_size<=0xffffffffull &&
+                     (resize_shared || new_size==found->size),
+                     "shared RRIP replacement exceeds permitted single-record size");
                 const auto at=found->extents.front().offset;
                 const auto bytes=found->size;
                 need(at%block==0 && at>=257ull*block && at<=image.size &&
@@ -5433,15 +5458,29 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     for(const auto& [start,length]:*ranges)exclusive(start,length);
                 each_extent(*image.root,exclusive);
                 unsigned raw_matches=0;
+                const Node* raw_target=nullptr;
                 for(const auto& [name,node]:optical) {
                     (void)name;
                     if(!node->directory && node->sections.size()==1 &&
                        std::uint64_t(node->sections.front().lba)*block==at &&
                        node->sections.front().length==bytes && node->size==bytes) {
                         ++raw_matches;
+                        raw_target=node;
                     } else each_extent(*node,exclusive);
                 }
-                need(raw_matches==1,"shared RRIP payload has ambiguous primary allocation");
+                need(raw_matches==1 && raw_target,
+                     "shared RRIP payload has ambiguous primary allocation");
+                if(resize_shared) {
+                    validate_writable_shared_reclaim(image,optical,*raw_target);
+                    need(raw_target->record_at &&
+                         raw_target->record_at<=image.size &&
+                         raw_target->record.size()<=image.size-raw_target->record_at,
+                         "shared RRIP record has no bounded physical location");
+                    need(rr_targets.emplace(key,raw_target).second &&
+                         rr_plan.shared_replacements.insert(key).second,
+                         "duplicate shared RRIP resize target");
+                    rr_plan.metadata_writes.emplace_back(raw_target->record_at+2,16);
+                }
                 for(const auto& snapshot:rr_snapshots) {
                     unsigned matches=0;
                     for(const auto& item:snapshot.view.items) {
@@ -5470,11 +5509,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // Remove only the exact, already proven file ranges. If an
             // unrelated protected interval overlaps any remaining part
             // of a sector, strict UDF allocation validation still fails.
-            immutable.erase(std::remove_if(immutable.begin(),immutable.end(),
-                [&](const auto& range) {
-                    return std::find(writable_payloads.begin(),writable_payloads.end(),range)
-                        !=writable_payloads.end();
-                }),immutable.end());
+            if(!resize_shared)
+                immutable.erase(std::remove_if(immutable.begin(),immutable.end(),
+                    [&](const auto& range) {
+                        return std::find(writable_payloads.begin(),writable_payloads.end(),range)
+                            !=writable_payloads.end();
+                    }),immutable.end());
+            else {
+                std::sort(rr_plan.metadata_writes.begin(),rr_plan.metadata_writes.end());
+                std::uint64_t end=0;
+                for(const auto& [at,length]:rr_plan.metadata_writes) {
+                    need(at>=end && at<=image.size && length<=image.size-at,
+                         "shared RRIP record fields overlap");
+                    end=at+length;
+                    for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
+                                            &image.iso_auxiliary_regions,
+                                            &image.hybrid_protected_regions})
+                        for(const auto& [start,bytes]:*ranges)
+                            need(!intersect(at,length,start,bytes),
+                                 "shared RRIP record field aliases protected metadata");
+                    for(const auto& [name,node]:optical) {
+                        (void)name;
+                        if(!node->directory)each_extent(*node,[&](auto start,auto bytes) {
+                            need(!intersect(at,length,start,bytes),
+                                 "shared RRIP record field aliases file payload");
+                        });
+                    }
+                }
+            }
         } else {
             need(std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
                      return !item.directory && item.size && !conflicts(upper(item.path));
@@ -5489,8 +5551,52 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             need(std::filesystem::file_size(staged)==image.size,
                  "RRIP Sparable Bridge cannot resize the image");
             protect_iso_udf_stage(path,staged,image,progress,nullptr,nullptr,
-                                  shared_payload?&writable_payloads:nullptr);
+                                  shared_payload && !resize_shared?&writable_payloads:nullptr);
             guard.verify(path,staged,progress);
+            // Map original physical extent to the newly recorded
+            // contiguous extent. The UDF coordinator validates the
+            // source payload and allocation before this callback.
+            std::map<std::pair<std::uint64_t,std::uint64_t>,Extent> relocated;
+            if(resize_shared) {
+                coordinate_shared_bridge_stage(path,staged,image,rr_targets,
+                    rr_plan,SharedIsoDeleteSectors{},progress);
+                const Disc final_udf(staged);
+                for(const auto& [key,node]:rr_targets) {
+                    const auto found=std::find_if(final_udf.items().begin(),final_udf.items().end(),
+                        [&](const Item& item){return item.path==key && !item.directory;});
+                    need(found!=final_udf.items().end() && found->size &&
+                         !found->extents.empty(),"resized shared RRIP file is absent");
+                    const auto start=found->extents.front().offset;
+                    auto next=start;
+                    for(const auto& run:found->extents) {
+                        need(!run.sparse && run.offset==next &&
+                             run.length<=found->size-(next-start),
+                             "resized RRIP payload is not contiguous");
+                        next+=run.length;
+                    }
+                    need(next-start==found->size,
+                         "resized RRIP recorded length differs");
+                    relocated.emplace(std::pair{std::uint64_t(node->lba)*block,node->size},
+                                      Extent{start,found->size,false});
+                }
+                // Verify every protected byte after the callback,
+                // excluding precisely the planned 16-byte fields.
+                // This includes the old shared payload and CE records.
+                OpticalEditGuard post_guard(image.size);
+                for(const auto& [at,length]:immutable) {
+                    auto pos=at;
+                    const auto limit=at+length;
+                    for(const auto& [field,bytes]:rr_plan.metadata_writes) {
+                        if(field+bytes<=pos)continue;
+                        if(field>=limit)break;
+                        if(field>pos)post_guard.protect(pos,field-pos);
+                        pos=std::max(pos,field+bytes);
+                        if(pos>=limit)break;
+                    }
+                    if(pos<limit)post_guard.protect(pos,limit-pos);
+                }
+                post_guard.verify(path,staged,progress);
+            }
             for(const auto& snapshot:rr_snapshots) {
                 edit_tick(progress);
                 const auto actual=inspect_iso_namespace(staged,snapshot.primary,
@@ -5498,21 +5604,33 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 need(actual.format==snapshot.view.format &&
                      actual.items.size()==snapshot.view.items.size() &&
                      std::equal(actual.items.begin(),actual.items.end(),
-                        snapshot.view.items.begin(),[](const Item& a,const Item& b) {
-                        return a.path==b.path && a.directory==b.directory &&
-                            a.size==b.size && a.attributes==b.attributes &&
-                            a.dos_time==b.dos_time && a.inline_data==b.inline_data &&
-                            a.extents.size()==b.extents.size() &&
+                        snapshot.view.items.begin(),[&](const Item& a,const Item& b) {
+                        if(a.path!=b.path || a.directory!=b.directory ||
+                           a.attributes!=b.attributes || a.dos_time!=b.dos_time ||
+                           a.inline_data!=b.inline_data)return false;
+                        if(!b.directory && b.extents.size()==1) {
+                            const auto& old=b.extents.front();
+                            const auto moved=relocated.find({old.offset,old.length});
+                            if(moved!=relocated.end()) {
+                                const auto& expected=moved->second;
+                                return a.size==expected.length && a.extents.size()==1 &&
+                                    a.extents.front().offset==expected.offset &&
+                                    a.extents.front().length==expected.length &&
+                                    !a.extents.front().sparse;
+                            }
+                        }
+                        return a.size==b.size && a.extents.size()==b.extents.size() &&
                             std::equal(a.extents.begin(),a.extents.end(),
                                 b.extents.begin(),[](const Extent& x,const Extent& y) {
                                     return x.offset==y.offset && x.length==y.length &&
                                            x.sparse==y.sparse;
                                 });
-                    }),"staged RRIP/ISO/Joliet namespace differs from original");
+                    }),"staged RRIP/ISO/Joliet namespace differs from edit plan");
             }
         };
         image.file.close();
-        edit_udf(path,changes,progress,true,validate,immutable,nullptr,partitioned);
+        edit_udf(path,changes,progress,true,validate,immutable,
+                 resize_shared?&rr_plan:nullptr,partitioned);
         return;
     }
     const bool shared=std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {

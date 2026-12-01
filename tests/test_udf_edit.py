@@ -3460,9 +3460,10 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             out=root/f'sparable-rrip-equal-{rr_kind}-{table_allocator}'
             run(inspector,bridge_image,'--extract',out)
             assert (out/'rr-spare').read_bytes()==equal_source
-            replacement.write_bytes(equal_source+b'X')
-            run(editor,bridge_image,'add','rr-spare',replacement,success=False)
-            assert bridge_image.read_bytes()==replaced_rr
+            if rr_kind!='rr-only':
+                replacement.write_bytes(equal_source+b'X')
+                run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+                assert bridge_image.read_bytes()==replaced_rr
             replacement.write_bytes(equal_source)
             run(editor,bridge_image,'delete','rr-spare',success=False)
             assert bridge_image.read_bytes()==replaced_rr
@@ -3478,6 +3479,62 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 bridge_image.write_bytes(partition_alias)
                 run(editor,bridge_image,'add','rr-spare',replacement,success=False)
                 assert bridge_image.read_bytes()==partition_alias
+
+                # Primary-only RRIP resize: preserve the old shared
+                # payload and every RRIP byte except the two optical
+                # directory fields. The UDF FE keeps its logical ICB.
+                for resize_envelope in ('plain','mbr','gpt'):
+                    base=(bytearray(rr_equal) if resize_envelope=='plain' else
+                          partition_envelope(rr_equal,resize_envelope,575))
+                    initial_resize=set_free(base,[(18,14)])
+                    bridge_image.write_bytes(base)
+                    resize_payload=b'NEW RRIP DATA'*500
+                    replacement.write_bytes(resize_payload)
+                    result=run(editor,bridge_image,'batchcancelstagedfixed',
+                        'add','rr-spare',replacement,success=False)
+                    assert result.returncode==3,(result.stdout,result.stderr)
+                    assert bridge_image.read_bytes()==base
+                    run(editor,bridge_image,'add','rr-spare',replacement)
+                    grown=bridge_image.read_bytes()
+                    record_at=20*B+len(dot)+len(iso_record(20,B,2,b'\x01'))
+                    new_lba,new_len=struct.unpack_from('<II',grown,record_at+2)[0],struct.unpack_from('<I',grown,record_at+10)[0]
+                    assert new_len==len(resize_payload)
+                    assert new_lba>=564
+                    assert grown[new_lba*B:new_lba*B+new_len]==resize_payload
+                    assert int.from_bytes(grown[record_at+6:record_at+10],'big')==new_lba
+                    assert int.from_bytes(grown[record_at+14:record_at+18],'big')==new_len
+                    assert len(grown)==len(base)
+                    restored=bytearray(grown[:256*B])
+                    restored[record_at+2:record_at+18]=base[record_at+2:record_at+18]
+                    assert restored==base[:256*B]
+                    assert grown[560*B:561*B]==base[560*B:561*B]
+                    assert grown[563*B:564*B]==base[563*B:564*B]
+                    assert grown[575*B:]==base[575*B:]
+                    assert struct.unpack_from('<I',grown,561*B+12)[0]==17
+                    assert struct.unpack_from('<II',grown,561*B+176)==(
+                        new_len,new_lba-560+16)
+                    allocated=(new_len+B-1)//B
+                    assert struct.unpack_from('<I',grown,lvid+80)[0]==(
+                        len(initial_resize)-allocated+1)
+                    assert read_image(bridge_image)['SPARE.BIN']==resize_payload
+                    out=root/f'sparable-rrip-resize-{resize_envelope}-{table_allocator}'
+                    run(inspector,bridge_image,'--extract',out)
+                    assert (out/'rr-spare').read_bytes()==resize_payload
+                    # Shrink still requires external shared allocation.
+                    replacement.write_bytes(b'SMALL RRIP')
+                    run(editor,bridge_image,'add','rr-spare',replacement)
+                    shrunk=bridge_image.read_bytes()
+                    assert read_image(bridge_image)['SPARE.BIN']==b'SMALL RRIP'
+                    assert shrunk[new_lba*B:(new_lba+allocated)*B]==grown[new_lba*B:(new_lba+allocated)*B]
+                    assert struct.unpack_from('<I',shrunk,lvid+80)[0]==len(initial_resize)
+                    # A valid allocator with insufficient contiguous
+                    # capacity must fail without changing a single byte.
+                    insufficient=bytearray(base)
+                    set_free(insufficient,[(18,1),(20,1)])
+                    bridge_image.write_bytes(insufficient)
+                    replacement.write_bytes(resize_payload)
+                    run(editor,bridge_image,'add','rr-spare',replacement,success=False)
+                    assert bridge_image.read_bytes()==insufficient
         replacement.write_bytes(payload_bytes)
 
         # Fully mirrored mixed transaction: replace one shared file,
