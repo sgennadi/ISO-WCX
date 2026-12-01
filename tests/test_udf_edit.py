@@ -3706,6 +3706,64 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     replacement.write_bytes(resize_payload)
                     run(editor,bridge_image,'add','rr-spare',replacement,success=False)
                     assert bridge_image.read_bytes()==insufficient
+        # Fully mirrored flat RRIP roots: one new shared regular file
+        # may fit in the existing primary and supplementary sectors.
+        for root_kind in ('rr-only','plain','mbr','gpt'):
+            rr_root=bytearray(rr_bridge if root_kind=='rr-only' else rr_joliet)
+            root_records=dot+iso_record(20,B,2,b'\x01')+rr_record
+            rr_root[20*B:21*B]=bytes(B)
+            rr_root[20*B:20*B+len(root_records)]=root_records
+            if root_kind!='rr-only':
+                both(rr_root,18*B+158,341)
+                jroot=iso_record(341,B,2,b'\x00')+iso_record(341,B,2,b'\x01')
+                jroot+=iso_record(560,B,0,'joliet-spare;1'.encode('utf-16-be'))
+                rr_root[341*B:342*B]=bytes(B)
+                rr_root[341*B:341*B+len(jroot)]=jroot
+            if root_kind in ('mbr','gpt'):
+                rr_root=partition_envelope(rr_root,root_kind,575)
+            globals()['fe'](rr_root,301,shared_rr_fid,directory=True)
+            rr_root[561*B:562*B]=shared_bridge[561*B:562*B]
+            initial_root=set_free(rr_root,[(18,14)])
+            bridge_image.write_bytes(rr_root)
+            root_payload=b'ROOT ADDITION'*200
+            replacement.write_bytes(root_payload)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'add','NEW.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_root
+            run(editor,bridge_image,'add','NEW.BIN',replacement)
+            root_added=bridge_image.read_bytes()
+            assert len(root_added)==len(rr_root)
+            assert read_image(bridge_image)=={
+                'NEW.BIN':root_payload,'SPARE.BIN':b'I'*B}
+            if root_kind!='rr-only':
+                # The sorted new record precedes the original Joliet alias.
+                dot_bytes=len(iso_record(341,B,2,b'\x00'))+len(iso_record(341,B,2,b'\x01'))
+                p=341*B+dot_bytes
+                n=root_added[p]
+                assert root_added[p+33:p+33+root_added[p+32]]=='NEW.BIN;1'.encode('utf-16-be')
+                lba,size=struct.unpack_from('<I',root_added,p+2)[0],struct.unpack_from('<I',root_added,p+10)[0]
+                assert root_added[lba*B:lba*B+size]==root_payload
+                assert root_added[p+n:p+n+len(jroot)-dot_bytes]==jroot[dot_bytes:]
+            restored=bytearray(root_added[:256*B])
+            restored[20*B:21*B]=rr_root[20*B:21*B]
+            assert restored==rr_root[:256*B]
+            assert root_added[560*B:562*B]==rr_root[560*B:562*B]
+            assert root_added[563*B:564*B]==rr_root[563*B:564*B]
+            assert root_added[575*B:]==rr_root[575*B:]
+            assert struct.unpack_from('<I',root_added,lvid+80)[0]==(
+                len(initial_root)-1-(len(root_payload)+B-1)//B)
+            added_out=root/f'rr-root-added-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',added_out)
+            assert (added_out/'NEW.BIN').read_bytes()==root_payload
+            assert (added_out/'rr-spare').read_bytes()==b'I'*B
+            # The allocator must refuse an otherwise valid full image.
+            exhausted=bytearray(rr_root)
+            set_free(exhausted,[(18,1)])
+            bridge_image.write_bytes(exhausted)
+            run(editor,bridge_image,'add','NEW.BIN',replacement,success=False)
+            assert bridge_image.read_bytes()==exhausted
+
         # RRIP/Joliet resize with both record locations in ordinary
         # sectors, distinct names, and a CE continuation in active spare.
         # A mapped supplementary directory must still fail preflight.

@@ -1458,3 +1458,20 @@ record is preserved. Regression coverage includes exact free-block
 accounting, cancellation, nonempty directory and pending-child
 rejection, and preservation of unrelated private files. Shared
 optical directory deletion is not enabled by this extension.
+
+### Initial shared RRIP root file authoring
+
+A completely mirrored flat Sparable bridge can add one nonempty
+single-record regular file at the root. Every original RRIP, literal
+primary and optional Joliet file must match exactly one UDF extent.
+Only one existing directory sector per view may be repacked, with
+original records preserved in identifier order and all unused bytes
+validated as zero. The new primary record includes PX/NM metadata;
+the supplementary record is authored independently. The strict UDF
+coordinator allocates external contiguous data and validates the
+source stream. Optical validation checks the original envelope before
+patching, exact directory-sector readback, all old namespace entries,
+the new physical mapping, and the byte-exact protected envelope.
+No new directory or split-namespace root authoring is enabled.
+Fixtures cover primary-only and Joliet roots, MBR/GPT, both allocators,
+cancellation and allocation refusal.
