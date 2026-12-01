@@ -5447,12 +5447,30 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // extent to one file. Exact-length edits preserve all
             // optical records. Resize edits keep all original payload
             // bytes and patch only the two both-endian record fields.
-            // No mixed shared/private operations here.
+            // Existing equal-length private replacements can share the
+            // in-place transaction. They must never acquire an exemption
+            // from the original optical coverage or the strict UDF checks.
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
                 const auto found=std::find_if(udf.items().begin(),udf.items().end(),
                     [&](const Item& item){return item.path==key;});
+                if(!conflicts(upper(key))) {
+                    need(!coordinated_shared && !change.remove && !change.directory &&
+                         found!=udf.items().end() && !found->directory &&
+                         found->direct_source.empty() &&
+                         std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
+                         std::filesystem::file_size(change.source)==found->size,
+                         "mixed RRIP edit requires existing equal-length private replacements");
+                    // Validate against the FULL original optical protection,
+                    // before any selected shared payload is made writable.
+                    for(const auto& extent:found->extents)
+                        if(!extent.sparse && extent.length)
+                            for(const auto& [at,length]:immutable)
+                                need(!intersect(extent.offset,extent.length,at,length),
+                                     "private RRIP replacement aliases optical data");
+                    continue;
+                }
                 need(!change.directory && found!=udf.items().end() &&
                      !found->directory && found->size && found->inline_data.empty() &&
                      found->direct_source.empty() && found->extents.size()==1 &&

@@ -1399,3 +1399,19 @@ shared directory deletion, mixed mutations and optical sectors inside
 sparing resources are refused. Tests cover single-view and RRIP/Joliet
 plain, MBR and GPT deletion, rollback, exact compaction, allocation counts
 and mapped supplementary record refusal.
+
+### Mixed equal-length shared and private RRIP replacements
+
+A fixed-size Sparable RRIP bridge can replace existing shared regular
+files and independent UDF regular files together when every replacement
+has its original length. Each private path must have no optical name
+or subtree collision, and its physical extents must not intersect the
+original optical protection, including the shared payloads selected
+for replacement. The strict UDF writer checks unique file ownership,
+descriptor and payload ranges, and replacement contents. The existing
+optical guard and independent primary/RRIP/Joliet snapshots still
+apply; only validated shared payload ranges become writable.
+No creation, deletion or size-changing mixed operation is authorized.
+Regression tests cover both input orders, cancellation and rejected
+mixed mutations for primary-only, Joliet, MBR and GPT fixtures with
+both allocator kinds.

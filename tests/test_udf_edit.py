@@ -3460,6 +3460,46 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             out=root/f'sparable-rrip-equal-{rr_kind}-{table_allocator}'
             run(inspector,bridge_image,'--extract',out)
             assert (out/'rr-spare').read_bytes()==equal_source
+
+            # Existing equal-length shared and UDF-private replacements
+            # must commit once, in either input order, without optical
+            # metadata changes or free-space drift.
+            rr_shared_source=root/'rr-mixed-shared.bin'
+            rr_private_source=root/'rr-mixed-private.bin'
+            rr_shared_source.write_bytes(b'Q'*B)
+            rr_private_source.write_bytes(b'HELLO')
+            mixed_args=['add','hello',rr_private_source,
+                        'add','rr-spare',rr_shared_source]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *mixed_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==replaced_rr
+            for mixed_order in (mixed_args,mixed_args[3:]+mixed_args[:3]):
+                run(editor,bridge_image,'batch',*mixed_order)
+                mixed_rr=bridge_image.read_bytes()
+                assert len(mixed_rr)==len(replaced_rr)
+                assert mixed_rr[:256*B]==replaced_rr[:256*B]
+                assert mixed_rr[560*B:561*B]==b'Q'*B
+                assert mixed_rr[561*B:562*B]==replaced_rr[561*B:562*B]
+                assert mixed_rr[563*B:565*B]==replaced_rr[563*B:565*B]
+                assert mixed_rr[575*B:]==replaced_rr[575*B:]
+                assert struct.unpack_from('<I',mixed_rr,lvid+80)[0]==len(initial_equal)
+                mixed_out=root/f'rr-mixed-{rr_kind}-{table_allocator}-{mixed_order[1]}'
+                run(inspector,bridge_image,'--extract',mixed_out)
+                assert (mixed_out/'rr-spare').read_bytes()==b'Q'*B
+                assert (mixed_out/'hello').read_bytes()==b'HELLO'
+                bridge_image.write_bytes(replaced_rr)
+
+            # Refuse mixed private growth, new files and deletions in
+            # this limited in-place route, with byte-exact rollback.
+            rr_private_source.write_bytes(b'LONGER')
+            for private_args in (['add','hello',rr_private_source],
+                                 ['add','NEW.BIN',rr_private_source],
+                                 ['delete','hello']):
+                run(editor,bridge_image,'batch','add','rr-spare',
+                    rr_shared_source,*private_args,success=False)
+                assert bridge_image.read_bytes()==replaced_rr
+
             if rr_kind!='rr-only':
                 replacement.write_bytes(equal_source+b'X')
                 run(editor,bridge_image,'add','rr-spare',replacement,success=False)
