@@ -1415,3 +1415,17 @@ No creation, deletion or size-changing mixed operation is authorized.
 Regression tests cover both input orders, cancellation and rejected
 mixed mutations for primary-only, Joliet, MBR and GPT fixtures with
 both allocator kinds.
+
+### Mixed shared in-place and private growth
+
+The preceding equal-length profile is extended to allow a bounded
+existing UDF-private file to change length while shared RRIP files
+keep their original physical mapping and size. Growth beyond the
+private FE capacity uses the existing strict Sparable batch allocator.
+The optical validator independently reparses the staged UDF namespace
+and confirms every in-place shared target still has its original single
+external extent. Tests exercise embedded-to-external growth, both input
+orders, exact free-block accounting, capacity refusal and cancellation.
+The original optical protection is still checked before any exemption.
+Coordinated shared relocation, new paths and deletion remain excluded
+from this mixed profile.

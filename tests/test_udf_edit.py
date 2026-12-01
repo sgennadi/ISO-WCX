@@ -3490,11 +3490,41 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 assert (mixed_out/'hello').read_bytes()==b'HELLO'
                 bridge_image.write_bytes(replaced_rr)
 
-            # Refuse mixed private growth, new files and deletions in
-            # this limited in-place route, with byte-exact rollback.
+            # Grow the independent embedded file into external runs
+            # while the shared RRIP payload stays at its original LBA.
+            private_growth=b'P'*(B+17)
+            rr_private_source.write_bytes(private_growth)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *mixed_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==replaced_rr
+            for mixed_order in (mixed_args,mixed_args[3:]+mixed_args[:3]):
+                run(editor,bridge_image,'batch',*mixed_order)
+                grown_private=bridge_image.read_bytes()
+                assert len(grown_private)==len(replaced_rr)
+                assert grown_private[:256*B]==replaced_rr[:256*B]
+                assert grown_private[560*B:561*B]==b'Q'*B
+                assert grown_private[561*B:562*B]==replaced_rr[561*B:562*B]
+                assert grown_private[563*B:564*B]==replaced_rr[563*B:564*B]
+                if rr_kind!='rr-only':
+                    assert grown_private[564*B:565*B]==replaced_rr[564*B:565*B]
+                assert grown_private[575*B:]==replaced_rr[575*B:]
+                assert struct.unpack_from('<I',grown_private,lvid+80)[0]==len(initial_equal)-2
+                growth_out=root/f'rr-private-growth-{rr_kind}-{table_allocator}-{mixed_order[1]}'
+                run(inspector,bridge_image,'--extract',growth_out)
+                assert (growth_out/'rr-spare').read_bytes()==b'Q'*B
+                assert (growth_out/'hello').read_bytes()==private_growth
+                bridge_image.write_bytes(replaced_rr)
+
+            # Insufficient independent allocation must not publish
+            # even the otherwise valid shared replacement.
+            rr_private_source.write_bytes(b'P'*(B*32))
+            run(editor,bridge_image,'batch',*mixed_args,success=False)
+            assert bridge_image.read_bytes()==replaced_rr
+
+            # New paths and deletion still require a separate contract.
             rr_private_source.write_bytes(b'LONGER')
-            for private_args in (['add','hello',rr_private_source],
-                                 ['add','NEW.BIN',rr_private_source],
+            for private_args in (['add','NEW.BIN',rr_private_source],
                                  ['delete','hello']):
                 run(editor,bridge_image,'batch','add','rr-spare',
                     rr_shared_source,*private_args,success=False)

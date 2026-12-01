@@ -5405,6 +5405,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const bool shared_payload=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
         EditProtectedRanges writable_payloads;
+        std::map<std::string,Extent> rr_in_place_targets;
         CoordinatedIsoUpdate rr_plan;
         SharedIsoDeleteSectors rr_delete_sectors;
         IsoNodeIndex rr_targets;
@@ -5420,14 +5421,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                    !std::filesystem::is_regular_file(std::filesystem::symlink_status(c.source)))
                     return false;
                 const auto key=edit_path(c.path);
+                if(!conflicts(upper(key)))return false;
                 const auto item=std::find_if(udf.items().begin(),udf.items().end(),
                     [&](const Item& v){return v.path==key && !v.directory;});
                 return item!=udf.items().end() &&
                        std::filesystem::file_size(c.source)!=item->size;
             });
         const bool delete_shared=shared_payload &&
-            std::any_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
-                return c.remove;
+            std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+                return c.remove && conflicts(upper(edit_path(c.path)));
             });
         need(!delete_shared ||
              (!image.rr_bridge_has_hardlinks &&
@@ -5447,9 +5449,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // extent to one file. Exact-length edits preserve all
             // optical records. Resize edits keep all original payload
             // bytes and patch only the two both-endian record fields.
-            // Existing equal-length private replacements can share the
-            // in-place transaction. They must never acquire an exemption
-            // from the original optical coverage or the strict UDF checks.
+            // Private existing replacements can use the ordinary
+            // Sparable batch allocator while shared files stay in place.
+            // They never acquire an optical write exemption.
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
@@ -5460,8 +5462,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          found!=udf.items().end() && !found->directory &&
                          found->direct_source.empty() &&
                          std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
-                         std::filesystem::file_size(change.source)==found->size,
-                         "mixed RRIP edit requires existing equal-length private replacements");
+                         std::filesystem::file_size(change.source)<=image.size,
+                         "mixed RRIP edit requires bounded existing private replacements");
                     // Validate against the FULL original optical protection,
                     // before any selected shared payload is made writable.
                     for(const auto& extent:found->extents)
@@ -5581,6 +5583,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 for(const auto& [start,length]:writable_payloads)
                     exclusive(start,length);
                 writable_payloads.emplace_back(at,bytes);
+                if(!coordinated_shared)
+                    need(rr_in_place_targets.emplace(key,Extent{at,bytes,false}).second,
+                         "duplicate in-place shared RRIP target");
             }
             // Remove only the exact, already proven file ranges. If an
             // unrelated protected interval overlaps any remaining part
@@ -5665,6 +5670,29 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             protect_iso_udf_stage(path,staged,image,progress,nullptr,nullptr,
                                   shared_payload && !coordinated_shared?&writable_payloads:nullptr);
             guard.verify(path,staged,progress);
+            // Private allocation can invoke the UDF batch path even when
+            // the optical records are unchanged. Independently prove the
+            // shared files still use their exact original external extent.
+            if(!rr_in_place_targets.empty()) {
+                const Disc checked_udf(staged);
+                need(checked_udf.format()=="UDF" &&
+                     checked_udf.udf_has_sparable_partition(),
+                     "mixed RRIP stage lost its Sparable namespace");
+                for(const auto& [key,expected]:rr_in_place_targets) {
+                    edit_tick(progress);
+                    const auto found=std::find_if(checked_udf.items().begin(),
+                        checked_udf.items().end(),[&](const Item& item) {
+                            return item.path==key;
+                        });
+                    need(found!=checked_udf.items().end() && !found->directory &&
+                         found->size==expected.length && found->inline_data.empty() &&
+                         found->direct_source.empty() && found->extents.size()==1 &&
+                         !found->extents.front().sparse &&
+                         found->extents.front().offset==expected.offset &&
+                         found->extents.front().length==expected.length,
+                         "in-place shared RRIP mapping changed during UDF staging");
+                }
+            }
             // Map original physical extent to the newly recorded
             // contiguous extent. The UDF coordinator validates the
             // source payload and allocation before this callback.
