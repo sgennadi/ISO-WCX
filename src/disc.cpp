@@ -362,7 +362,8 @@ IsoRecord record(const Bytes& b,std::size_t p,bool joliet) {
     else r.name=iso_name(b,p+33,n,joliet,(r.flags&2)!=0);
     return r;
 }
-std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=false) {
+std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=false,
+                            bool ignore_rock_ridge=false) {
     Bytes primary,alternative,boot_record;
     for(std::uint64_t i=16;i<16+128;i++) {
         require(i<=src.size()/iso_sector && src.size()/iso_sector-i>=1,"ISO volume descriptors truncated");
@@ -422,7 +423,7 @@ std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=fa
     // The root '.' entry advertises Rock Ridge through SUSP SP. When both
     // Rock Ridge and Joliet are present, prefer RRIP's original POSIX names.
     std::optional<std::uint8_t> rr_skip;
-    if(!primary.empty()) {
+    if(!ignore_rock_ridge && !primary.empty()) {
         auto pvd_root=read_record(primary,156,false);
         if((pvd_root.flags&2) && pvd_root.size>=34) {
             auto first=src.read(std::uint64_t(pvd_root.lba)*iso_sector,
@@ -553,7 +554,7 @@ std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=fa
         // Some mastering programs ship a valid ISO9660 primary descriptor
         // alongside a broken/incomplete Joliet tree. The base ISO tree must
         // remain accessible. Never let an incomplete Joliet listing leak out.
-        if(!joliet || primary.empty())throw;
+        if(ignore_rock_ridge || !joliet || primary.empty())throw;
         out.clear();active.clear();
         joliet=false;
         root=read_record(primary,156,false);
@@ -1200,7 +1201,7 @@ void append_chd_audio_items(std::vector<Item>& entries, const ChdStream& chd) {
 }
 
 IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
-                                        bool primary_only) {
+                                        bool primary_only,bool ignore_rock_ridge) {
     auto extension=image.extension().wstring();
     std::transform(extension.begin(),extension.end(),extension.begin(),
                    [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
@@ -1208,7 +1209,7 @@ IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
         throw std::runtime_error("ISO namespace inspection requires raw .iso/.udf");
     Source source(image);
     IsoNamespaceView view;
-    view.items=parse_iso(source,view.format,primary_only);
+    view.items=parse_iso(source,view.format,primary_only,ignore_rock_ridge);
     return view;
 }
 

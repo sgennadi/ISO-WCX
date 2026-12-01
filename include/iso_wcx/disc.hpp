@@ -36,8 +36,11 @@ struct IsoNamespaceView {
     std::string format;
     std::vector<Item> items;
 };
+// ignore_rock_ridge selects the literal ECMA-119 or Joliet view,
+// with no fallback if a requested supplementary tree is malformed.
 [[nodiscard]] IsoNamespaceView inspect_iso_namespace(
-    const std::filesystem::path& image, bool primary_only = true);
+    const std::filesystem::path& image, bool primary_only = true,
+    bool ignore_rock_ridge = false);
 
 // OpenArchive runs before Total Commander registers its per-handle WCX
 // progress callback. WIM metadata scanning therefore reports its own

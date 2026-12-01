@@ -3359,6 +3359,71 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert bridge_image.read_bytes()==bad_rr
         replacement.write_bytes(payload_bytes)
 
+        # RRIP + Joliet + UDF: the supplementary directory itself
+        # occupies a mapped spare block, and its independent names
+        # must be discovered even when the normal reader prefers RRIP.
+        rr_joliet=bytearray(rr_bridge)
+        supplemental=fixture(joliet=True)
+        rr_joliet[18*B:19*B]=supplemental[17*B:18*B]
+        both(rr_joliet,18*B+80,len(rr_joliet)//B)
+        both(rr_joliet,18*B+158,564)
+        rr_joliet[19*B:20*B]=supplemental[18*B:19*B]
+        rr_joliet[23*B+1:23*B+6]=b'NSR02'
+        for envelope_kind in ('plain','mbr','gpt'):
+            rr_multi=(bytearray(rr_joliet) if envelope_kind=='plain' else
+                      partition_envelope(rr_joliet,envelope_kind,575))
+            jdir=iso_record(564,B,2,b'\x00')+iso_record(564,B,2,b'\x01')
+            jdir+=iso_record(560,B,0,'joliet-spare;1'.encode('utf-16-be'))
+            jdir+=iso_record(340,B,0,'joliet-ordinary;1'.encode('utf-16-be'))
+            # Partitioned RRIP views may be independent, not paired.
+            # Give Joliet its own additional payload in a free spare.
+            if envelope_kind!='plain':
+                jdir+=iso_record(565,B,0,'joliet-only;1'.encode('utf-16-be'))
+                rr_multi[565*B:566*B]=b'J'*B
+            rr_multi[564*B:565*B]=bytes(B)
+            rr_multi[564*B:564*B+len(jdir)]=jdir
+            initial_multi=set_free(rr_multi,[(17,15)])
+            bridge_image.write_bytes(rr_multi)
+            rr_multi_payload=b'THREE VIEWS'*700
+            replacement.write_bytes(rr_multi_payload)
+            args=['mkdir','PRIVATE','add','PRIVATE/DATA.BIN',replacement]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',*args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_multi
+            run(editor,bridge_image,'batch',*args)
+            rr_multi_edited=bridge_image.read_bytes()
+            assert len(rr_multi_edited)==len(rr_multi)
+            assert rr_multi_edited[:256*B]==rr_multi[:256*B]
+            assert rr_multi_edited[563*B:565*B]==rr_multi[563*B:565*B]
+            if envelope_kind!='plain':
+                assert rr_multi_edited[565*B:566*B]==rr_multi[565*B:566*B]
+            assert rr_multi_edited[575*B:]==rr_multi[575*B:]
+            assert struct.unpack_from('<I',rr_multi_edited,562*B+180)[0]==(
+                21 if envelope_kind=='plain' else 22)
+            assert struct.unpack_from('<I',rr_multi_edited,lvid+80)[0]==(
+                len(initial_multi)-2-(len(rr_multi_payload)+B-1)//B)
+            out=root/f'sparable-rrip-joliet-{envelope_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'PRIVATE'/'DATA.BIN').read_bytes()==rr_multi_payload
+            forbidden=['rr-spare','SPARE.BIN','ORDINARY.BIN',
+                       'joliet-spare','joliet-ordinary']
+            if envelope_kind!='plain':forbidden.append('joliet-only')
+            for name in forbidden:
+                run(editor,bridge_image,'add',name,replacement,success=False)
+                assert bridge_image.read_bytes()==rr_multi_edited
+            run(editor,bridge_image,'delete','PRIVATE/DATA.BIN')
+            run(editor,bridge_image,'delete','PRIVATE')
+            freed_multi=bridge_image.read_bytes()
+            assert struct.unpack_from('<I',freed_multi,lvid+80)[0]==len(initial_multi)
+            assert freed_multi[563*B:565*B]==rr_multi[563*B:565*B]
+            # No fallback to RRIP when the actual Joliet tree is malformed.
+            malformed=bytearray(rr_multi)
+            malformed[564*B]=1
+            bridge_image.write_bytes(malformed)
+            run(editor,bridge_image,'add','BROKEN.BIN',replacement,success=False)
+            assert bridge_image.read_bytes()==malformed
+        replacement.write_bytes(payload_bytes)
+
         # Fully mirrored mixed transaction: replace one shared file,
         # delete another, add a sibling and create a new directory with
         # a file. One reserved optical tree and one UDF transaction.

@@ -1308,3 +1308,20 @@ F5/F7/Delete, cancellation, alias collisions, unknown CE extensions and
 both allocator kinds on plain and fixed-size MBR media. Optical RRIP
 metadata mutation, shared RRIP files and simultaneous Joliet remain
 outside this initial profile.
+
+
+### Independent RRIP + Joliet + UDF Sparable bridges
+
+The private RRIP allocator also accepts a bounded supplementary Joliet
+view. An explicit literal-namespace reader bypasses the default RRIP
+preference, and a failed supplementary parse cannot fall back to the
+primary tree. Raw primary aliases, Rock Ridge names and actual Joliet
+names are independently snapshotted and protected. The raw primary and
+supplementary directory extents, all data extents and SUSP CE spans
+remain immutable, including any Joliet-only spare-pool allocations.
+The final stage must match all three optical snapshots (names, attributes,
+timestamps, sizes and extents). Tests cover matching plain views and
+independent MBR/GPT views, mapped Joliet metadata and payload exclusion,
+name collisions, cancellation, reclamation and malformed Joliet refusal
+with both allocators. Nonpartitioned unpaired optical trees, unsupported
+SUSP extensions, and edits to shared RRIP records remain unsupported.

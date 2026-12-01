@@ -989,6 +989,8 @@ public:
                         child.begin()+static_cast<std::ptrdiff_t>(tail),
                         child.end(),[](auto c){return c!=0;});
                     iso_system_use|=has_system_use;
+                    if(udf_bridge && j && has_system_use)
+                        rr_bridge_preservable=false;
                     if(!j) {
                         if(!parent && child[33]==0) {
                             susp_skip=rock_ridge_skip(child);
@@ -5314,7 +5316,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
     auto changes=requested_changes;
     const bool rr_private=image.iso_system_use;
     need(image.boot_regions_bounded &&
-         (!rr_private || (!image.joliet && !image.has_multi_extent &&
+         (!rr_private || (!image.has_multi_extent &&
                           image.rr_bridge_preservable && image.susp_skip &&
                           *image.susp_skip==0)),
          "UDF Sparable Bridge requires bounded plain ISO/Joliet or recognized independent RRIP");
@@ -5325,22 +5327,33 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
     // growth or GPT relocation in this rewritable profile.
     auto immutable=bridge_metadata_protected_ranges(image);
     std::set<std::string> optical_paths;
-    std::optional<IsoNamespaceView> rr_snapshot;
-    // Explicitly enumerate BOTH ISO views, including primary-only files
-    // outside the preferred Joliet tree. Protect physical ranges outside
-    // the UDF partition as well as ordinary partition sectors.
-    for(bool primary:{true,false}) {
-        auto view=inspect_iso_namespace(path,primary);
-        need(rr_private?view.format=="Rock Ridge":
-             (view.format=="ISO 9660" || view.format=="Joliet"),
-             "UDF Sparable Bridge cannot validate both ISO views");
+    // Independent snapshots are required because the default reader
+    // prefers RRIP even when primary_only is false. Enumerate literal
+    // primary aliases, RRIP names and the actual Joliet tree separately.
+    struct OpticalSnapshot {
+        bool primary,ignore_rr;
+        IsoNamespaceView view;
+    };
+    std::vector<OpticalSnapshot> rr_snapshots;
+    const auto capture=[&](bool primary,bool ignore_rr,std::string_view expected) {
+        auto view=inspect_iso_namespace(path,primary,ignore_rr);
+        need(view.format==expected,
+             "UDF Sparable Bridge cannot validate requested optical namespace");
         for(const auto& item:view.items) {
             optical_paths.insert(upper(item.path));
             for(const auto& e:item.extents)
                 if(e.length && !e.sparse)
                     immutable.emplace_back(e.offset,e.length);
         }
-        if(rr_private && primary)rr_snapshot=std::move(view);
+        if(rr_private)rr_snapshots.push_back({primary,ignore_rr,std::move(view)});
+    };
+    if(rr_private) {
+        capture(true,false,"Rock Ridge");
+        capture(true,true,"ISO 9660");
+        if(image.joliet)capture(false,true,"Joliet");
+    } else {
+        capture(true,false,"ISO 9660");
+        capture(false,false,image.joliet?"Joliet":"ISO 9660");
     }
     const auto optical=index_iso_tree(*image.root);
     if(rr_private) {
@@ -5364,7 +5377,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             return false;
         };
-        need(!fragmented_payload && rr_snapshot &&
+        need(!fragmented_payload && !rr_snapshots.empty() &&
              std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
                  return !item.directory && item.size && !conflicts(upper(item.path));
              }),"RRIP Sparable Bridge requires a demonstrably independent UDF namespace");
@@ -5378,11 +5391,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                  "RRIP Sparable Bridge cannot resize the image");
             protect_iso_udf_stage(path,staged,image,progress);
             guard.verify(path,staged,progress);
-            const auto actual=inspect_iso_namespace(staged,true);
-            need(actual.format==rr_snapshot->format &&
-                 actual.items.size()==rr_snapshot->items.size() &&
-                 std::equal(actual.items.begin(),actual.items.end(),
-                    rr_snapshot->items.begin(),[](const Item& a,const Item& b) {
+            for(const auto& snapshot:rr_snapshots) {
+                edit_tick(progress);
+                const auto actual=inspect_iso_namespace(staged,snapshot.primary,
+                                                        snapshot.ignore_rr);
+                need(actual.format==snapshot.view.format &&
+                     actual.items.size()==snapshot.view.items.size() &&
+                     std::equal(actual.items.begin(),actual.items.end(),
+                        snapshot.view.items.begin(),[](const Item& a,const Item& b) {
                         return a.path==b.path && a.directory==b.directory &&
                             a.size==b.size && a.attributes==b.attributes &&
                             a.dos_time==b.dos_time && a.inline_data==b.inline_data &&
@@ -5392,7 +5408,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                     return x.offset==y.offset && x.length==y.length &&
                                            x.sparse==y.sparse;
                                 });
-                    }),"staged RRIP namespace differs from original");
+                    }),"staged RRIP/ISO/Joliet namespace differs from original");
+            }
         };
         image.file.close();
         edit_udf(path,changes,progress,true,validate,immutable,nullptr,partitioned);
