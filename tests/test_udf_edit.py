@@ -3522,13 +3522,74 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             run(editor,bridge_image,'batch',*mixed_args,success=False)
             assert bridge_image.read_bytes()==replaced_rr
 
-            # New paths and deletion still require a separate contract.
-            rr_private_source.write_bytes(b'LONGER')
+            # Delete a private regular file with the shared replacement.
+            # Exercise both embedded and external data reclamation.
+            for private_external in (False,True):
+                bridge_image.write_bytes(replaced_rr)
+                if private_external:
+                    rr_private_source.write_bytes(private_growth)
+                    run(editor,bridge_image,'add','hello',rr_private_source)
+                before_delete=bridge_image.read_bytes()
+                free_before=struct.unpack_from('<I',before_delete,lvid+80)[0]
+                delete_args=['delete','hello','add','rr-spare',rr_shared_source]
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *delete_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==before_delete
+                run(editor,bridge_image,'batch',*delete_args)
+                mixed_delete=bridge_image.read_bytes()
+                assert len(mixed_delete)==len(before_delete)
+                assert mixed_delete[:256*B]==before_delete[:256*B]
+                assert mixed_delete[560*B:561*B]==b'Q'*B
+                assert mixed_delete[563*B:564*B]==before_delete[563*B:564*B]
+                if rr_kind!='rr-only':
+                    assert mixed_delete[564*B:565*B]==before_delete[564*B:565*B]
+                assert mixed_delete[575*B:]==before_delete[575*B:]
+                assert struct.unpack_from('<I',mixed_delete,lvid+80)[0]==(
+                    free_before+(3 if private_external else 1))
+                deleted_out=root/f'rr-private-delete-{rr_kind}-{table_allocator}-{private_external}'
+                run(inspector,bridge_image,'--extract',deleted_out)
+                assert not (deleted_out/'hello').exists()
+                assert (deleted_out/'rr-spare').read_bytes()==b'Q'*B
+
+            # Create a regular file and empty subdirectory beneath an
+            # established private parent in the same atomic transaction.
+            bridge_image.write_bytes(replaced_rr)
+            run(editor,bridge_image,'mkdir','PRIVATE')
+            before_add=bridge_image.read_bytes()
+            free_before=struct.unpack_from('<I',before_add,lvid+80)[0]
+            rr_private_source.write_bytes(b'NEW')
+            add_args=['add','PRIVATE/NEW.BIN',rr_private_source,
+                      'mkdir','PRIVATE/EMPTY','add','rr-spare',rr_shared_source]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *add_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==before_add
+            run(editor,bridge_image,'batch',*add_args)
+            mixed_added=bridge_image.read_bytes()
+            assert len(mixed_added)==len(before_add)
+            assert mixed_added[:256*B]==before_add[:256*B]
+            assert mixed_added[560*B:561*B]==b'Q'*B
+            assert mixed_added[563*B:564*B]==before_add[563*B:564*B]
+            if rr_kind!='rr-only':
+                assert mixed_added[564*B:565*B]==before_add[564*B:565*B]
+            assert mixed_added[575*B:]==before_add[575*B:]
+            assert struct.unpack_from('<I',mixed_added,lvid+80)[0]==free_before-2
+            added_out=root/f'rr-private-add-{rr_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',added_out)
+            assert (added_out/'rr-spare').read_bytes()==b'Q'*B
+            assert (added_out/'PRIVATE'/'NEW.BIN').read_bytes()==b'NEW'
+            assert (added_out/'PRIVATE'/'EMPTY').is_dir()
+
+            # Ambiguous root creation, nonexistent parents and private
+            # directory removal do not enter this limited mixed route.
             for private_args in (['add','NEW.BIN',rr_private_source],
-                                 ['delete','hello']):
+                                 ['add','MISSING/NEW.BIN',rr_private_source],
+                                 ['delete','PRIVATE']):
                 run(editor,bridge_image,'batch','add','rr-spare',
                     rr_shared_source,*private_args,success=False)
-                assert bridge_image.read_bytes()==replaced_rr
+                assert bridge_image.read_bytes()==mixed_added
+            bridge_image.write_bytes(replaced_rr)
 
             if rr_kind!='rr-only':
                 replacement.write_bytes(equal_source+b'X')

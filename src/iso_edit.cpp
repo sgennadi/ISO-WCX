@@ -5449,28 +5449,53 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // extent to one file. Exact-length edits preserve all
             // optical records. Resize edits keep all original payload
             // bytes and patch only the two both-endian record fields.
-            // Private existing replacements can use the ordinary
-            // Sparable batch allocator while shared files stay in place.
-            // They never acquire an optical write exemption.
+            // Independent replacements, regular-file deletions and
+            // additions beneath established private directories can use
+            // the ordinary Sparable allocator while shared files stay
+            // in place. They never acquire an optical write exemption.
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
                 const auto found=std::find_if(udf.items().begin(),udf.items().end(),
                     [&](const Item& item){return item.path==key;});
                 if(!conflicts(upper(key))) {
-                    need(!coordinated_shared && !change.remove && !change.directory &&
-                         found!=udf.items().end() && !found->directory &&
+                    need(!coordinated_shared,
+                         "mixed RRIP relocation or optical deletion needs separate coordination");
+                    if(found==udf.items().end()) {
+                        // A new root path or a newly created parent may
+                        // represent an intended mirrored addition.
+                        // Only an established UDF-private parent proves
+                        // that this addition is independent of ISO/RRIP.
+                        const auto slash=key.rfind('/');
+                        need(!change.remove && slash!=std::string::npos &&
+                             (change.directory ||
+                              (std::filesystem::is_regular_file(
+                                  std::filesystem::symlink_status(change.source)) &&
+                               std::filesystem::file_size(change.source)<=image.size)),
+                             "mixed RRIP addition needs an existing private parent");
+                        const auto parent=key.substr(0,slash);
+                        need(!conflicts(upper(parent)) &&
+                             std::any_of(udf.items().begin(),udf.items().end(),
+                                 [&](const Item& item) {
+                                     return item.directory && item.path==parent &&
+                                            item.direct_source.empty();
+                                 }),"mixed RRIP addition has no independent UDF parent");
+                        continue;
+                    }
+                    need(!change.directory && !found->directory &&
                          found->direct_source.empty() &&
-                         std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)) &&
-                         std::filesystem::file_size(change.source)<=image.size,
-                         "mixed RRIP edit requires bounded existing private replacements");
+                         (change.remove ||
+                          (std::filesystem::is_regular_file(
+                              std::filesystem::symlink_status(change.source)) &&
+                           std::filesystem::file_size(change.source)<=image.size)),
+                         "mixed RRIP edit requires bounded private regular files");
                     // Validate against the FULL original optical protection,
                     // before any selected shared payload is made writable.
                     for(const auto& extent:found->extents)
                         if(!extent.sparse && extent.length)
                             for(const auto& [at,length]:immutable)
                                 need(!intersect(extent.offset,extent.length,at,length),
-                                     "private RRIP replacement aliases optical data");
+                                     "private RRIP edit aliases optical data");
                     continue;
                 }
                 need(!change.directory && found!=udf.items().end() &&

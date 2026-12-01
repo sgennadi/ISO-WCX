@@ -1429,3 +1429,19 @@ orders, exact free-block accounting, capacity refusal and cancellation.
 The original optical protection is still checked before any exemption.
 Coordinated shared relocation, new paths and deletion remain excluded
 from this mixed profile.
+
+### Mixed shared in-place and independent UDF creation/deletion
+
+The fixed-size Sparable RRIP in-place profile additionally permits
+reclaiming an existing independent UDF regular file and creating a
+regular file or an empty directory under an already existing private
+UDF directory. New root paths and missing parents remain ambiguous
+and are rejected. Private directory deletion and mixed operations
+involving optical record relocation or removal are not authorized.
+The original optical guards remain mandatory; only the selected
+shared payloads are excluded. The strict UDF batch planner checks
+unique ownership, free-space accounting, parent FIDs and file readback,
+and the final validator proves the shared physical mappings unchanged.
+Tests cover embedded and external private reclamation, independent
+creation, exact accounting, cancellation and refusal of ambiguous
+paths across both allocator kinds and the existing optical envelopes.
