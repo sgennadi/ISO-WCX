@@ -1289,3 +1289,22 @@ sparing map is authorized. The fixed-size partition envelope is checked
 again after optical coordination. Tests cover private and mirrored edits,
 mapped free-space exclusion, staged cancellation, exact accounting,
 partition aliases, and corrupt backup GPT refusal with both allocators.
+
+
+### Independent UDF editing in single-view RRIP Sparable bridges
+
+A bounded ISO primary tree with recognized Rock Ridge, zero SUSP skip,
+no Joliet or multi-extent optical records, and a demonstrably separate
+UDF namespace can use the existing fixed-size Sparable allocator. The
+raw ISO alias paths and RRIP NM paths are both protected, along with all
+optical records, path tables, CE continuation ranges, boot and partition
+resources. Shared names and ancestor/descendant collisions are refused.
+Unknown SUSP signatures, relocation, special-file extensions and other
+unsupported geometry do not enter this route. After strict UDF staging,
+the unchanged optical envelope and independent RRIP names, attributes,
+timestamps and extent mappings are revalidated before atomic commit.
+Tests cover a CE continuation inside a free active spare sector, private
+F5/F7/Delete, cancellation, alias collisions, unknown CE extensions and
+both allocator kinds on plain and fixed-size MBR media. Optical RRIP
+metadata mutation, shared RRIP files and simultaneous Joliet remain
+outside this initial profile.

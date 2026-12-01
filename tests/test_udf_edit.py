@@ -3296,6 +3296,69 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 assert bridge_image.read_bytes()==bad_partitioned
         replacement.write_bytes(payload_bytes)
 
+        # A recognized Rock Ridge primary namespace has a CE-based NM
+        # name in a free active spare sector. Raw ISO aliases, the CE
+        # continuation, boot bytes and RRIP paths must all be preserved.
+        rr_bridge=bytearray(bridge)
+        sp=b'SP'+bytes((7,1,0xbe,0xef,0))
+        er=b'ER'+bytes((18,1,10,0,0,1))+b'RRIP_1991A'
+        dot=bytearray(iso_record(20,B,2,b'\x00')+sp+er)
+        dot[0]=len(dot)
+        rr_name=b'rr-spare'
+        nm=b'NM'+bytes((5+len(rr_name),1,0))+rr_name
+        ce=bytearray(b'CE'+bytes((28,1))+bytes(24))
+        both(ce,4,563);both(ce,12,64);both(ce,20,len(nm))
+        rr_record=bytearray(iso_record(560,B,0,b'SPARE.BIN;1')+ce)
+        rr_record[0]=len(rr_record)
+        original_root=dot+iso_record(20,B,2,b'\x01')+rr_record+iso_record(340,B,0,b'ORDINARY.BIN;1')
+        rr_bridge[20*B:21*B]=bytes(B)
+        rr_bridge[20*B:20*B+len(original_root)]=original_root
+        rr_bridge[563*B+64:563*B+64+len(nm)]=nm
+        for rr_envelope in ('plain','mbr'):
+            rr_initial=(bytearray(rr_bridge) if rr_envelope=='plain' else
+                        partition_envelope(rr_bridge,rr_envelope,575))
+            initial_rr=set_free(rr_initial,[(17,15)])
+            bridge_image.write_bytes(rr_initial)
+            rr_payload=b'RRIP PRIVATE DATA'*300
+            replacement.write_bytes(rr_payload)
+            result=run(editor,bridge_image,'batchcancelstagedfixed','mkdir','PRIVATE',
+                'add','PRIVATE/DATA.BIN',replacement,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_initial
+            run(editor,bridge_image,'batch','mkdir','PRIVATE',
+                'add','PRIVATE/DATA.BIN',replacement)
+            rr_edited=bridge_image.read_bytes()
+            assert len(rr_edited)==len(rr_initial)
+            assert rr_edited[:256*B]==rr_initial[:256*B]
+            assert rr_edited[563*B:564*B]==rr_initial[563*B:564*B]
+            assert rr_edited[560*B:561*B]==rr_initial[560*B:561*B]
+            assert rr_edited[280*B:282*B]==rr_initial[280*B:282*B]
+            assert rr_edited[316*B:332*B]==rr_initial[316*B:332*B]
+            assert rr_edited[575*B:]==rr_initial[575*B:]
+            assert struct.unpack_from('<I',rr_edited,561*B+12)[0]==17
+            assert struct.unpack_from('<I',rr_edited,562*B+12)[0]==18
+            assert struct.unpack_from('<I',rr_edited,562*B+180)[0]==20
+            assert struct.unpack_from('<I',rr_edited,lvid+80)[0]==(
+                len(initial_rr)-2-(len(rr_payload)+B-1)//B)
+            out=root/f'sparable-rrip-private-{rr_envelope}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert (out/'PRIVATE'/'DATA.BIN').read_bytes()==rr_payload
+            assert (out/'hello').read_bytes()==b'world'
+            for forbidden in ('rr-spare','SPARE.BIN','ORDINARY.BIN'):
+                run(editor,bridge_image,'add',forbidden,replacement,success=False)
+                assert bridge_image.read_bytes()==rr_edited
+            run(editor,bridge_image,'delete','PRIVATE/DATA.BIN')
+            run(editor,bridge_image,'delete','PRIVATE')
+            rr_freed=bridge_image.read_bytes()
+            assert struct.unpack_from('<I',rr_freed,lvid+80)[0]==len(initial_rr)
+            assert rr_freed[563*B:564*B]==rr_initial[563*B:564*B]
+            bad_rr=bytearray(rr_initial)
+            bad_rr[563*B+64:563*B+66]=b'ZZ'
+            bridge_image.write_bytes(bad_rr)
+            run(editor,bridge_image,'add','UNKNOWN.BIN',replacement,success=False)
+            assert bridge_image.read_bytes()==bad_rr
+        replacement.write_bytes(payload_bytes)
+
         # Fully mirrored mixed transaction: replace one shared file,
         # delete another, add a sibling and create a new directory with
         # a file. One reserved optical tree and one UDF transaction.

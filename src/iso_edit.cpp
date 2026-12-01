@@ -233,6 +233,9 @@ public:
     bool hybrid_system_area=false; // MBR/GPT present; partition-aware edits only
     bool has_multi_extent=false;
     bool iso_system_use=false; // RRIP/SUSP metadata must never be discarded
+    // A read-only RRIP envelope proof for independent UDF mutations.
+    // Does not authorize rebuilding any optical directory record.
+    bool rr_bridge_preservable=true;
     bool rr_rebuild=false;
     // Opt-in strict RRIP remaster; the legacy byte-only patcher still
     // accepts independently named or unmatched Joliet namespaces.
@@ -846,6 +849,26 @@ public:
                      "invalid ISO SUSP extension");
                 const std::string_view signature(
                     reinterpret_cast<const char*>(area.data()+p),2);
+                if(udf_bridge) {
+                    // A byte-preserving RRIP bridge cannot infer the
+                    // physical coverage of unknown, relocated or special
+                    // entries. Leave other bridge routes unchanged, but
+                    // decline the new independent Sparable/RRIP profile.
+                    if(!(signature=="SP" || signature=="ST" ||
+                         signature=="CE" || signature=="ER" ||
+                         signature=="ES" || signature=="PD" ||
+                         signature=="RR" || signature=="PX" ||
+                         signature=="NM" || signature=="TF"))
+                        rr_bridge_preservable=false;
+                    if(signature=="PX") {
+                        if(n!=36 && n!=44)rr_bridge_preservable=false;
+                        else {
+                            const auto kind=le(area,p+4)&0170000u;
+                            if(kind && kind!=0100000u && kind!=0040000u)
+                                rr_bridge_preservable=false;
+                        }
+                    }
+                }
                 if(rr_rebuild) {
                     // Relocation, compression, sparse-file and unknown
                     // extensions may contain geometry-dependent metadata.
@@ -923,6 +946,8 @@ public:
             r.begin()+static_cast<std::ptrdiff_t>(base),r.end(),
             [](auto c){return c!=0;});
         iso_system_use|=has_system_use;
+        if(udf_bridge && has_system_use && (j || !parent || !susp_skip))
+            rr_bridge_preservable=false;
         if(!j && parent && has_system_use)
             protect_susp(r,rr_rebuild?&n->rr_uneditable:nullptr);
         need(udf_bridge || (hybrid_system_area && !hybrid_rr_strict) ||
@@ -978,6 +1003,8 @@ public:
                                 n->rr=rr_rebuild;
                             }
                         }
+                        if(udf_bridge && has_system_use && !susp_skip)
+                            rr_bridge_preservable=false;
                         if(has_system_use)protect_susp(child);
                         if(rr_rebuild) {
                             auto& dot=child[33]==0?n->rr_dot:n->rr_parent;
@@ -5285,8 +5312,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         const Disc& udf,const std::vector<ArchiveChange>& requested_changes,
         const EditProgress& progress,bool fragmented_payload=false) {
     auto changes=requested_changes;
-    need(!image.iso_system_use && image.boot_regions_bounded,
-         "UDF Sparable Bridge needs bounded plain ISO/Joliet geometry");
+    const bool rr_private=image.iso_system_use;
+    need(image.boot_regions_bounded &&
+         (!rr_private || (!image.joliet && !image.has_multi_extent &&
+                          image.rr_bridge_preservable && image.susp_skip &&
+                          *image.susp_skip==0)),
+         "UDF Sparable Bridge requires bounded plain ISO/Joliet or recognized independent RRIP");
     const bool partitioned=image.hybrid_system_area;
     // Image construction has already validated the MBR and both GPT
     // copies, including CRCs and independently addressed partitions.
@@ -5294,12 +5325,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
     // growth or GPT relocation in this rewritable profile.
     auto immutable=bridge_metadata_protected_ranges(image);
     std::set<std::string> optical_paths;
+    std::optional<IsoNamespaceView> rr_snapshot;
     // Explicitly enumerate BOTH ISO views, including primary-only files
     // outside the preferred Joliet tree. Protect physical ranges outside
     // the UDF partition as well as ordinary partition sectors.
     for(bool primary:{true,false}) {
-        const auto view=inspect_iso_namespace(path,primary);
-        need(view.format=="ISO 9660" || view.format=="Joliet",
+        auto view=inspect_iso_namespace(path,primary);
+        need(rr_private?view.format=="Rock Ridge":
+             (view.format=="ISO 9660" || view.format=="Joliet"),
              "UDF Sparable Bridge cannot validate both ISO views");
         for(const auto& item:view.items) {
             optical_paths.insert(upper(item.path));
@@ -5307,11 +5340,67 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 if(e.length && !e.sparse)
                     immutable.emplace_back(e.offset,e.length);
         }
+        if(rr_private && primary)rr_snapshot=std::move(view);
+    }
+    const auto optical=index_iso_tree(*image.root);
+    if(rr_private) {
+        // The reader presents NM names, while Image retains ISO aliases.
+        // Protect both names, all raw directories and all CE spans. Do
+        // not allow any shared optical path or its subtree to be changed.
+        for(const auto& [key,node]:optical) {
+            (void)node;
+            optical_paths.insert(key);
+        }
+        const auto conflicts=[&](std::string key) {
+            if(optical_paths.count(key))return true;
+            const auto prefix=key+"/";
+            const auto descendant=optical_paths.lower_bound(prefix);
+            if(descendant!=optical_paths.end() && descendant->starts_with(prefix))
+                return true;
+            for(auto slash=key.rfind('/');slash!=std::string::npos;
+                slash=key.rfind('/')) {
+                key.resize(slash);
+                if(optical_paths.count(key))return true;
+            }
+            return false;
+        };
+        need(!fragmented_payload && rr_snapshot &&
+             std::any_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
+                 return !item.directory && item.size && !conflicts(upper(item.path));
+             }),"RRIP Sparable Bridge requires a demonstrably independent UDF namespace");
+        for(const auto& change:changes)
+            need(!conflicts(upper(edit_path(change.path))),
+                 "RRIP Sparable Bridge cannot modify an optical name or subtree");
+        OpticalEditGuard guard(image.size);
+        for(const auto& [at,length]:immutable)guard.protect(at,length);
+        const EditStageValidator validate=[&](const std::filesystem::path& staged) {
+            need(std::filesystem::file_size(staged)==image.size,
+                 "RRIP Sparable Bridge cannot resize the image");
+            protect_iso_udf_stage(path,staged,image,progress);
+            guard.verify(path,staged,progress);
+            const auto actual=inspect_iso_namespace(staged,true);
+            need(actual.format==rr_snapshot->format &&
+                 actual.items.size()==rr_snapshot->items.size() &&
+                 std::equal(actual.items.begin(),actual.items.end(),
+                    rr_snapshot->items.begin(),[](const Item& a,const Item& b) {
+                        return a.path==b.path && a.directory==b.directory &&
+                            a.size==b.size && a.attributes==b.attributes &&
+                            a.dos_time==b.dos_time && a.inline_data==b.inline_data &&
+                            a.extents.size()==b.extents.size() &&
+                            std::equal(a.extents.begin(),a.extents.end(),
+                                b.extents.begin(),[](const Extent& x,const Extent& y) {
+                                    return x.offset==y.offset && x.length==y.length &&
+                                           x.sparse==y.sparse;
+                                });
+                    }),"staged RRIP namespace differs from original");
+        };
+        image.file.close();
+        edit_udf(path,changes,progress,true,validate,immutable,nullptr,partitioned);
+        return;
     }
     const bool shared=std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
         return optical_paths.count(upper(edit_path(change.path)))!=0;
     });
-    const auto optical=index_iso_tree(*image.root);
     // A fully mirrored namespace must never silently downgrade a new
     // file to a UDF-private entry when the optical planner refuses it.
     // Check the namespace shape independently of mapping validity;
