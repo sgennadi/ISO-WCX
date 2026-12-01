@@ -1445,3 +1445,16 @@ and the final validator proves the shared physical mappings unchanged.
 Tests cover embedded and external private reclamation, independent
 creation, exact accounting, cancellation and refusal of ambiguous
 paths across both allocator kinds and the existing optical envelopes.
+
+### Empty private directory reclamation during RRIP replacement
+
+The same in-place mixed profile permits explicit deletion of an
+already empty independent UDF directory. The original directory
+must have no descendants, including case-insensitive aliases, and
+no requested child mutation may be present in the batch. The strict
+UDF planner validates and reclaims the directory's own allocation;
+the shared file keeps its physical extent and every optical directory
+record is preserved. Regression coverage includes exact free-block
+accounting, cancellation, nonempty directory and pending-child
+rejection, and preservation of unrelated private files. Shared
+optical directory deletion is not enabled by this extension.

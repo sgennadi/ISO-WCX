@@ -3581,14 +3581,39 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (added_out/'PRIVATE'/'NEW.BIN').read_bytes()==b'NEW'
             assert (added_out/'PRIVATE'/'EMPTY').is_dir()
 
-            # Ambiguous root creation, nonexistent parents and private
-            # directory removal do not enter this limited mixed route.
+            # Empty private directories may be reclaimed in the same
+            # transaction, but a nonempty subtree or a pending child
+            # addition must not be implicitly removed.
             for private_args in (['add','NEW.BIN',rr_private_source],
                                  ['add','MISSING/NEW.BIN',rr_private_source],
-                                 ['delete','PRIVATE']):
+                                 ['delete','PRIVATE'],
+                                 ['delete','PRIVATE/EMPTY',
+                                  'add','PRIVATE/EMPTY/NEW.BIN',rr_private_source]):
                 run(editor,bridge_image,'batch','add','rr-spare',
                     rr_shared_source,*private_args,success=False)
                 assert bridge_image.read_bytes()==mixed_added
+            rr_shared_source.write_bytes(b'D'*B)
+            remove_dir_args=['delete','PRIVATE/EMPTY','add','rr-spare',rr_shared_source]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *remove_dir_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==mixed_added
+            run(editor,bridge_image,'batch',*remove_dir_args)
+            mixed_removed_dir=bridge_image.read_bytes()
+            assert len(mixed_removed_dir)==len(mixed_added)
+            assert mixed_removed_dir[:256*B]==mixed_added[:256*B]
+            assert mixed_removed_dir[560*B:561*B]==b'D'*B
+            assert mixed_removed_dir[563*B:564*B]==mixed_added[563*B:564*B]
+            if rr_kind!='rr-only':
+                assert mixed_removed_dir[564*B:565*B]==mixed_added[564*B:565*B]
+            assert mixed_removed_dir[575*B:]==mixed_added[575*B:]
+            assert struct.unpack_from('<I',mixed_removed_dir,lvid+80)[0]==free_before-1
+            removed_dir_out=root/f'rr-private-rmdir-{rr_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',removed_dir_out)
+            assert (removed_dir_out/'rr-spare').read_bytes()==b'D'*B
+            assert (removed_dir_out/'PRIVATE'/'NEW.BIN').read_bytes()==b'NEW'
+            assert not (removed_dir_out/'PRIVATE'/'EMPTY').exists()
+            rr_shared_source.write_bytes(b'Q'*B)
             bridge_image.write_bytes(replaced_rr)
 
             if rr_kind!='rr-only':

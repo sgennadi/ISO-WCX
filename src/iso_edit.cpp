@@ -5449,10 +5449,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // extent to one file. Exact-length edits preserve all
             // optical records. Resize edits keep all original payload
             // bytes and patch only the two both-endian record fields.
-            // Independent replacements, regular-file deletions and
-            // additions beneath established private directories can use
-            // the ordinary Sparable allocator while shared files stay
-            // in place. They never acquire an optical write exemption.
+            // Independent replacements, regular-file and empty-directory
+            // deletions, and additions beneath established private
+            // directories can use the ordinary Sparable allocator while
+            // shared files stay in place. No private target acquires an
+            // optical write exemption.
             for(const auto& change:changes) {
                 edit_tick(progress);
                 const auto key=edit_path(change.path);
@@ -5482,13 +5483,30 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                  }),"mixed RRIP addition has no independent UDF parent");
                         continue;
                     }
-                    need(!change.directory && !found->directory &&
-                         found->direct_source.empty() &&
-                         (change.remove ||
-                          (std::filesystem::is_regular_file(
-                              std::filesystem::symlink_status(change.source)) &&
-                           std::filesystem::file_size(change.source)<=image.size)),
-                         "mixed RRIP edit requires bounded private regular files");
+                    need(found->direct_source.empty(),
+                         "mixed RRIP private target uses an unsupported source");
+                    if(found->directory) {
+                        // Authorize only an already empty independent
+                        // directory. Do not implicitly expand a subtree
+                        // or create children below a pending deletion.
+                        const auto prefix=upper(key)+"/";
+                        need(change.remove &&
+                             std::none_of(udf.items().begin(),udf.items().end(),
+                                 [&](const Item& item) {
+                                     return upper(item.path).starts_with(prefix);
+                                 }) &&
+                             std::none_of(changes.begin(),changes.end(),
+                                 [&](const ArchiveChange& other) {
+                                     return upper(edit_path(other.path)).starts_with(prefix);
+                                 }),"mixed RRIP private directory must be empty and have no pending child edits");
+                    } else {
+                        need(!change.directory &&
+                             (change.remove ||
+                              (std::filesystem::is_regular_file(
+                                  std::filesystem::symlink_status(change.source)) &&
+                               std::filesystem::file_size(change.source)<=image.size)),
+                             "mixed RRIP edit requires bounded private regular files");
+                    }
                     // Validate against the FULL original optical protection,
                     // before any selected shared payload is made writable.
                     for(const auto& extent:found->extents)
