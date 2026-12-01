@@ -1475,3 +1475,17 @@ the new physical mapping, and the byte-exact protected envelope.
 No new directory or split-namespace root authoring is enabled.
 Fixtures cover primary-only and Joliet roots, MBR/GPT, both allocators,
 cancellation and allocation refusal.
+
+### Shared RRIP root batch authoring
+
+The one-sector-per-view root profile accepts multiple new nonempty
+regular files in a single transaction. Names and literal optical aliases
+are reserved case-insensitively across the whole batch. Aggregate record
+capacity is checked before staging. The original records and new records
+are sorted by each view's literal identifier, retaining the two original
+dot records. Independent final validation checks every new contiguous
+mapping, rejects overlap with original optical data or another new
+payload, and proves exact namespace coverage in all optical views.
+Tests exercise reverse input order, allocation counts, duplicate names,
+aggregate capacity refusal and cancellation. Nested shared directories
+and root sectors needing expansion remain outside this profile.

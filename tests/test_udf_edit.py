@@ -3757,6 +3757,46 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             run(inspector,bridge_image,'--extract',added_out)
             assert (added_out/'NEW.BIN').read_bytes()==root_payload
             assert (added_out/'rr-spare').read_bytes()==b'I'*B
+
+            # One transaction creates multiple shared records. Input
+            # order is intentionally opposite to identifier order.
+            first=root/'rr-root-first.bin'
+            second=root/'rr-root-second.bin'
+            first.write_bytes(b'A'*31)
+            second.write_bytes(b'Z'*(B+23))
+            batch_args=['add','ZZ.BIN',second,'add','AA.BIN',first]
+            bridge_image.write_bytes(rr_root)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *batch_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_root
+            run(editor,bridge_image,'batch',*batch_args)
+            batch_added=bridge_image.read_bytes()
+            assert len(batch_added)==len(rr_root)
+            assert read_image(bridge_image)=={
+                'AA.BIN':first.read_bytes(),'SPARE.BIN':b'I'*B,'ZZ.BIN':second.read_bytes()}
+            assert struct.unpack_from('<I',batch_added,lvid+80)[0]==len(initial_root)-5
+            assert batch_added[560*B:562*B]==rr_root[560*B:562*B]
+            assert batch_added[563*B:564*B]==rr_root[563*B:564*B]
+            assert batch_added[575*B:]==rr_root[575*B:]
+            batch_out=root/f'rr-root-batch-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',batch_out)
+            assert (batch_out/'AA.BIN').read_bytes()==first.read_bytes()
+            assert (batch_out/'ZZ.BIN').read_bytes()==second.read_bytes()
+            assert (batch_out/'rr-spare').read_bytes()==b'I'*B
+
+            # Reject folded duplicates and excessive aggregate record
+            # capacity before publishing any child. Each small source
+            # would fit on its own, but their full record set cannot.
+            bridge_image.write_bytes(rr_root)
+            run(editor,bridge_image,'batch','add','SAME.BIN',first,
+                'add','same.bin',second,success=False)
+            assert bridge_image.read_bytes()==rr_root
+            too_many=[]
+            for i in range(30):
+                too_many+=['add',f'LONG_{i:02d}_ROOT_FILE.BIN',first]
+            run(editor,bridge_image,'batch',*too_many,success=False)
+            assert bridge_image.read_bytes()==rr_root
             # The allocator must refuse an otherwise valid full image.
             exhausted=bytearray(rr_root)
             set_free(exhausted,[(18,1)])

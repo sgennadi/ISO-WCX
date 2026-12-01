@@ -5402,9 +5402,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         };
         need(!fragmented_payload && !rr_snapshots.empty(),
              "RRIP Sparable Bridge requires bounded optical snapshots");
-        // Begin shared RRIP authoring with a single new root file in
-        // a completely mirrored, flat namespace. Do not infer sharing
-        // from an absent path on an otherwise split bridge.
+        // Shared RRIP root authoring: a bounded batch of new files
+        // in a completely mirrored flat namespace. Do not infer sharing
+        // from absent paths on an otherwise split bridge.
         const auto synthetic_boot=[&](const Item& item) {
             const auto key=upper(item.path);
             return !image.boot_descriptor_lbas.empty() &&
@@ -5422,10 +5422,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                    a.extents.front().length==a.size &&
                    b.extents.front().length==b.size;
         };
-        const bool root_add=changes.size()==1 && !changes.front().remove &&
-            !changes.front().directory &&
-            edit_path(changes.front().path).find('/')==std::string::npos &&
-            !conflicts(upper(edit_path(changes.front().path))) &&
+        const bool root_add=!changes.empty() &&
+            std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
+                const auto key=edit_path(change.path);
+                return !change.remove && !change.directory &&
+                       key.find('/')==std::string::npos && !conflicts(upper(key)) &&
+                       std::none_of(udf.items().begin(),udf.items().end(),
+                           [&](const Item& item){return upper(item.path)==upper(key);});
+            }) &&
             !udf.items().empty() && udf.items().size()==optical.size() &&
             std::all_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
                 return !item.directory &&
@@ -5433,13 +5437,13 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                 rr_snapshots.front().view.items.end(),[&](const Item& rr) {
                         return !rr.directory && rr.path==item.path;
                     });
-            }) &&
-            std::none_of(udf.items().begin(),udf.items().end(),[&](const Item& item) {
-                return upper(item.path)==upper(edit_path(changes.front().path));
             });
         if(root_add) {
-            need(!image.rr_bridge_has_hardlinks &&
-                 (!image.joliet || image.rr_bridge_joliet_root),
+            need(changes.size()<=block/34 && image.root->size==block &&
+                 udf.items().size()<=block/34 &&
+                 !image.rr_bridge_has_hardlinks &&
+                 (!image.joliet || (image.rr_bridge_joliet_root &&
+                                    image.rr_bridge_joliet_root->size==block)),
                  "RRIP root addition requires independent bounded optical trees");
             // Prove each literal view and the RRIP view have a bijective
             // physical mapping to the original UDF files.
@@ -5461,35 +5465,58 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 need(seen.size()==udf.items().size(),
                      "RRIP root addition has an incomplete optical namespace");
             }
-            const auto& change=changes.front();
-            const auto key=edit_path(change.path);
-            need(upper(key)!="BOOT.IMAGES" &&
-                 std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
-                 "RRIP root addition requires an ordinary regular file");
-            const auto length=std::filesystem::file_size(change.source);
-            need(length && length<=0xffffffffull && length<=image.size,
-                 "RRIP root addition requires a nonempty single-record payload");
-            Node addition;
-            addition.logical=key;
-            addition.size=length;
-            addition.record.resize(34,0);
-            addition.record[18]=126;addition.record[19]=1;addition.record[20]=1;
-            const Bytes empty_rr;
+            struct RootAddition {
+                Node node;
+                std::array<Bytes,2> ids;
+            };
+            std::map<std::string,RootAddition> additions;
+            std::map<std::string,std::string> reserved_names;
             struct RootPatch {
                 std::uint64_t at;
                 unsigned view;
-                Bytes id,original;
+                Bytes original;
                 std::vector<Bytes> records;
-                std::size_t insertion;
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
             plan.type1_fixed_shared_add=true;
             plan.type1_fixed_partitioned=partitioned;
-            plan.shared_additions.insert(key);
-            auto make_record=[&](const RootPatch& patch) {
-                return record(addition,patch.id,patch.view,nullptr,nullptr,false,
-                              patch.view?nullptr:&empty_rr);
+            for(const auto& change:changes) {
+                edit_tick(progress);
+                const auto key=edit_path(change.path);
+                need(!key.empty() && key.back()!='.' && upper(key)!="BOOT.IMAGES" &&
+                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
+                     "RRIP root addition requires an ordinary regular file");
+                const auto length=std::filesystem::file_size(change.source);
+                need(length && length<=0xffffffffull && length<=image.size,
+                     "RRIP root addition requires a nonempty single-record payload");
+                RootAddition addition;
+                addition.node.logical=key;
+                addition.node.size=length;
+                addition.node.record.resize(34,0);
+                addition.node.record[18]=126;
+                addition.node.record[19]=1;
+                addition.node.record[20]=1;
+                const auto reserve=[&](const std::string& name) {
+                    const auto folded=upper(name);
+                    need(!conflicts(folded),"RRIP root name collides with an original optical name");
+                    const auto [at,inserted]=reserved_names.emplace(folded,key);
+                    need(inserted || at->second==key,
+                         "RRIP root addition has colliding names or optical aliases");
+                };
+                reserve(key);
+                for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
+                    addition.ids[view]=identifier(key,view!=0,false);
+                    reserve(decode(addition.ids[view],view!=0,false));
+                }
+                need(plan.shared_additions.insert(key).second &&
+                     additions.emplace(key,std::move(addition)).second,
+                     "duplicate RRIP root addition");
+            }
+            const Bytes empty_rr;
+            auto make_record=[&](const RootAddition& addition,unsigned view) {
+                return record(addition.node,addition.ids[view],view,nullptr,nullptr,false,
+                              view?nullptr:&empty_rr);
             };
             auto plan_root=[&](const Node& root,unsigned view) {
                 need(root.directory && root.size==block &&
@@ -5497,11 +5524,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      std::none_of(root.children.begin(),root.children.end(),
                          [](const auto& child){return child->directory;}),
                      "RRIP root addition needs one flat directory sector per view");
-                RootPatch patch{std::uint64_t(root.lba)*block,view,
-                                identifier(key,view!=0,false),{},{},0};
-                const auto alias=decode(patch.id,view!=0,false);
-                need(!conflicts(upper(alias)),
-                     "RRIP root addition identifier collides with an original name");
+                RootPatch patch{std::uint64_t(root.lba)*block,view,{},{}};
                 for(const auto& old:roots)
                     need(!intersect(patch.at,block,old.at,block),
                          "RRIP root sectors have ambiguous ownership");
@@ -5533,19 +5556,21 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      std::all_of(patch.original.begin()+static_cast<std::ptrdiff_t>(pos),
                                  patch.original.end(),[](auto c){return c==0;}),
                      "RRIP root directory has unsupported records or padding");
-                patch.insertion=patch.records.size();
                 for(std::size_t i=2;i<patch.records.size();++i) {
                     const auto id=directory_identifier(patch.records[i]);
                     need(patch.records[i]==root.children[i-2]->record &&
                          (i==2 || iso_identifier_less(
-                              directory_identifier(patch.records[i-1]),id)) &&
-                         id!=patch.id,
+                              directory_identifier(patch.records[i-1]),id)),
                          "RRIP root directory identifiers are unsorted or ambiguous");
-                    if(patch.insertion==patch.records.size() &&
-                       iso_identifier_less(patch.id,id))patch.insertion=i;
                 }
-                need(make_record(patch).size()<=block-pos,
-                     "RRIP root addition has no existing directory record capacity");
+                auto available=block-pos;
+                for(const auto& [key,addition]:additions) {
+                    (void)key;
+                    const auto bytes=make_record(addition,view).size();
+                    need(bytes<=available,
+                         "RRIP root batch exceeds existing directory record capacity");
+                    available-=bytes;
+                }
                 plan.metadata_writes.emplace_back(patch.at,block);
                 roots.push_back(std::move(patch));
             };
@@ -5560,38 +5585,61 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 protect_iso_udf_stage(path,staged,image,progress);
                 original_guard.verify(path,staged,progress);
                 const Disc final_udf(staged);
-                const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
-                    [&](const Item& item){return item.path==key;});
                 need(final_udf.format()=="UDF" && final_udf.udf_has_sparable_partition() &&
-                     added!=final_udf.items().end() && !added->directory &&
-                     added->size==length && added->inline_data.empty() &&
-                     added->direct_source.empty() && !added->extents.empty(),
-                     "RRIP root addition lacks staged UDF data");
-                const auto start=added->extents.front().offset;
+                     final_udf.items().size()==udf.items().size()+additions.size(),
+                     "RRIP root batch changed the staged UDF namespace unexpectedly");
                 const auto limit=std::uint64_t(image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks)*block;
-                need(start>=257ull*block && start%block==0 &&
-                     start<=limit && length<=limit-start &&
-                     (length+block-1)/block*block<=limit-start,
-                     "RRIP root addition exceeds optical volume bounds");
-                auto next=start;
-                for(const auto& extent:added->extents) {
-                    need(!extent.sparse && extent.offset==next && extent.length &&
-                         next-start<=length && extent.length<=length-(next-start),
-                         "RRIP root addition needs contiguous physical data");
-                    next+=extent.length;
+                EditProtectedRanges new_payloads;
+                for(auto& [key,addition]:additions) {
+                    edit_tick(progress);
+                    const auto length=addition.node.size;
+                    const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
+                        [&](const Item& item){return item.path==key;});
+                    need(added!=final_udf.items().end() && !added->directory &&
+                         added->size==length && added->inline_data.empty() &&
+                         added->direct_source.empty() && !added->extents.empty(),
+                         "RRIP root addition lacks staged UDF data");
+                    const auto start=added->extents.front().offset;
+                    const auto rounded=(length+block-1)/block*block;
+                    need(start>=257ull*block && start%block==0 &&
+                         start<=limit && rounded<=limit-start,
+                         "RRIP root addition exceeds optical volume bounds");
+                    auto next=start;
+                    for(const auto& extent:added->extents) {
+                        need(!extent.sparse && extent.offset==next && extent.length &&
+                             next-start<=length && extent.length<=length-(next-start),
+                             "RRIP root addition needs contiguous physical data");
+                        next+=extent.length;
+                    }
+                    need(next-start==length,"RRIP root addition payload length differs");
+                    for(const auto& [at,bytes]:immutable)
+                        need(!intersect(start,rounded,at,bytes),
+                             "RRIP root addition intersects original optical data");
+                    for(const auto& [at,bytes]:new_payloads)
+                        need(!intersect(start,rounded,at,bytes),
+                             "RRIP root batch payloads overlap");
+                    new_payloads.emplace_back(start,rounded);
+                    addition.node.lba=static_cast<std::uint32_t>(start/block);
                 }
-                need(next-start==length,"RRIP root addition payload length differs");
-                addition.lba=static_cast<std::uint32_t>(start/block);
                 std::map<std::uint64_t,Bytes> expected_sectors;
                 std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
                 need(bool(out),"cannot open staged RRIP root directory");
                 for(const auto& patch:roots) {
                     edit_tick(progress);
                     auto records=patch.records;
-                    records.insert(records.begin()+static_cast<std::ptrdiff_t>(patch.insertion),
-                                   make_record(patch));
+                    for(const auto& [key,addition]:additions) {
+                        (void)key;
+                        records.push_back(make_record(addition,patch.view));
+                    }
+                    std::sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
+                        return iso_identifier_less(directory_identifier(a),directory_identifier(b));
+                    });
+                    for(std::size_t i=3;i<records.size();++i)
+                        need(iso_identifier_less(directory_identifier(records[i-1]),
+                                                 directory_identifier(records[i])),
+                             "RRIP root batch produced duplicate identifiers");
                     Bytes sector;
                     for(const auto& r:records)sector.insert(sector.end(),r.begin(),r.end());
                     need(sector.size()<=block,"RRIP root record exceeds planned capacity");
@@ -5640,7 +5688,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     const auto actual=inspect_iso_namespace(staged,snapshot.primary,
                                                             snapshot.ignore_rr);
                     need(actual.format==snapshot.view.format &&
-                         actual.items.size()==snapshot.view.items.size()+1,
+                         actual.items.size()==snapshot.view.items.size()+additions.size(),
                          "RRIP root addition changed original namespace coverage");
                     std::map<std::string,const Item*> by_name;
                     for(const auto& item:actual.items)
@@ -5661,16 +5709,22 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                  }),"RRIP root addition altered an original optical item");
                         by_name.erase(found);
                     }
-                    const auto name=snapshot.view.format=="Rock Ridge"?key:
-                        decode(roots[snapshot.primary?0:1].id,!snapshot.primary,false);
-                    const auto found=by_name.find(name);
-                    need(by_name.size()==1 && found!=by_name.end() &&
-                         !found->second->directory && found->second->size==length &&
-                         found->second->extents.size()==1 &&
-                         !found->second->extents.front().sparse &&
-                         found->second->extents.front().offset==start &&
-                         found->second->extents.front().length==length,
-                         "RRIP root addition has incorrect new optical mapping");
+                    for(const auto& [key,addition]:additions) {
+                        const auto name=snapshot.view.format=="Rock Ridge"?key:
+                            decode(addition.ids[snapshot.primary?0:1],!snapshot.primary,false);
+                        const auto found=by_name.find(name);
+                        const auto length=addition.node.size;
+                        const auto start=std::uint64_t(addition.node.lba)*block;
+                        need(found!=by_name.end() &&
+                             !found->second->directory && found->second->size==length &&
+                             found->second->extents.size()==1 &&
+                             !found->second->extents.front().sparse &&
+                             found->second->extents.front().offset==start &&
+                             found->second->extents.front().length==length,
+                             "RRIP root addition has incorrect new optical mapping");
+                        by_name.erase(found);
+                    }
+                    need(by_name.empty(),"RRIP root batch produced an unexpected optical path");
                 }
             };
             image.file.close();
