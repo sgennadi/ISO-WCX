@@ -3465,8 +3465,23 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 run(editor,bridge_image,'add','rr-spare',replacement,success=False)
                 assert bridge_image.read_bytes()==replaced_rr
             replacement.write_bytes(equal_source)
-            run(editor,bridge_image,'delete','rr-spare',success=False)
-            assert bridge_image.read_bytes()==replaced_rr
+            if rr_kind!='rr-only':
+                # The supplementary directory is inside an active spare.
+                run(editor,bridge_image,'delete','rr-spare',success=False)
+                assert bridge_image.read_bytes()==replaced_rr
+            else:
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           'delete','rr-spare',success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==replaced_rr
+                run(editor,bridge_image,'delete','rr-spare')
+                removed_rr=bridge_image.read_bytes()
+                assert len(removed_rr)==len(replaced_rr)
+                assert read_image(bridge_image)=={'ORDINARY.BIN':b'O'*B}
+                assert removed_rr[560*B:561*B]==equal_source
+                assert removed_rr[561*B:562*B]==bytes(B)
+                assert removed_rr[563*B:564*B]==replaced_rr[563*B:564*B]
+                assert struct.unpack_from('<I',removed_rr,lvid+80)[0]==len(initial_equal)+2
             if rr_kind=='rr-only':
                 alias=bytearray(rr_equal)
                 pos=20*B+len(original_root)
@@ -3604,6 +3619,38 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             bridge_image.write_bytes(alias)
             run(editor,bridge_image,'add','rr-spare',replacement,success=False)
             assert bridge_image.read_bytes()==alias
+
+            # Both literal directory sectors are independently
+            # compacted. The old mapped payload and orphan CE bytes
+            # remain untouched; the UDF FE and logical allocation
+            # are released in the same transaction.
+            bridge_image.write_bytes(rr_resize)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'delete','rr-spare',success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==rr_resize
+            run(editor,bridge_image,'delete','rr-spare')
+            removed=bridge_image.read_bytes()
+            assert len(removed)==len(rr_resize)
+            assert read_image(bridge_image)=={'ORDINARY.BIN':b'O'*B}
+            def expected_compaction(raw,at,record_size):
+                start=at//B*B
+                offset=at-start
+                sector=raw[start:start+B]
+                return sector[:offset]+sector[offset+record_size:]+bytes(record_size)
+            assert removed[20*B:21*B]==expected_compaction(rr_resize,primary_at,len(rr_record))
+            assert removed[341*B:342*B]==expected_compaction(rr_resize,joliet_at,len(jtarget))
+            assert removed[560*B:561*B]==rr_resize[560*B:561*B]
+            assert removed[561*B:562*B]==bytes(B)
+            assert removed[563*B:564*B]==rr_resize[563*B:564*B]
+            assert removed[:16*B]==rr_resize[:16*B]
+            assert removed[24*B:27*B]==rr_resize[24*B:27*B]
+            assert removed[575*B:]==rr_resize[575*B:]
+            assert struct.unpack_from('<I',removed,lvid+80)[0]==len(initial_dual)+2
+            out=root/f'sparable-rrip-dual-deleted-{rr_resize_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',out)
+            assert not (out/'rr-spare').exists()
+            assert (out/'hello').read_bytes()==b'world'
 
         replacement.write_bytes(payload_bytes)
 

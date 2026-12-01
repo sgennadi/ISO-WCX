@@ -1381,3 +1381,21 @@ Tests cover ordinary primary and Joliet record sectors, different names,
 independent supplementary payloads, mapped supplementary record refusal,
 ambiguous aliases, free counts and rollback on plain and MBR/GPT images.
 No shared RRIP creation, deletion or multi-extent authoring is enabled.
+
+
+### Shared RRIP regular-file deletion
+
+A delete-only request may unlink existing regular files with one exact
+external UDF allocation and one matching record in each optical view.
+The original primary and supplementary directory sectors must have
+unique directory ownership, valid record boundaries and zero padding.
+Each sector is compacted locally, with independent exact-byte readback;
+no parent directory, path-table or volume geometry changes. Unrelated
+RRIP records, CE bytes, old shared payload and all partition/boot data
+stay protected. The strict UDF allocator releases the old FE and data
+allocation and revalidates the final image. Optical snapshots must lose
+exactly the selected paths and preserve all other entries. RRIP hardlinks,
+shared directory deletion, mixed mutations and optical sectors inside
+sparing resources are refused. Tests cover single-view and RRIP/Joliet
+plain, MBR and GPT deletion, rollback, exact compaction, allocation counts
+and mapped supplementary record refusal.

@@ -240,6 +240,7 @@ public:
     // A read-only RRIP envelope proof for independent UDF mutations.
     // Does not authorize rebuilding any optical directory record.
     bool rr_bridge_preservable=true;
+    bool rr_bridge_has_hardlinks=false;
     bool rr_rebuild=false;
     // Opt-in strict RRIP remaster; the legacy byte-only patcher still
     // accepts independently named or unmatched Joliet namespaces.
@@ -875,6 +876,8 @@ public:
                             const auto kind=le(area,p+4)&0170000u;
                             if(kind && kind!=0100000u && kind!=0040000u)
                                 rr_bridge_preservable=false;
+                            if(kind!=0040000u && le(area,p+12)>1)
+                                rr_bridge_has_hardlinks=true;
                         }
                     }
                 }
@@ -5403,6 +5406,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
         EditProtectedRanges writable_payloads;
         CoordinatedIsoUpdate rr_plan;
+        SharedIsoDeleteSectors rr_delete_sectors;
         IsoNodeIndex rr_targets;
         IsoNodeIndex rr_joliet_targets;
         const auto joliet_index=image.rr_bridge_joliet_root?
@@ -5421,9 +5425,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return item!=udf.items().end() &&
                        std::filesystem::file_size(c.source)!=item->size;
             });
-        need(!resize_shared || !image.joliet || image.rr_bridge_joliet_root,
-             "shared RRIP resize lacks a validated supplementary tree");
-        if(resize_shared) {
+        const bool delete_shared=shared_payload &&
+            std::any_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
+                return c.remove;
+            });
+        need(!delete_shared ||
+             (!image.rr_bridge_has_hardlinks &&
+              std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
+                  return c.remove && !c.directory;
+              })),
+             "shared RRIP deletion requires regular-file-only targets without hardlinks");
+        const bool coordinated_shared=resize_shared || delete_shared;
+        need(!coordinated_shared || !image.joliet || image.rr_bridge_joliet_root,
+             "shared RRIP edit lacks a validated supplementary tree");
+        if(coordinated_shared) {
             rr_plan.type1_fixed_shared_existing=true;
             rr_plan.type1_fixed_partitioned=partitioned;
         }
@@ -5438,17 +5453,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 const auto key=edit_path(change.path);
                 const auto found=std::find_if(udf.items().begin(),udf.items().end(),
                     [&](const Item& item){return item.path==key;});
-                need(!change.remove && !change.directory && found!=udf.items().end() &&
+                need(!change.directory && found!=udf.items().end() &&
                      !found->directory && found->size && found->inline_data.empty() &&
                      found->direct_source.empty() && found->extents.size()==1 &&
                      !found->extents.front().sparse &&
                      found->extents.front().length==found->size &&
-                     std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
+                     (change.remove ||
+                      std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source))),
                      "shared RRIP edit requires an existing external UDF file");
-                const auto new_size=std::filesystem::file_size(change.source);
-                need(new_size>0 && new_size<=0xffffffffull &&
-                     (resize_shared || new_size==found->size),
-                     "shared RRIP replacement exceeds permitted single-record size");
+                if(!change.remove) {
+                    const auto new_size=std::filesystem::file_size(change.source);
+                    need(new_size>0 && new_size<=0xffffffffull &&
+                         (resize_shared || new_size==found->size),
+                         "shared RRIP replacement exceeds permitted single-record size");
+                }
                 const auto at=found->extents.front().offset;
                 const auto bytes=found->size;
                 need(at%block==0 && at>=257ull*block && at<=image.size &&
@@ -5478,7 +5496,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 need(raw_matches==1 && raw_target,
                      "shared RRIP payload has ambiguous primary allocation");
-                if(resize_shared) {
+                if(coordinated_shared) {
                     // The independent sector-rounded checks above and
                     // below cover both raw trees, including directories.
                     // Do not use paired Joliet fields on an unpaired hybrid.
@@ -5493,11 +5511,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         both(expected,10,static_cast<std::uint32_t>(target.size));
                         need(expected==target.record,
                              "shared RRIP record byte orders disagree");
-                        rr_plan.metadata_writes.emplace_back(target.record_at+2,16);
+                        if(delete_shared)
+                            plan_shared_iso_delete(image,target,false,rr_delete_sectors);
+                        else rr_plan.metadata_writes.emplace_back(target.record_at+2,16);
                     };
                     need(rr_targets.emplace(key,raw_target).second &&
-                         rr_plan.shared_replacements.insert(key).second,
-                         "duplicate shared RRIP resize target");
+                         (delete_shared?rr_plan.shared_deletions:rr_plan.shared_replacements)
+                             .insert(key).second,
+                         "duplicate shared RRIP edit target");
                     add_record(*raw_target);
                     if(image.joliet) {
                         const Node* supplementary_target=nullptr;
@@ -5546,13 +5567,43 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // Remove only the exact, already proven file ranges. If an
             // unrelated protected interval overlaps any remaining part
             // of a sector, strict UDF allocation validation still fails.
-            if(!resize_shared)
+            if(!coordinated_shared)
                 immutable.erase(std::remove_if(immutable.begin(),immutable.end(),
                     [&](const auto& range) {
                         return std::find(writable_payloads.begin(),writable_payloads.end(),range)
                             !=writable_payloads.end();
                     }),immutable.end());
             else {
+                // Compaction is confined to the original sector. A
+                // sector shared by multiple raw directories cannot be
+                // assigned to one namespace, even if both are readable.
+                for(const auto& [at,patch]:rr_delete_sectors) {
+                    unsigned owners=0;
+                    const auto count_directory=[&](const Node& node) {
+                        if(node.directory)each_extent(node,[&](auto start,auto bytes) {
+                            if(intersect(at,patch.original.size(),start,bytes)) {
+                                need(start<=at && at-start<=bytes &&
+                                     patch.original.size()<=bytes-(at-start),
+                                     "RRIP deletion sector straddles a directory");
+                                ++owners;
+                            }
+                        });
+                    };
+                    count_directory(*image.root);
+                    for(const auto& [name,node]:optical) {
+                        (void)name;
+                        count_directory(*node);
+                    }
+                    if(image.rr_bridge_joliet_root) {
+                        count_directory(*image.rr_bridge_joliet_root);
+                        for(const auto& [name,node]:joliet_index) {
+                            (void)name;
+                            count_directory(*node);
+                        }
+                    }
+                    need(owners==1,"RRIP deletion sector has ambiguous directory ownership");
+                    rr_plan.metadata_writes.emplace_back(at,patch.original.size());
+                }
                 std::sort(rr_plan.metadata_writes.begin(),rr_plan.metadata_writes.end());
                 std::uint64_t end=0;
                 for(const auto& [at,length]:rr_plan.metadata_writes) {
@@ -5594,13 +5645,13 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             need(std::filesystem::file_size(staged)==image.size,
                  "RRIP Sparable Bridge cannot resize the image");
             protect_iso_udf_stage(path,staged,image,progress,nullptr,nullptr,
-                                  shared_payload && !resize_shared?&writable_payloads:nullptr);
+                                  shared_payload && !coordinated_shared?&writable_payloads:nullptr);
             guard.verify(path,staged,progress);
             // Map original physical extent to the newly recorded
             // contiguous extent. The UDF coordinator validates the
             // source payload and allocation before this callback.
             std::map<std::pair<std::uint64_t,std::uint64_t>,Extent> relocated;
-            if(resize_shared) {
+            if(coordinated_shared) {
                 const Disc final_udf(staged);
                 need(final_udf.format()=="UDF" && final_udf.udf_has_sparable_partition(),
                      "resized RRIP stage lost its Sparable namespace");
@@ -5632,6 +5683,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 for(const auto& [key,node]:rr_targets) {
                     const auto found=std::find_if(final_udf.items().begin(),final_udf.items().end(),
                         [&](const Item& item){return item.path==key && !item.directory;});
+                    if(delete_shared) {
+                        need(found==final_udf.items().end(),
+                             "deleted shared RRIP file remains in UDF");
+                        continue;
+                    }
                     need(found!=final_udf.items().end() && found->size &&
                          found->size<=0xffffffffull && found->inline_data.empty() &&
                          !found->extents.empty(),"resized shared RRIP file is absent");
@@ -5656,10 +5712,36 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     patch_record(*node,data);
                     if(image.joliet)patch_record(*rr_joliet_targets.at(key),data);
                 }
+                std::map<std::uint64_t,Bytes> expected_sectors;
+                for(const auto& [sector,patch]:rr_delete_sectors) {
+                    edit_tick(progress);
+                    auto data=patch.original;
+                    auto removed=patch.removed;
+                    std::sort(removed.rbegin(),removed.rend());
+                    for(const auto& [at,bytes]:removed) {
+                        need(at<=data.size() && bytes<=data.size()-at,
+                             "RRIP deletion compaction exceeds sector");
+                        data.erase(data.begin()+static_cast<std::ptrdiff_t>(at),
+                                   data.begin()+static_cast<std::ptrdiff_t>(at+bytes));
+                    }
+                    data.resize(patch.original.size(),0);
+                    Bytes old(patch.original.size());
+                    out.clear();out.seekg(static_cast<std::streamoff>(sector));
+                    out.read(reinterpret_cast<char*>(old.data()),
+                             static_cast<std::streamsize>(old.size()));
+                    need(bool(out) && old==patch.original,
+                         "RRIP directory sector changed before compaction");
+                    out.clear();out.seekp(static_cast<std::streamoff>(sector));
+                    write(out,data);
+                    expected_sectors.emplace(sector,std::move(data));
+                }
                 out.flush();
                 need(bool(out),"cannot flush staged RRIP record fields");
                 out.close();
-                const Image checked(staged,true);
+                Image checked(staged,true);
+                for(const auto& [at,bytes]:expected_sectors)
+                    need(checked.read(at,bytes.size())==bytes,
+                         "RRIP compacted sector differs from deletion plan");
                 need(checked.udf_bridge && checked.descriptors==image.descriptors &&
                      checked.iso_system_use && checked.rr_bridge_preservable &&
                      checked.boot_regions==image.boot_regions &&
@@ -5669,8 +5751,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      "resized RRIP stage changed optical envelope");
                 verify_fixed_partition_envelope(path,staged,image,checked,progress);
                 // Verify every protected byte after the callback,
-                // excluding precisely the planned 16-byte fields.
-                // This includes the old shared payload and CE records.
+                // excluding precisely the planned record fields or
+                // independently verified compacted sectors. Old shared
+                // payload and all CE continuations remain immutable.
                 OpticalEditGuard post_guard(image.size);
                 for(const auto& [at,length]:immutable) {
                     auto pos=at;
@@ -5690,10 +5773,22 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 edit_tick(progress);
                 const auto actual=inspect_iso_namespace(staged,snapshot.primary,
                                                         snapshot.ignore_rr);
+                auto expected_items=snapshot.view.items;
+                if(delete_shared) {
+                    expected_items.erase(std::remove_if(expected_items.begin(),expected_items.end(),
+                        [&](const Item& item) {
+                            return !item.directory && item.extents.size()==1 &&
+                                std::find(writable_payloads.begin(),writable_payloads.end(),
+                                    std::pair{item.extents.front().offset,item.size})!=
+                                        writable_payloads.end();
+                        }),expected_items.end());
+                    need(snapshot.view.items.size()-expected_items.size()==rr_targets.size(),
+                         "RRIP deletion snapshot has ambiguous target coverage");
+                }
                 need(actual.format==snapshot.view.format &&
-                     actual.items.size()==snapshot.view.items.size() &&
+                     actual.items.size()==expected_items.size() &&
                      std::equal(actual.items.begin(),actual.items.end(),
-                        snapshot.view.items.begin(),[&](const Item& a,const Item& b) {
+                        expected_items.begin(),[&](const Item& a,const Item& b) {
                         if(a.path!=b.path || a.directory!=b.directory ||
                            a.attributes!=b.attributes || a.dos_time!=b.dos_time ||
                            a.inline_data!=b.inline_data)return false;
@@ -5719,7 +5814,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         };
         image.file.close();
         edit_udf(path,changes,progress,true,validate,immutable,
-                 resize_shared?&rr_plan:nullptr,partitioned);
+                 coordinated_shared?&rr_plan:nullptr,partitioned);
         return;
     }
     const bool shared=std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
