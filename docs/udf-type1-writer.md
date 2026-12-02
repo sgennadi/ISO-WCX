@@ -1556,3 +1556,20 @@ non-leaf parent, cancellation, physical preservation, exact allocation
 counts and both endian tables. Batches spanning different parents or
 creating descendants of newly created directories remain outside this
 topology profile.
+
+### Shared F7 across multiple established parents
+
+The sibling-directory batch profile now also accepts multiple
+existing mirrored parents, including an ancestor and its existing
+child in the same transaction. Each affected optical sector is
+planned once by literal parent path and view; separate updates to
+its incoming records, dot records, and dot-dot records are composed
+in that single planned image. The allocator reserves one sector
+per new directory per view and only one new pair of path tables
+per view. Parent numbers are recomputed in breadth-first identifier
+order even when an added directory sorts before an existing parent.
+The original tables and protected envelope remain unchanged.
+Regression coverage includes an overlapping root/nested batch,
+both byte orders, PX counts, allocation accounting and cancellation.
+New directories must still have existing parents at preflight;
+creating an entirely new subtree within one batch is not enabled.

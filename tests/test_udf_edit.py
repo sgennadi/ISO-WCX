@@ -4022,6 +4022,67 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (sibling_out/'NEW_DIR'/'ZETA').is_dir()
             assert (sibling_out/'NEW_DIR'/'INNER').is_dir()
             assert (sibling_out/'NEW_DIR'/'AA.BIN').read_bytes()==first.read_bytes()
+
+            # Edit overlapping established parents in one transaction.
+            # The root gains AAA and NEW_DIR gains INNER. Their shared
+            # primary sectors must contain both independent PX updates.
+            bridge_image.write_bytes(created_dir)
+            multi_free=struct.unpack_from('<I',created_dir,lvid+80)[0]
+            multi_args=['mkdir','NEW_DIR/INNER','mkdir','AAA']
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *multi_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==created_dir
+            run(editor,bridge_image,'batch',*multi_args)
+            multi_dir=bridge_image.read_bytes()
+            assert len(multi_dir)==len(created_dir)
+            assert read_image(bridge_image)=={
+                'AAA/':None,'NEW_DIR/':None,'NEW_DIR/INNER/':None,
+                'SPARE.BIN':b'I'*B}
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',multi_dir,vd_lba*B+132)[0]
+                assert struct.unpack_from('>I',multi_dir,vd_lba*B+136)[0]==size
+                mappings=[]
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_lba=struct.unpack_from(fmt+'I',created_dir,vd_lba*B+field)[0]
+                    assert multi_dir[old_lba*B:(old_lba+1)*B]==created_dir[old_lba*B:(old_lba+1)*B]
+                    table_lba=struct.unpack_from(fmt+'I',multi_dir,vd_lba*B+field)[0]
+                    table=multi_dir[table_lba*B:table_lba*B+size]
+                    p=0
+                    entries=[]
+                    while p<len(table):
+                        n=table[p]
+                        assert n and p+8+n+(n%2)<=len(table)
+                        name=table[p+8:p+8+n]
+                        lba,number=struct.unpack_from(fmt+'IH',table,p+2)
+                        entries.append((name,lba,number))
+                        p+=8+n+(n%2)
+                    names=[b'\x00']+[v.encode('utf-16-be' if view else 'ascii')
+                                      for v in ('AAA','NEW_DIR','INNER')]
+                    assert [v[0] for v in entries]==names
+                    assert [v[2] for v in entries]==[1,1,1,3]
+                    assert entries[0][1]==root_lba
+                    mappings.append(entries)
+                    for i,expected in ((1,root_lba),(2,root_lba),(3,entries[2][1])):
+                        lba=entries[i][1]
+                        child=multi_dir[lba*B:(lba+1)*B]
+                        assert struct.unpack_from('<I',child,child[0]+2)[0]==expected
+                        if not view:
+                            assert px_count(child[:child[0]])==(3 if i==2 else 2)
+                            assert px_count(child[child[0]:child[0]+child[child[0]]])==(3 if i==3 else 4)
+                assert mappings[0]==mappings[1]
+            assert struct.unpack_from('<I',multi_dir,lvid+80)[0]==(
+                multi_free-(4 if root_kind=='rr-only' else 8)-2)
+            assert multi_dir[560*B:562*B]==created_dir[560*B:562*B]
+            assert multi_dir[563*B:564*B]==created_dir[563*B:564*B]
+            assert multi_dir[575*B:]==created_dir[575*B:]
+            multi_out=root/f'rr-shared-multi-parent-mkdir-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',multi_out)
+            assert (multi_out/'AAA').is_dir()
+            assert (multi_out/'NEW_DIR'/'INNER').is_dir()
+            assert (multi_out/'rr-spare').read_bytes()==b'I'*B
             # Without a safe unmapped metadata reservation, even a
             # valid empty directory must leave the entire image intact.
             no_dir_space=bytearray(mkdir_root)
