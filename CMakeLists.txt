@@ -160,10 +160,17 @@ endif()
 
 # bzip2 ISZ support: compiled statically for all platforms.
 # Pin official 1.0.8 source by digest; do not ship DLLs or EXEs.
+# Sourceware can return HTTP 200 with an incomplete body (curl error 18).
+# CMake tries these mirrors in order; every archive must match the same
+# upstream digest before extraction, regardless of download source.
 include(FetchContent)
 FetchContent_Declare(iso_wcx_bzip2
-    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
-    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269)
+    URL
+        https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+        https://gstreamer.freedesktop.org/src/mirror/bzip2/bzip2-1.0.8.tar.gz
+        https://mirrors.edge.kernel.org/sourceware/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    TLS_VERIFY TRUE)
   FetchContent_GetProperties(iso_wcx_bzip2)
   if(NOT iso_wcx_bzip2_POPULATED)
     FetchContent_Populate(iso_wcx_bzip2)
