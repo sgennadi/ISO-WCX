@@ -3956,8 +3956,72 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             run(inspector,bridge_image,'--extract',nested_dir_out)
             assert (nested_dir_out/'NEW_DIR'/'INNER').is_dir()
             assert (nested_dir_out/'NEW_DIR'/'AA.BIN').read_bytes()==first.read_bytes()
-            run(editor,bridge_image,'mkdir','NEW_DIR/ANOTHER',success=False)
+            # Add two siblings beneath a parent that already contains
+            # a subdirectory. Existing '..' and incoming parent PX
+            # counts must increase from three to five.
+            siblings=['mkdir','NEW_DIR/ZETA','mkdir','NEW_DIR/ALPHA']
+            sibling_free=struct.unpack_from('<I',nested_dir,lvid+80)[0]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *siblings,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
             assert bridge_image.read_bytes()==nested_dir
+            run(editor,bridge_image,'batch',*siblings)
+            sibling_dir=bridge_image.read_bytes()
+            assert len(sibling_dir)==len(nested_dir)
+            assert read_image(bridge_image)=={
+                'NEW_DIR/':None,'NEW_DIR/AA.BIN':first.read_bytes(),
+                'NEW_DIR/INNER/':None,'NEW_DIR/ALPHA/':None,
+                'NEW_DIR/ZETA/':None,'SPARE.BIN':b'I'*B}
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',sibling_dir,vd_lba*B+132)[0]
+                assert struct.unpack_from('>I',sibling_dir,vd_lba*B+136)[0]==size
+                mappings=[]
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_lba=struct.unpack_from(fmt+'I',nested_dir,vd_lba*B+field)[0]
+                    assert sibling_dir[old_lba*B:(old_lba+1)*B]==nested_dir[old_lba*B:(old_lba+1)*B]
+                    table_lba=struct.unpack_from(fmt+'I',sibling_dir,vd_lba*B+field)[0]
+                    table=sibling_dir[table_lba*B:table_lba*B+size]
+                    entries=[]
+                    p=0
+                    while p<len(table):
+                        n=table[p]
+                        assert n and p+8+n+(n%2)<=len(table)
+                        name=table[p+8:p+8+n]
+                        lba,number=struct.unpack_from(fmt+'IH',table,p+2)
+                        entries.append((name,lba,number))
+                        p+=8+n+(n%2)
+                    names=[b'\x00']+[v.encode('utf-16-be' if view else 'ascii')
+                                      for v in ('NEW_DIR','ALPHA','INNER','ZETA')]
+                    assert [v[0] for v in entries]==names
+                    assert [v[2] for v in entries]==[1,1,2,2,2]
+                    assert entries[0][1]==root_lba
+                    mappings.append(entries)
+                    if not view:
+                        parent_lba=entries[1][1]
+                        parent=sibling_dir[parent_lba*B:(parent_lba+1)*B]
+                        assert px_count(parent[:parent[0]])==5
+                        root_sector=sibling_dir[root_lba*B:(root_lba+1)*B]
+                        pos=root_sector[0]+root_sector[root_sector[0]]
+                        assert px_count(root_sector[pos:pos+root_sector[pos]])==5
+                        for _,lba,_ in entries[2:]:
+                            child=sibling_dir[lba*B:(lba+1)*B]
+                            assert px_count(child[:child[0]])==2
+                            assert px_count(child[child[0]:child[0]+child[child[0]]])==5
+                            assert struct.unpack_from('<I',child,child[0]+2)[0]==parent_lba
+                assert mappings[0]==mappings[1]
+            assert struct.unpack_from('<I',sibling_dir,lvid+80)[0]==(
+                sibling_free-(4 if root_kind=='rr-only' else 8)-2)
+            assert sibling_dir[560*B:562*B]==nested_dir[560*B:562*B]
+            assert sibling_dir[563*B:564*B]==nested_dir[563*B:564*B]
+            assert sibling_dir[575*B:]==nested_dir[575*B:]
+            sibling_out=root/f'rr-shared-sibling-mkdir-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',sibling_out)
+            assert (sibling_out/'NEW_DIR'/'ALPHA').is_dir()
+            assert (sibling_out/'NEW_DIR'/'ZETA').is_dir()
+            assert (sibling_out/'NEW_DIR'/'INNER').is_dir()
+            assert (sibling_out/'NEW_DIR'/'AA.BIN').read_bytes()==first.read_bytes()
             # Without a safe unmapped metadata reservation, even a
             # valid empty directory must leave the entire image intact.
             no_dir_space=bytearray(mkdir_root)

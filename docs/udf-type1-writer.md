@@ -1538,3 +1538,21 @@ protected; reclaiming their blocks is not part of this profile.
 Regression coverage checks nested creation, both endian tables,
 inline PX link counts, exact old table preservation, cancellation,
 allocation accounting, and refusal of a parent with existing subdirs.
+
+### Shared sibling directory batches under existing parents
+
+The bounded topology writer now accepts multiple new empty directories
+under one established shared parent, including a parent with existing
+subdirectories. Each view reserves one optical sector per new directory
+and two fresh path table sectors. Existing primary children have their
+dot-dot reference to the parent validated and their inline PX link count
+updated alongside the parent's own dot and incoming directory record.
+New sibling records retain canonical identifier order independent of
+request order. Old path tables remain allocated and unchanged. Existing
+children and the incoming parent record must fit the validated single
+sector edit profile; continuation PX and incompatible serial forms
+remain refused. Regression cases cover a two-sibling batch beneath a
+non-leaf parent, cancellation, physical preservation, exact allocation
+counts and both endian tables. Batches spanning different parents or
+creating descendants of newly created directories remain outside this
+topology profile.
