@@ -5506,6 +5506,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::string parent;
                 Bytes original;
                 std::vector<Bytes> records;
+                std::vector<std::size_t> record_offsets;
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
@@ -5582,17 +5583,64 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             };
             const auto literal_joliet=image.joliet?
                 index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
+            // Repack additions within an established directory extent.
+            // When only PX counts are changed, keep the original record
+            // offsets (including any legal zero padding between sectors).
+            const auto existing_directory_data=[&](const RootPatch& patch) {
+                auto records=patch.records;
+                for(const auto& [key,addition]:additions) {
+                    (void)key;
+                    if(addition.parent==patch.parent)
+                        records.push_back(make_record(addition,patch.view));
+                }
+                need(patch.record_offsets.size()==patch.records.size(),
+                     "RRIP existing directory record offset plan is incomplete");
+                if(records.size()==patch.records.size()) {
+                    auto data=patch.original;
+                    for(std::size_t i=0;i<records.size();++i) {
+                        const auto at=patch.record_offsets[i];
+                        need(at<data.size() && records[i].size()==data[at] &&
+                             records[i].size()<=data.size()-at,
+                             "RRIP existing directory record changed its original length");
+                        std::copy(records[i].begin(),records[i].end(),
+                                  data.begin()+static_cast<std::ptrdiff_t>(at));
+                    }
+                    return data;
+                }
+                std::sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
+                    return iso_identifier_less(directory_identifier(a),directory_identifier(b));
+                });
+                for(std::size_t i=3;i<records.size();++i)
+                    need(iso_identifier_less(directory_identifier(records[i-1]),
+                                             directory_identifier(records[i])),
+                         "RRIP directory batch produced duplicate identifiers");
+                Bytes data;
+                for(const auto& entry:records) {
+                    need(entry.size()>=34 && entry.size()<=255,
+                         "RRIP existing directory record length is invalid");
+                    if(data.size()%block+entry.size()>block)
+                        data.resize((data.size()+block-1)/block*block,0);
+                    need(data.size()<=patch.original.size() &&
+                         entry.size()<=patch.original.size()-data.size(),
+                         "RRIP additions exceed existing directory extent capacity");
+                    data.insert(data.end(),entry.begin(),entry.end());
+                }
+                data.resize(patch.original.size(),0);
+                return data;
+            };
             auto plan_root=[&](const Node& root,unsigned view,const std::string& parent) {
-                need(root.directory && root.size==block,
-                     "RRIP addition needs an existing single-sector target directory");
-                RootPatch patch{std::uint64_t(root.lba)*block,view,parent,{},{}};
+                need(root.directory && root.size && root.size%block==0 &&
+                     root.size<=16u*block,
+                     "RRIP addition needs a bounded sector-aligned existing directory");
+                RootPatch patch{std::uint64_t(root.lba)*block,view,parent,{},{},{}};
+                const auto span=root.size;
                 unsigned owners=0;
                 const auto count_owner=[&](const Node& node) {
                     if(!node.directory)return;
                     each_extent(node,[&](auto at,auto bytes) {
-                        if(intersect(patch.at,block,at,bytes)) {
-                            need(at==patch.at && bytes==block,
-                                 "RRIP target sector intersects another directory extent");
+                        if(intersect(patch.at,span,at,bytes)) {
+                            need(at==patch.at && bytes==span,
+                                 "RRIP target extent intersects another directory extent");
                             ++owners;
                         }
                     });
@@ -5609,36 +5657,45 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 need(owners==1,"RRIP target directory sector lacks unique ownership");
                 for(const auto& old:roots)
-                    need(!intersect(patch.at,block,old.at,block),
-                         "RRIP root sectors have ambiguous ownership");
+                    need(!intersect(patch.at,span,old.at,old.original.size()),
+                         "RRIP directory extents have ambiguous ownership");
                 for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
                                         &image.iso_auxiliary_regions,&image.hybrid_protected_regions})
                     for(const auto& [at,bytes]:*ranges)
-                        need(!intersect(patch.at,block,at,bytes),
-                             "RRIP root sector intersects protected metadata");
+                        need(!intersect(patch.at,span,at,bytes),
+                             "RRIP directory extent intersects protected metadata");
                 for(const auto& snapshot:rr_snapshots)
                     for(const auto& item:snapshot.view.items)
                         for(const auto& e:item.extents)
                             if(!e.sparse && e.length)
-                                need(!intersect(patch.at,block,e.offset,e.length),
-                                     "RRIP root sector intersects a file payload");
-                patch.original=image.read(patch.at,block);
-                std::size_t pos=0;
-                while(pos<block && patch.original[pos]) {
-                    const auto bytes=std::size_t(patch.original[pos]);
-                    need(bytes>=34 && bytes<=block-pos,
-                         "invalid RRIP root directory record");
-                    patch.records.emplace_back(patch.original.begin()+
-                        static_cast<std::ptrdiff_t>(pos),patch.original.begin()+
-                        static_cast<std::ptrdiff_t>(pos+bytes));
-                    pos+=bytes;
+                                need(!intersect(patch.at,span,e.offset,e.length),
+                                     "RRIP directory extent intersects a file payload");
+                patch.original=image.read(patch.at,static_cast<std::size_t>(span));
+                for(std::size_t sector=0;sector<patch.original.size();sector+=block) {
+                    edit_tick(progress);
+                    const auto end=sector+block;
+                    auto pos=sector;
+                    while(pos<end && patch.original[pos]) {
+                        const auto bytes=std::size_t(patch.original[pos]);
+                        need(bytes>=34 && bytes<=end-pos,
+                             "invalid or sector-crossing RRIP directory record");
+                        patch.record_offsets.push_back(pos);
+                        patch.records.emplace_back(patch.original.begin()+
+                            static_cast<std::ptrdiff_t>(pos),patch.original.begin()+
+                            static_cast<std::ptrdiff_t>(pos+bytes));
+                        pos+=bytes;
+                    }
+                    need(std::all_of(patch.original.begin()+static_cast<std::ptrdiff_t>(pos),
+                                     patch.original.begin()+static_cast<std::ptrdiff_t>(end),
+                                     [](auto c){return c==0;}),
+                         "RRIP existing directory has nonzero sector padding");
                 }
                 need(patch.records.size()==root.children.size()+2 &&
                      directory_identifier(patch.records[0])==Bytes{0} &&
                      directory_identifier(patch.records[1])==Bytes{1} &&
-                     std::all_of(patch.original.begin()+static_cast<std::ptrdiff_t>(pos),
-                                 patch.original.end(),[](auto c){return c==0;}),
-                     "RRIP root directory has unsupported records or padding");
+                     patch.record_offsets[0]==0 &&
+                     patch.record_offsets[1]==patch.records[0].size(),
+                     "RRIP directory has unsupported dot records or namespace coverage");
                 for(std::size_t i=2;i<patch.records.size();++i) {
                     const auto id=directory_identifier(patch.records[i]);
                     need(patch.records[i]==root.children[i-2]->record &&
@@ -5646,16 +5703,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                               directory_identifier(patch.records[i-1]),id)),
                          "RRIP root directory identifiers are unsorted or ambiguous");
                 }
-                auto available=block-pos;
-                for(const auto& [key,addition]:additions) {
-                    (void)key;
-                    if(addition.parent!=parent)continue;
-                    const auto bytes=make_record(addition,view).size();
-                    need(bytes<=available,
-                         "RRIP root batch exceeds existing directory record capacity");
-                    available-=bytes;
-                }
-                plan.metadata_writes.emplace_back(patch.at,block);
+                (void)existing_directory_data(patch);
+                plan.metadata_writes.emplace_back(patch.at,span);
                 roots.push_back(std::move(patch));
             };
             std::set<std::string> parents;
@@ -5893,7 +5942,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     need(patch!=roots.end(),"shared RRIP F7 missing established parent sector");
                     old_parent.directory=true;
                     old_parent.new_lba[view]=static_cast<std::uint32_t>(patch->at/block);
-                    old_parent.new_size[view]=block;
+                    old_parent.new_size[view]=static_cast<std::uint32_t>(patch->original.size());
                     old_parent.rr_dot=patch->records[0];
                     const auto count=rr_subdirs(*directory_node(addition.parent,view))+
                                      new_child_count(addition.parent);
@@ -6106,31 +6155,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 for(const auto& patch:roots) {
                     edit_tick(progress);
-                    auto records=patch.records;
-                    for(const auto& [key,addition]:additions) {
-                        (void)key;
-                        if(addition.parent==patch.parent)
-                            records.push_back(make_record(addition,patch.view));
-                    }
-                    std::sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
-                        return iso_identifier_less(directory_identifier(a),directory_identifier(b));
-                    });
-                    for(std::size_t i=3;i<records.size();++i)
-                        need(iso_identifier_less(directory_identifier(records[i-1]),
-                                                 directory_identifier(records[i])),
-                             "RRIP root batch produced duplicate identifiers");
-                    Bytes sector;
-                    for(const auto& r:records)sector.insert(sector.end(),r.begin(),r.end());
-                    need(sector.size()<=block,"RRIP root record exceeds planned capacity");
-                    sector.resize(block,0);
-                    Bytes old(block);
+                    auto data=existing_directory_data(patch);
+                    need(data.size()==patch.original.size(),
+                         "RRIP existing directory extent size changed during staging");
+                    Bytes old(data.size());
                     out.clear();out.seekg(static_cast<std::streamoff>(patch.at));
-                    out.read(reinterpret_cast<char*>(old.data()),block);
+                    out.read(reinterpret_cast<char*>(old.data()),
+                             static_cast<std::streamsize>(old.size()));
                     need(bool(out) && old==patch.original,
-                         "RRIP root sector changed during UDF staging");
+                         "RRIP directory extent changed during UDF staging");
                     out.clear();out.seekp(static_cast<std::streamoff>(patch.at));
-                    write(out,sector);
-                    expected_sectors.emplace(patch.at,std::move(sector));
+                    write(out,data);
+                    need(expected_sectors.emplace(patch.at,std::move(data)).second,
+                         "RRIP existing directory was written twice");
                 }
                 out.flush();
                 need(bool(out),"cannot flush staged RRIP root sectors");

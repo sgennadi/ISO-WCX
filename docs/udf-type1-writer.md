@@ -1627,3 +1627,20 @@ edit using multi-sector originals, rejection of corruption beyond the
 first sector and cancellation. Existing optical directory expansion
 and reclaiming obsolete optical metadata are still outside this
 profile.
+
+### Editing existing multi-sector RRIP directories in place
+
+Existing optical directories may occupy up to sixteen aligned sectors,
+provided their complete extent is uniquely owned and disjoint from
+protected metadata and file payloads. Each sector is parsed separately;
+records may not cross sector boundaries and unused tails must be zero.
+For F5/F7 additions, the existing and new records are sorted and packed
+within the original extent with zero padding. Capacity is checked before
+UDF staging. For a directory whose records only need PX changes, original
+record offsets and padding are retained. The complete old extent is
+compared before writing, and the staged extent is verified by exact
+readback. New child dot-dot records carry the actual parent extent size.
+Tests cover existing wide directory additions, malformed padding,
+cancellation and a wide parent F7 including its existing children's
+PX counts. Growing or relocating an existing directory beyond its
+allocated extent remains unsupported.

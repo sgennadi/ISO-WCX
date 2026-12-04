@@ -4214,6 +4214,71 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             for name in wide_names:
                 assert (wide_out/'WIDE'/name).read_bytes()==first.read_bytes()
 
+            # Edit an existing multi-sector directory without changing
+            # its extent. Two new names sort into different sectors.
+            wide_before_free=struct.unpack_from('<I',wide,lvid+80)[0]
+            wide_more=['add','WIDE/ZZ.BIN',first,'add','WIDE/AA.BIN',first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *wide_more,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==wide
+            run(editor,bridge_image,'batch',*wide_more)
+            wider=bridge_image.read_bytes()
+            assert len(wider)==len(wide)
+            expected['WIDE/AA.BIN']=first.read_bytes()
+            expected['WIDE/ZZ.BIN']=first.read_bytes()
+            assert read_image(bridge_image)==expected
+            assert struct.unpack_from('<I',wider,lvid+80)[0]==wide_before_free-4
+            extents=[]
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                root_sector=wide[root_lba*B:(root_lba+1)*B]
+                pos=0
+                while pos<len(root_sector) and root_sector[pos]:
+                    n=root_sector[pos]
+                    rec=root_sector[pos:pos+n]
+                    if rec[33:33+rec[32]]=='WIDE'.encode('utf-16-be' if view else 'ascii'):
+                        break
+                    pos+=n
+                assert pos<len(root_sector) and root_sector[pos]
+                lba,size=struct.unpack_from('<I',rec,2)[0],struct.unpack_from('<I',rec,10)[0]
+                assert size>=2*B
+                extents.append((lba,size))
+                assert wider[root_lba*B:(root_lba+1)*B]==root_sector
+                assert wider[vd_lba*B:(vd_lba+1)*B]==wide[vd_lba*B:(vd_lba+1)*B]
+                records=[]
+                for at in range(lba*B,lba*B+size,B):
+                    sector=wider[at:at+B]
+                    pos=0
+                    while pos<B and sector[pos]:
+                        n=sector[pos]
+                        assert n>=34 and pos+n<=B
+                        records.append(sector[pos:pos+n])
+                        pos+=n
+                    assert sector[pos:]==bytes(B-pos)
+                assert len(records)==len(wide_names)+4
+                names=['AA.BIN']+wide_names+['ZZ.BIN']
+                assert [r[33:33+r[32]] for r in records[2:]]==[
+                    (name+';1').encode('utf-16-be' if view else 'ascii') for name in names]
+            assert wider[560*B:562*B]==wide[560*B:562*B]
+            assert wider[563*B:564*B]==wide[563*B:564*B]
+            assert wider[575*B:]==wide[575*B:]
+            wider_out=root/f'rr-shared-wider-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',wider_out)
+            assert (wider_out/'WIDE'/'AA.BIN').read_bytes()==first.read_bytes()
+            assert (wider_out/'WIDE'/'ZZ.BIN').read_bytes()==first.read_bytes()
+
+            # Nonzero tail padding in the second sector must not be
+            # accepted as a new record or silently overwritten.
+            malformed=bytearray(wider)
+            lba,size=extents[0]
+            at=lba*B+size-1
+            assert malformed[at]==0
+            malformed[at]=1
+            bridge_image.write_bytes(malformed)
+            run(editor,bridge_image,'add','WIDE/TAIL.BIN',first,success=False)
+            assert bridge_image.read_bytes()==malformed
+
             # Long sibling identifiers require multi-sector path tables
             # in both views. The Joliet copies are larger and start at
             # their own independently reserved contiguous LBAs.
@@ -4319,6 +4384,57 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     assert renewed[start*B:(start+blocks)*B]==tables[start*B:(start+blocks)*B]
             expected['SINGLE/CHILD/']=None
             assert read_image(bridge_image)==expected
+
+            # F7 can now update a wide existing parent and its direct
+            # children. The new child's dot-dot must use the parent's
+            # real multi-sector extent, not a hardcoded sector length.
+            bridge_image.write_bytes(tables)
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       'mkdir','TABLES/EXTRA',success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==tables
+            run(editor,bridge_image,'mkdir','TABLES/EXTRA')
+            extended=bridge_image.read_bytes()
+            expected.pop('SINGLE/CHILD/')
+            expected['TABLES/EXTRA/']=None
+            assert read_image(bridge_image)==expected
+            for view,vd_lba in ((0,16),(1,18)):
+                if view and root_kind=='rr-only':continue
+                def table_entries(data):
+                    length=struct.unpack_from('<I',data,vd_lba*B+132)[0]
+                    start=struct.unpack_from('<I',data,vd_lba*B+140)[0]*B
+                    payload=data[start:start+length]
+                    entries={}
+                    p=0
+                    while p<length:
+                        n=payload[p]
+                        assert n and p+8+n+(n%2)<=length
+                        name=payload[p+8:p+8+n]
+                        entries[name]=struct.unpack_from('<IH',payload,p+2)
+                        p+=8+n+(n%2)
+                    return entries
+                before_entries=table_entries(tables)
+                after_entries=table_entries(extended)
+                def encoded(name):
+                    return name.encode('utf-16-be' if view else 'ascii')
+                parent_lba=before_entries[encoded('TABLES')][0]
+                assert after_entries[encoded('TABLES')][0]==parent_lba
+                at=parent_lba*B
+                parent_size=struct.unpack_from('<I',tables,at+10)[0]
+                assert parent_size>=2*B
+                assert struct.unpack_from('<I',extended,at+10)[0]==parent_size
+                for name in table_names+['EXTRA']:
+                    child_lba=after_entries[encoded(name)][0]
+                    if name!='EXTRA':
+                        assert child_lba==before_entries[encoded(name)][0]
+                    at=child_lba*B+extended[child_lba*B]
+                    assert struct.unpack_from('<I',extended,at+2)[0]==parent_lba
+                    assert struct.unpack_from('<I',extended,at+10)[0]==parent_size
+                    if not view:
+                        assert px_count(extended[at:at+extended[at]])==27
+            assert extended[560*B:562*B]==tables[560*B:562*B]
+            assert extended[563*B:564*B]==tables[563*B:564*B]
+            assert extended[575*B:]==tables[575*B:]
 
             # The same directory plan cannot publish if the fixed
             # allocator cannot reserve enough metadata and payloads.
