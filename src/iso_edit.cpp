@@ -5693,6 +5693,11 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      "shared RRIP F7 missing literal directory");
                 return it->second;
             };
+            // ISO path tables are contiguous byte streams, unlike
+            // directory records; an entry can cross a sector boundary.
+            constexpr std::size_t path_table_budget=32u*block;
+            std::array<std::uint64_t,2> new_table_blocks{};
+            std::array<std::size_t,2> new_table_bytes{};
             const auto directory_table=[&](unsigned view,bool big,bool include_new) {
                 struct Entry {
                     const Node* node;
@@ -5725,7 +5730,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         need(iso_identifier_less(children[k-1].id,children[k].id),
                              "shared RRIP F7 has ambiguous path table identifiers");
                     for(auto& child:children)order.push_back(std::move(child));
-                    need(order.size()<=block/10,"shared RRIP F7 path table exceeds sector budget");
+                    need(order.size()<=65535u && order.size()<=path_table_budget/10,
+                         "shared RRIP F7 path table exceeds bounded entry budget");
                 }
                 Bytes table;
                 for(const auto& entry:order) {
@@ -5733,8 +5739,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          entry.parent && entry.parent<=65535,
                          "shared RRIP F7 has invalid path table entry");
                     const auto at=table.size();
-                    table.resize(at+8+entry.id.size()+(entry.id.size()%2),0);
-                    need(table.size()<=block,"shared RRIP F7 path table exceeds one sector");
+                    const auto bytes=8+entry.id.size()+(entry.id.size()%2);
+                    need(at<=path_table_budget && bytes<=path_table_budget-at,
+                         "shared RRIP F7 path table exceeds bounded byte budget");
+                    table.resize(at+bytes,0);
                     table[at]=static_cast<unsigned char>(entry.id.size());
                     const auto lba=entry.created?entry.node->new_lba[view]:entry.node->lba;
                     put(table,at+2,lba,4,big);
@@ -5806,11 +5814,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 lacks mandatory path table");
                         if(table)
                             need(table<le(v,80) &&
+                                 std::uint64_t(bytes)<=std::uint64_t(le(v,80)-table)*block &&
                                  image.read(std::uint64_t(table)*block,bytes)==
                                     directory_table(view,big,false),
-                                 "shared RRIP F7 original path table differs from tree");
+                                 "shared RRIP F7 original path table differs from tree or volume bounds");
                     }
-                    (void)directory_table(view,false,true);
+                    new_table_bytes[view]=directory_table(view,false,true).size();
+                    need(new_table_bytes[view]==directory_table(view,true,true).size(),
+                         "shared RRIP F7 path table byte orders differ in length");
+                    new_table_blocks[view]=(new_table_bytes[view]+block-1)/block;
                     plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
                 }
                 for(const auto& parent:parents) {
@@ -5940,7 +5952,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 plan.iso_metadata_blocks=0;
                 for(unsigned view=0;view<(image.joliet?2u:1u);++view)
-                    plan.iso_metadata_blocks+=new_directory_blocks[view]+2u;
+                    plan.iso_metadata_blocks+=new_directory_blocks[view]+2u*new_table_blocks[view];
                 need(plan.iso_metadata_blocks && plan.iso_metadata_blocks<=32768,
                      "shared RRIP new metadata exceeds fixed reservation budget");
             }
@@ -6029,6 +6041,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     auto base=first;
                     for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
                         const auto table_lba=static_cast<std::uint32_t>(base+new_directory_blocks[view]);
+                        const auto table_blocks=new_table_blocks[view];
+                        need(table_blocks && table_blocks<=path_table_budget/block &&
+                             std::uint64_t(table_lba)+2u*table_blocks<=first+plan.iso_metadata_blocks,
+                             "shared RRIP path table reservation is out of bounds");
+                        const auto big_table_lba=static_cast<std::uint32_t>(
+                            std::uint64_t(table_lba)+table_blocks);
                         auto next=base;
                         for(auto& [key,addition]:additions) {
                             (void)key;
@@ -6052,11 +6070,18 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                     Bytes(data.begin()+static_cast<std::ptrdiff_t>(offset),
                                           data.begin()+static_cast<std::ptrdiff_t>(offset+block)));
                         }
-                        std::uint32_t table_size=0;
+                        const auto table_size=static_cast<std::uint32_t>(new_table_bytes[view]);
                         for(unsigned big=0;big<2;++big) {
                             auto table=directory_table(view,big!=0,true);
-                            table_size=static_cast<std::uint32_t>(table.size());
-                            write_reserved(table_lba+big,std::move(table));
+                            need(table.size()==table_size &&
+                                 (table.size()+block-1)/block==table_blocks,
+                                 "shared RRIP staged path table size differs from preflight");
+                            table.resize(static_cast<std::size_t>(table_blocks*block),0);
+                            const auto start=big?big_table_lba:table_lba;
+                            for(std::size_t offset=0;offset<table.size();offset+=block)
+                                write_reserved(std::uint64_t(start)+offset/block,
+                                    Bytes(table.begin()+static_cast<std::ptrdiff_t>(offset),
+                                          table.begin()+static_cast<std::ptrdiff_t>(offset+block)));
                         }
                         auto vd=std::find_if(expected_descriptors.begin(),expected_descriptors.end(),
                             [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
@@ -6064,7 +6089,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         const auto old=vd->second;
                         both(vd->second,132,table_size);
                         put(vd->second,140,table_lba);put(vd->second,144,0);
-                        put(vd->second,148,table_lba+1,4,true);put(vd->second,152,0);
+                        put(vd->second,148,big_table_lba,4,true);put(vd->second,152,0);
                         const auto at=std::uint64_t(vd->first)*block+132;
                         Bytes original_fields(24);
                         out.clear();out.seekg(static_cast<std::streamoff>(at));
@@ -6074,7 +6099,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 descriptor changed during UDF staging");
                         out.clear();out.seekp(static_cast<std::streamoff>(at));
                         write(out,Bytes(vd->second.begin()+132,vd->second.begin()+156));
-                        base=std::uint64_t(table_lba)+2u;
+                        base=std::uint64_t(table_lba)+2u*table_blocks;
                     }
                     need(base-first==plan.iso_metadata_blocks,
                          "shared RRIP total metadata reservation mismatch");

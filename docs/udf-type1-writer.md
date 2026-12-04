@@ -1608,3 +1608,22 @@ and exercises cancellation and insufficient-space rollback.
 Existing optical directory extents remain fixed; expansion of an
 already existing full directory and multi-sector path tables are
 not authorized by this extension.
+
+### Multi-sector RRIP/Joliet path tables
+
+The fixed subtree profile accepts contiguous little- and big-endian
+path tables spanning up to 32 sectors per optical view. Entries are
+serialized as a continuous byte stream, with no directory-record
+sector-boundary padding between entries. The independently computed
+primary and Joliet table lengths determine the exact reservation
+for both copies and their descriptor pointers. Original mandatory
+and optional copies are compared in full against the canonical
+directory tree and checked against their own declared volume limit.
+Every staged table sector (including zero-filled final padding) is
+verified by readback. Tests cover long sibling identifiers causing
+both views to cross a sector boundary, independent byte-order
+parsing and parent numbering, exact allocation accounting, a second
+edit using multi-sector originals, rejection of corruption beyond the
+first sector and cancellation. Existing optical directory expansion
+and reclaiming obsolete optical metadata are still outside this
+profile.

@@ -4214,6 +4214,112 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             for name in wide_names:
                 assert (wide_out/'WIDE'/name).read_bytes()==first.read_bytes()
 
+            # Long sibling identifiers require multi-sector path tables
+            # in both views. The Joliet copies are larger and start at
+            # their own independently reserved contiguous LBAs.
+            table_root=bytearray(mkdir_root)
+            table_free=set_free(table_root,[(18,14),(48,150)])
+            bridge_image.write_bytes(table_root)
+            table_names=[f'D_{i:02d}_'+('A'*78) for i in range(24)]
+            table_args=['mkdir','TABLES','mkdir','SINGLE']
+            for name in reversed(table_names):
+                table_args+=['mkdir','TABLES/'+name]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *table_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==table_root
+            run(editor,bridge_image,'batch',*table_args)
+            tables=bridge_image.read_bytes()
+            assert len(tables)==len(table_root)
+            expected={'TABLES/':None,'SINGLE/':None,'SPARE.BIN':b'I'*B}
+            expected.update({'TABLES/'+name+'/':None for name in table_names})
+            assert read_image(bridge_image)==expected
+            metadata_blocks=0
+            optical_sectors=set()
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',tables,vd_lba*B+132)[0]
+                assert size>B and struct.unpack_from('>I',tables,vd_lba*B+136)[0]==size
+                blocks=(size+B-1)//B
+                assert blocks==(3 if view else 2)
+                starts=[]
+                copies=[]
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    start=struct.unpack_from(fmt+'I',tables,vd_lba*B+field)[0]
+                    starts.append(start)
+                    span=set(range(start,start+blocks))
+                    assert not optical_sectors&span
+                    optical_sectors.update(span)
+                    data=tables[start*B:(start+blocks)*B]
+                    assert len(data)==blocks*B and data[size:]==bytes(blocks*B-size)
+                    entries=[]
+                    pos=0
+                    crosses=False
+                    while pos<size:
+                        n=data[pos]
+                        assert n and data[pos+1]==0
+                        end=pos+8+n+(n%2)
+                        assert end<=size
+                        crosses|=pos//B!=(end-1)//B
+                        name=data[pos+8:pos+8+n]
+                        if n%2:assert data[end-1]==0
+                        lba,number=struct.unpack_from(fmt+'IH',data,pos+2)
+                        entries.append((name,lba,number))
+                        pos=end
+                    assert pos==size and crosses
+                    names=[b'\x00']+[v.encode('utf-16-be' if view else 'ascii')
+                                      for v in ['SINGLE','TABLES']+table_names]
+                    assert [v[0] for v in entries]==names
+                    assert [v[2] for v in entries]==[1,1,1]+[3]*len(table_names)
+                    assert entries[0][1]==root_lba
+                    copies.append(entries)
+                assert starts[1]==starts[0]+blocks and copies[0]==copies[1]
+                metadata_blocks+=2*blocks
+                for index,(_,lba,_) in enumerate(copies[0][1:],1):
+                    at=lba*B
+                    assert struct.unpack_from('<I',tables,at+2)[0]==lba
+                    length=struct.unpack_from('<I',tables,at+10)[0]
+                    assert length%B==0 and length>=B
+                    assert struct.unpack_from('>I',tables,at+14)[0]==length
+                    span=set(range(lba,lba+length//B))
+                    assert not optical_sectors&span
+                    optical_sectors.update(span)
+                    metadata_blocks+=length//B
+                    parent=root_lba if index<=2 else copies[0][2][1]
+                    assert struct.unpack_from('<I',tables,at+tables[at]+2)[0]==parent
+                    if not view:
+                        assert px_count(tables[at:at+tables[at]])==(26 if index==2 else 2)
+            assert metadata_blocks==len(optical_sectors)
+            used=len(table_free)-struct.unpack_from('<I',tables,lvid+80)[0]
+            # One FE per directory, plus the spilled TABLES FID stream.
+            assert used==metadata_blocks+2+len(table_names)+2
+            assert tables[28*B:32*B]==table_root[28*B:32*B]
+            assert tables[560*B:562*B]==table_root[560*B:562*B]
+            assert tables[563*B:564*B]==table_root[563*B:564*B]
+            assert tables[575*B:]==table_root[575*B:]
+            # A second F7 below an independent single-sector sibling
+            # verifies all already multi-sector path tables. Corruption
+            # after the first sector must cause atomic refusal.
+            bad_multi=bytearray(tables)
+            start=struct.unpack_from('<I',bad_multi,16*B+140)[0]
+            bad_multi[(start+1)*B+1]^=1
+            bridge_image.write_bytes(bad_multi)
+            run(editor,bridge_image,'mkdir','SINGLE/CHILD',success=False)
+            assert bridge_image.read_bytes()==bad_multi
+            bridge_image.write_bytes(tables)
+            run(editor,bridge_image,'mkdir','SINGLE/CHILD')
+            renewed=bridge_image.read_bytes()
+            for view,vd_lba in ((0,16),(1,18)):
+                if view and root_kind=='rr-only':continue
+                length=struct.unpack_from('<I',tables,vd_lba*B+132)[0]
+                blocks=(length+B-1)//B
+                for big,field in ((False,140),(True,148)):
+                    start=struct.unpack_from(('>' if big else '<')+'I',tables,vd_lba*B+field)[0]
+                    assert renewed[start*B:(start+blocks)*B]==tables[start*B:(start+blocks)*B]
+            expected['SINGLE/CHILD/']=None
+            assert read_image(bridge_image)==expected
+
             # The same directory plan cannot publish if the fixed
             # allocator cannot reserve enough metadata and payloads.
             limited=bytearray(mkdir_root)
