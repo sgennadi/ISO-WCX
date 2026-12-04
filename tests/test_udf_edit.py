@@ -4147,13 +4147,80 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (subtree_out/'TREE'/'DEEP'/'LEAF'/'ZZ.BIN').read_bytes()==second.read_bytes()
             assert (subtree_out/'rr-spare').read_bytes()==b'I'*B
 
-            # A directory overflow must reject the entire planned tree.
+            # Newly authored directories can span multiple sectors.
+            # Long names exercise both RRIP and literal Joliet packing.
+            # Each record must stay within its own logical sector.
             bridge_image.write_bytes(mkdir_root)
-            crowded=['mkdir','CROWD']
-            for i in range(30):
-                crowded+=['add',f'CROWD/LONG_{i:02d}_FILE.BIN',first]
-            run(editor,bridge_image,'batch',*crowded,success=False)
+            wide_names=[f'F_{i:02d}_'+('A'*55)+'.BIN' for i in range(14)]
+            wide_args=['mkdir','WIDE']
+            for name in reversed(wide_names):
+                wide_args+=['add','WIDE/'+name,first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *wide_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
             assert bridge_image.read_bytes()==mkdir_root
+            run(editor,bridge_image,'batch',*wide_args)
+            wide=bridge_image.read_bytes()
+            assert len(wide)==len(mkdir_root)
+            expected={'WIDE/':None,'SPARE.BIN':b'I'*B}
+            expected.update({'WIDE/'+name:first.read_bytes() for name in wide_names})
+            assert read_image(bridge_image)==expected
+            metadata_blocks=0
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                root_sector=wide[root_lba*B:(root_lba+1)*B]
+                pos=0
+                directory=None
+                while pos<len(root_sector) and root_sector[pos]:
+                    n=root_sector[pos]
+                    rec=root_sector[pos:pos+n]
+                    identifier=rec[33:33+rec[32]]
+                    if identifier=='WIDE'.encode('utf-16-be' if view else 'ascii'):
+                        directory=rec
+                        break
+                    pos+=n
+                assert directory is not None
+                lba=struct.unpack_from('<I',directory,2)[0]
+                size=struct.unpack_from('<I',directory,10)[0]
+                assert size>=2*B and size%B==0
+                assert struct.unpack_from('>I',directory,14)[0]==size
+                metadata_blocks+=size//B+2
+                records=[]
+                for at in range(lba*B,lba*B+size,B):
+                    sector=wide[at:at+B]
+                    pos=0
+                    while pos<B and sector[pos]:
+                        n=sector[pos]
+                        assert n>=34 and pos+n<=B
+                        records.append(sector[pos:pos+n])
+                        pos+=n
+                    assert sector[pos:]==bytes(B-pos)
+                assert len(records)==len(wide_names)+2
+                assert struct.unpack_from('<I',records[0],2)[0]==lba
+                assert struct.unpack_from('<I',records[0],10)[0]==size
+                assert struct.unpack_from('<I',records[1],2)[0]==root_lba
+                actual=[r[33:33+r[32]] for r in records[2:]]
+                assert actual==[(name+';1').encode('utf-16-be' if view else 'ascii')
+                                for name in wide_names]
+            # FE for WIDE plus one FE and one payload block per file.
+            assert struct.unpack_from('<I',wide,lvid+80)[0]==(
+                len(mkdir_free)-metadata_blocks-1-2*len(wide_names))
+            assert wide[28*B:32*B]==mkdir_root[28*B:32*B]
+            assert wide[560*B:562*B]==mkdir_root[560*B:562*B]
+            assert wide[563*B:564*B]==mkdir_root[563*B:564*B]
+            assert wide[575*B:]==mkdir_root[575*B:]
+            wide_out=root/f'rr-shared-wide-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',wide_out)
+            for name in wide_names:
+                assert (wide_out/'WIDE'/name).read_bytes()==first.read_bytes()
+
+            # The same directory plan cannot publish if the fixed
+            # allocator cannot reserve enough metadata and payloads.
+            limited=bytearray(mkdir_root)
+            set_free(limited,[(18,14)])
+            bridge_image.write_bytes(limited)
+            run(editor,bridge_image,'batch',*wide_args,success=False)
+            assert bridge_image.read_bytes()==limited
             # Without a safe unmapped metadata reservation, even a
             # valid empty directory must leave the entire image intact.
             no_dir_space=bytearray(mkdir_root)

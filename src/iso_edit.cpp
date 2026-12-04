@@ -5516,7 +5516,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks;
-                plan.iso_metadata_blocks=(image.joliet?2u:1u)*(planned_directories.size()+2u);
+                // The exact per-view directory sizes are determined
+                // after all RRIP records have been planned.
                 plan.type1_fixed_metadata=&directory_reservation;
             }
             for(const auto& change:changes) {
@@ -5890,9 +5891,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     }
                     parent=&old_parent;
                 }
-                Bytes data=record(addition.node,Bytes{0},view,nullptr,nullptr,false,rr,true);
-                const auto up=record(addition.node,Bytes{1},view,parent,nullptr,false,rr,true);
-                data.insert(data.end(),up.begin(),up.end());
+                Bytes data;
+                constexpr std::size_t directory_budget=16u*block;
+                const auto append=[&](const Bytes& entry) {
+                    need(!entry.empty() && entry.size()<=255,
+                         "shared RRIP new directory has invalid record length");
+                    if(data.size()%block+entry.size()>block)
+                        data.resize((data.size()+block-1)/block*block,0);
+                    need(data.size()<=directory_budget &&
+                         entry.size()<=directory_budget-data.size(),
+                         "shared RRIP new directory exceeds bounded allocation budget");
+                    data.insert(data.end(),entry.begin(),entry.end());
+                };
+                append(record(addition.node,Bytes{0},view,nullptr,nullptr,false,rr,true));
+                append(record(addition.node,Bytes{1},view,parent,nullptr,false,rr,true));
                 std::vector<Bytes> children;
                 for(const auto& [child_key,child]:additions) {
                     (void)child_key;
@@ -5905,19 +5917,33 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     need(!i || iso_identifier_less(directory_identifier(children[i-1]),
                                                     directory_identifier(children[i])),
                          "shared RRIP subtree has duplicate literal identifiers");
-                    need(data.size()<=block && children[i].size()<=block-data.size(),
-                         "shared RRIP new directory exceeds one sector");
-                    data.insert(data.end(),children[i].begin(),children[i].end());
+                    append(children[i]);
                 }
-                need(data.size()<=block,"shared RRIP new directory exceeds sector budget");
+                data.resize((data.size()+block-1)/block*block,0);
+                need(!data.empty() && data.size()<=directory_budget,
+                     "shared RRIP new directory exceeds sector budget");
                 return data;
             };
-            if(root_mkdir)
-                for(const auto& [key,addition]:additions) {
+            std::array<std::uint64_t,2> new_directory_blocks{};
+            if(root_mkdir) {
+                // LBA and length fields have fixed record widths. The
+                // preflight sizes are therefore independent of the final
+                // assigned LBAs and other directories' computed sizes.
+                for(auto& [key,addition]:additions) {
                     if(!addition.node.directory)continue;
-                    for(unsigned view=0;view<(image.joliet?2u:1u);++view)
-                        (void)new_directory_data(key,addition,view);
+                    for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
+                        edit_tick(progress);
+                        const auto size=new_directory_data(key,addition,view).size();
+                        addition.node.new_size[view]=static_cast<std::uint32_t>(size);
+                        new_directory_blocks[view]+=size/block;
+                    }
                 }
+                plan.iso_metadata_blocks=0;
+                for(unsigned view=0;view<(image.joliet?2u:1u);++view)
+                    plan.iso_metadata_blocks+=new_directory_blocks[view]+2u;
+                need(plan.iso_metadata_blocks && plan.iso_metadata_blocks<=32768,
+                     "shared RRIP new metadata exceeds fixed reservation budget");
+            }
             std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
             OpticalEditGuard original_guard(image.size);
             for(const auto& [at,bytes]:immutable)original_guard.protect(at,bytes);
@@ -5982,7 +6008,6 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     for(const auto& [at,bytes]:immutable)
                         need(!intersect(first*block,plan.iso_metadata_blocks*block,at,bytes),
                              "shared RRIP F7 reservation intersects original optical data");
-                    const auto directories=planned_directories.size();
                     for(const auto& [at,bytes]:new_payloads)
                         need(!intersect(first*block,plan.iso_metadata_blocks*block,at,bytes),
                              "shared RRIP subtree metadata overlaps new file payload");
@@ -6001,21 +6026,31 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         need(expected_sectors.emplace(lba*block,std::move(data)).second,
                              "shared RRIP F7 repeated reservation write");
                     };
+                    auto base=first;
                     for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
-                        const auto base=first+(directories+2u)*view;
-                        const auto table_lba=static_cast<std::uint32_t>(base+directories);
+                        const auto table_lba=static_cast<std::uint32_t>(base+new_directory_blocks[view]);
                         auto next=base;
                         for(auto& [key,addition]:additions) {
                             (void)key;
-                            if(addition.node.directory)
-                                addition.node.new_lba[view]=static_cast<std::uint32_t>(next++);
+                            if(!addition.node.directory)continue;
+                            const auto bytes=addition.node.new_size[view];
+                            need(bytes && bytes%block==0 && next<=table_lba &&
+                                 bytes/block<=table_lba-next,
+                                 "shared RRIP F7 invalid planned directory allocation");
+                            addition.node.new_lba[view]=static_cast<std::uint32_t>(next);
+                            next+=bytes/block;
                         }
                         need(next==table_lba,"shared RRIP F7 directory reservation mismatch");
                         for(const auto& [key,addition]:additions) {
                             if(!addition.node.directory)continue;
                             edit_tick(progress);
-                            write_reserved(addition.node.new_lba[view],
-                                           new_directory_data(key,addition,view));
+                            const auto data=new_directory_data(key,addition,view);
+                            need(data.size()==addition.node.new_size[view],
+                                 "shared RRIP staged directory size differs from preflight");
+                            for(std::size_t offset=0;offset<data.size();offset+=block)
+                                write_reserved(std::uint64_t(addition.node.new_lba[view])+offset/block,
+                                    Bytes(data.begin()+static_cast<std::ptrdiff_t>(offset),
+                                          data.begin()+static_cast<std::ptrdiff_t>(offset+block)));
                         }
                         std::uint32_t table_size=0;
                         for(unsigned big=0;big<2;++big) {
@@ -6039,7 +6074,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 descriptor changed during UDF staging");
                         out.clear();out.seekp(static_cast<std::streamoff>(at));
                         write(out,Bytes(vd->second.begin()+132,vd->second.begin()+156));
+                        base=std::uint64_t(table_lba)+2u;
                     }
+                    need(base-first==plan.iso_metadata_blocks,
+                         "shared RRIP total metadata reservation mismatch");
                 }
                 for(const auto& patch:roots) {
                     edit_tick(progress);

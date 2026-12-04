@@ -1591,3 +1591,20 @@ Tests cover a three-level subtree with files, both allocator kinds,
 optional Joliet and MBR/GPT, free-block accounting, cancellation and
 directory-capacity refusal. Directory and path table sectors still
 have a one-sector capacity limit; this is not a general remasterer.
+
+### Multi-sector newly authored RRIP directories
+
+The subtree creation profile now packs new directories into as many
+as sixteen logical sectors per view. A directory record never crosses
+a sector boundary; unused tails and final padding are zero-filled.
+Preflight computes independent primary and Joliet sizes, and the
+fixed UDF reservation includes every directory sector plus the two
+single-sector path tables per view. All directory LBAs and lengths
+are assigned before final serialization. Staged directory sizes must
+match the plan, and every reserved sector receives exact readback
+verification. Regression coverage uses long names to span sectors in
+both optical views, checks record boundaries and allocation counts,
+and exercises cancellation and insufficient-space rollback.
+Existing optical directory extents remain fixed; expansion of an
+already existing full directory and multi-sector path tables are
+not authorized by this extension.
