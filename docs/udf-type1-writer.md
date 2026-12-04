@@ -1573,3 +1573,21 @@ Regression coverage includes an overlapping root/nested batch,
 both byte orders, PX counts, allocation accounting and cancellation.
 New directories must still have existing parents at preflight;
 creating an entirely new subtree within one batch is not enabled.
+
+### Shared RRIP subtree creation with files
+
+Explicit new directory entries may now establish parents for other
+directories and regular files in the same batch, including reverse
+input order. New directory names must have identical literal names
+in each view. The planner reserves one sector per new optical
+directory per view and one new pair of path tables per view; only
+regular files request external shared payload allocation. New
+directories are sized before staging, and all their physical LBAs
+are assigned before any dot, dot-dot or child record is serialized.
+PX counts include direct new subdirectories. The final stage verifies
+that reserved metadata cannot intersect new payloads, all namespaces
+match the plan, and the original optical envelope remains unchanged.
+Tests cover a three-level subtree with files, both allocator kinds,
+optional Joliet and MBR/GPT, free-block accounting, cancellation and
+directory-capacity refusal. Directory and path table sectors still
+have a one-sector capacity limit; this is not a general remasterer.

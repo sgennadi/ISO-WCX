@@ -4083,6 +4083,77 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (multi_out/'AAA').is_dir()
             assert (multi_out/'NEW_DIR'/'INNER').is_dir()
             assert (multi_out/'rr-spare').read_bytes()==b'I'*B
+
+            # A whole new shared subtree and regular files in one F5/F7
+            # transaction. Child entries intentionally precede parents.
+            bridge_image.write_bytes(mkdir_root)
+            subtree_args=['add','TREE/DEEP/LEAF/ZZ.BIN',second,
+                          'mkdir','TREE/DEEP/LEAF','add','TREE/AA.BIN',first,
+                          'mkdir','TREE','mkdir','TREE/DEEP']
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *subtree_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==mkdir_root
+            run(editor,bridge_image,'batch',*subtree_args)
+            subtree=bridge_image.read_bytes()
+            assert len(subtree)==len(mkdir_root)
+            assert read_image(bridge_image)=={
+                'TREE/':None,'TREE/AA.BIN':first.read_bytes(),
+                'TREE/DEEP/':None,'TREE/DEEP/LEAF/':None,
+                'TREE/DEEP/LEAF/ZZ.BIN':second.read_bytes(),
+                'SPARE.BIN':b'I'*B}
+            assert subtree[28*B:32*B]==mkdir_root[28*B:32*B]
+            assert subtree[560*B:562*B]==mkdir_root[560*B:562*B]
+            assert subtree[563*B:564*B]==mkdir_root[563*B:564*B]
+            assert subtree[575*B:]==mkdir_root[575*B:]
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                size=struct.unpack_from('<I',subtree,vd_lba*B+132)[0]
+                assert struct.unpack_from('>I',subtree,vd_lba*B+136)[0]==size
+                mappings=[]
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    table_lba=struct.unpack_from(fmt+'I',subtree,vd_lba*B+field)[0]
+                    table=subtree[table_lba*B:table_lba*B+size]
+                    p=0
+                    entries=[]
+                    while p<len(table):
+                        n=table[p]
+                        assert n and p+8+n+(n%2)<=len(table)
+                        name=table[p+8:p+8+n]
+                        lba,number=struct.unpack_from(fmt+'IH',table,p+2)
+                        entries.append((name,lba,number))
+                        p+=8+n+(n%2)
+                    names=[b'\x00']+[v.encode('utf-16-be' if view else 'ascii')
+                                      for v in ('TREE','DEEP','LEAF')]
+                    assert [v[0] for v in entries]==names
+                    assert [v[2] for v in entries]==[1,1,2,3]
+                    assert entries[0][1]==root_lba
+                    mappings.append(entries)
+                    for i in range(1,4):
+                        lba=entries[i][1]
+                        child=subtree[lba*B:(lba+1)*B]
+                        assert struct.unpack_from('<I',child,2)[0]==lba
+                        assert struct.unpack_from('<I',child,child[0]+2)[0]==entries[i-1][1]
+                        if not view:
+                            assert px_count(child[:child[0]])==(2 if i==3 else 3)
+                            assert px_count(child[child[0]:child[0]+child[child[0]]])==3
+                assert mappings[0]==mappings[1]
+            assert struct.unpack_from('<I',subtree,lvid+80)[0]==(
+                len(mkdir_free)-(5 if root_kind=='rr-only' else 10)-8)
+            subtree_out=root/f'rr-shared-subtree-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',subtree_out)
+            assert (subtree_out/'TREE'/'AA.BIN').read_bytes()==first.read_bytes()
+            assert (subtree_out/'TREE'/'DEEP'/'LEAF'/'ZZ.BIN').read_bytes()==second.read_bytes()
+            assert (subtree_out/'rr-spare').read_bytes()==b'I'*B
+
+            # A directory overflow must reject the entire planned tree.
+            bridge_image.write_bytes(mkdir_root)
+            crowded=['mkdir','CROWD']
+            for i in range(30):
+                crowded+=['add',f'CROWD/LONG_{i:02d}_FILE.BIN',first]
+            run(editor,bridge_image,'batch',*crowded,success=False)
+            assert bridge_image.read_bytes()==mkdir_root
             # Without a safe unmapped metadata reservation, even a
             # valid empty directory must leave the entire image intact.
             no_dir_space=bytearray(mkdir_root)
