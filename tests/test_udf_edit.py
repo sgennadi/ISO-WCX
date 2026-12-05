@@ -4279,6 +4279,78 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             run(editor,bridge_image,'add','WIDE/TAIL.BIN',first,success=False)
             assert bridge_image.read_bytes()==malformed
 
+            # Grow an existing nonroot leaf by adding files beyond its
+            # original sector capacity. Its old extent and old path
+            # tables must stay byte-identical, including the old dot.
+            grow_root=bytearray(mkdir_root)
+            set_free(grow_root,[(18,14),(48,120)])
+            bridge_image.write_bytes(grow_root)
+            run(editor,bridge_image,'batch','mkdir','GROW',
+                'add','GROW/KEEP.BIN',first)
+            grow_before=bridge_image.read_bytes()
+            grow_before_free=struct.unpack_from('<I',grow_before,lvid+80)[0]
+            grow_args=[]
+            for name in reversed(wide_names):
+                grow_args+=['add','GROW/'+name,first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *grow_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==grow_before
+            run(editor,bridge_image,'batch',*grow_args)
+            grown=bridge_image.read_bytes()
+            assert len(grown)==len(grow_before)
+            grow_expected={'GROW/':None,'GROW/KEEP.BIN':first.read_bytes(),
+                           'SPARE.BIN':b'I'*B}
+            grow_expected.update({'GROW/'+name:first.read_bytes() for name in wide_names})
+            assert read_image(bridge_image)==grow_expected
+            grow_metadata=0
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                ident='GROW'.encode('utf-16-be' if view else 'ascii')
+                def leaf_record(data):
+                    pos=root_lba*B
+                    while pos<(root_lba+1)*B and data[pos]:
+                        rec=data[pos:pos+data[pos]]
+                        if rec[33:33+rec[32]]==ident:
+                            return rec
+                        pos+=data[pos]
+                    raise AssertionError('GROW record not found')
+                old_rec=leaf_record(grow_before)
+                new_rec=leaf_record(grown)
+                old_lba,old_size=(struct.unpack_from('<I',old_rec,i)[0] for i in (2,10))
+                new_lba,new_size=(struct.unpack_from('<I',new_rec,i)[0] for i in (2,10))
+                assert old_size==B and new_size>=2*B and new_size%B==0
+                assert old_lba!=new_lba
+                assert struct.unpack_from('>I',new_rec,6)[0]==new_lba
+                assert struct.unpack_from('>I',new_rec,14)[0]==new_size
+                assert new_rec[:2]==old_rec[:2] and new_rec[18:]==old_rec[18:]
+                assert grown[old_lba*B:(old_lba+1)*B]==grow_before[old_lba*B:(old_lba+1)*B]
+                at=new_lba*B
+                assert struct.unpack_from('<I',grown,at+2)[0]==new_lba
+                assert struct.unpack_from('<I',grown,at+10)[0]==new_size
+                assert struct.unpack_from('<I',grown,at+grown[at]+2)[0]==root_lba
+                if not view:
+                    assert px_count(grown[at:at+grown[at]])==2
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_table=struct.unpack_from(fmt+'I',grow_before,vd_lba*B+field)[0]
+                    new_table=struct.unpack_from(fmt+'I',grown,vd_lba*B+field)[0]
+                    assert old_table!=new_table
+                    assert grown[old_table*B:(old_table+1)*B]==grow_before[old_table*B:(old_table+1)*B]
+                    assert struct.unpack_from(fmt+'IH',grown,new_table*B+12)==(new_lba,1)
+                    assert grown[new_table*B+18:new_table*B+18+len(ident)]==ident
+                grow_metadata+=new_size//B+2
+            assert struct.unpack_from('<I',grown,lvid+80)[0]==(
+                grow_before_free-grow_metadata-2*len(wide_names))
+            assert grown[560*B:562*B]==grow_before[560*B:562*B]
+            assert grown[563*B:564*B]==grow_before[563*B:564*B]
+            assert grown[575*B:]==grow_before[575*B:]
+            grow_out=root/f'rr-shared-leaf-growth-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',grow_out)
+            assert (grow_out/'GROW'/'KEEP.BIN').read_bytes()==first.read_bytes()
+            for name in wide_names:
+                assert (grow_out/'GROW'/name).read_bytes()==first.read_bytes()
+
             # Long sibling identifiers require multi-sector path tables
             # in both views. The Joliet copies are larger and start at
             # their own independently reserved contiguous LBAs.

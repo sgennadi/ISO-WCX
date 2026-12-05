@@ -5521,6 +5521,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 Bytes original;
                 std::vector<Bytes> records;
                 std::vector<std::size_t> record_offsets;
+                const Node* node;
+                std::size_t planned_size;
+                std::uint32_t new_lba;
+                bool relocating() const { return planned_size>original.size(); }
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
@@ -5600,7 +5604,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // Repack additions within an established directory extent.
             // When only PX counts are changed, keep the original record
             // offsets (including any legal zero padding between sectors).
-            const auto existing_directory_data=[&](const RootPatch& patch) {
+            const auto existing_directory_data=[&](const RootPatch& patch,bool sizing=false) {
                 auto records=patch.records;
                 for(const auto& [key,addition]:additions) {
                     (void)key;
@@ -5634,19 +5638,23 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          "RRIP existing directory record length is invalid");
                     if(data.size()%block+entry.size()>block)
                         data.resize((data.size()+block-1)/block*block,0);
-                    need(data.size()<=patch.original.size() &&
-                         entry.size()<=patch.original.size()-data.size(),
-                         "RRIP additions exceed existing directory extent capacity");
+                    const auto limit=sizing?16u*block:patch.planned_size;
+                    need(data.size()<=limit && entry.size()<=limit-data.size(),
+                         "RRIP additions exceed bounded directory extent capacity");
                     data.insert(data.end(),entry.begin(),entry.end());
                 }
-                data.resize(patch.original.size(),0);
+                data.resize(std::max(patch.original.size(),
+                                    (data.size()+block-1)/block*block),0);
+                need(sizing || data.size()==patch.planned_size,
+                     "RRIP staged directory length differs from preflight");
                 return data;
             };
             auto plan_root=[&](const Node& root,unsigned view,const std::string& parent) {
                 need(root.directory && root.size && root.size%block==0 &&
                      root.size<=16u*block,
                      "RRIP addition needs a bounded sector-aligned existing directory");
-                RootPatch patch{std::uint64_t(root.lba)*block,view,parent,{},{},{}};
+                RootPatch patch{std::uint64_t(root.lba)*block,view,parent,{},{},{},
+                                &root,static_cast<std::size_t>(root.size),root.lba};
                 const auto span=root.size;
                 unsigned owners=0;
                 const auto count_owner=[&](const Node& node) {
@@ -5717,8 +5725,21 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                               directory_identifier(patch.records[i-1]),id)),
                          "RRIP root directory identifiers are unsorted or ambiguous");
                 }
-                (void)existing_directory_data(patch);
-                plan.metadata_writes.emplace_back(patch.at,span);
+                patch.planned_size=existing_directory_data(patch,true).size();
+                if(patch.relocating()) {
+                    // Initially relocate only a nonroot leaf in a
+                    // file-only batch targeting that one directory.
+                    // No surviving descendant dot-dot can point to
+                    // the obsolete extent in this restricted profile.
+                    need(!root_mkdir && !parent.empty() &&
+                         std::none_of(root.children.begin(),root.children.end(),
+                             [](const auto& child){return child->directory;}) &&
+                         std::all_of(additions.begin(),additions.end(),
+                             [&](const auto& item){return item.second.parent==parent;}),
+                         "RRIP directory growth requires a single existing nonroot leaf");
+                } else {
+                    plan.metadata_writes.emplace_back(patch.at,span);
+                }
                 roots.push_back(std::move(patch));
             };
             std::set<std::string> parents;
@@ -5736,9 +5757,18 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     plan_root(*supplementary,1,parent);
                 }
             }
-            // Keep every original directory extent and rebuild just the
-            // two path tables per view. A nested leaf's own PX record
-            // lives in its parent's sector; its '.' count must agree.
+            const bool leaf_growth=std::any_of(roots.begin(),roots.end(),
+                [](const RootPatch& patch){return patch.relocating();});
+            const bool rewrite_tables=root_mkdir || leaf_growth;
+            if(leaf_growth) {
+                directory_reservation.limit_lba=image.joliet?
+                    std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
+                    image.primary_volume_blocks;
+                plan.type1_fixed_metadata=&directory_reservation;
+            }
+            // Preserve the original directory topology unless a planned
+            // nonroot leaf requires a fresh extent. Old path tables and
+            // obsolete directory extents remain protected.
             const auto be32=[](const Bytes& b,std::size_t at) {
                 return (std::uint32_t(b[at])<<24)|(std::uint32_t(b[at+1])<<16)|
                        (std::uint32_t(b[at+2])<<8)|b[at+3];
@@ -5807,7 +5837,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          "shared RRIP F7 path table exceeds bounded byte budget");
                     table.resize(at+bytes,0);
                     table[at]=static_cast<unsigned char>(entry.id.size());
-                    const auto lba=entry.created?entry.node->new_lba[view]:entry.node->lba;
+                    auto lba=entry.created?entry.node->new_lba[view]:entry.node->lba;
+                    if(include_new && !entry.created) {
+                        const auto moved=std::find_if(roots.begin(),roots.end(),
+                            [&](const RootPatch& patch) {
+                                return patch.view==view && patch.node==entry.node && patch.relocating();
+                            });
+                        if(moved!=roots.end())lba=moved->new_lba;
+                    }
                     put(table,at+2,lba,4,big);
                     put(table,at+6,entry.parent,2,big);
                     std::copy(entry.id.begin(),entry.id.end(),
@@ -5830,7 +5867,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 plan_root(*directory_node(parent,view),view,parent);
                 return roots.back();
             };
-            if(root_mkdir) {
+            if(rewrite_tables) {
                 const auto increment_px=[&](Bytes& r,std::uint32_t old_links,
                                             std::uint32_t new_links) {
                     const auto id=std::size_t(r[32]);
@@ -5937,6 +5974,36 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     }
                 }
             }
+            // Record every relocated leaf's incoming parent reference
+            // before allocating. The old leaf bytes are never exempted
+            // from the original optical guard.
+            const auto validate_directory_reference=[&](const Bytes& rec,const Node& node) {
+                need(rec.size()>=34 && (rec[25]&2u) &&
+                     le(rec,2)==node.lba && be32(rec,6)==node.lba &&
+                     le(rec,10)==node.size && be32(rec,14)==node.size,
+                     "RRIP leaf relocation found an inconsistent directory reference");
+            };
+            if(leaf_growth) {
+                std::vector<std::pair<std::string,unsigned>> moved;
+                for(const auto& patch:roots)
+                    if(patch.relocating())moved.emplace_back(patch.parent,patch.view);
+                for(const auto& [key,view]:moved) {
+                    edit_tick(progress);
+                    const auto* target=directory_node(key,view);
+                    const auto ancestor=parent_path(key);
+                    const auto* parent=directory_node(ancestor,view);
+                    const auto& leaf=get_patch(key,view);
+                    validate_directory_reference(leaf.records[0],*target);
+                    validate_directory_reference(leaf.records[1],*parent);
+                    auto& incoming=get_patch(ancestor,view);
+                    const auto it=std::find(incoming.records.begin()+2,incoming.records.end(),
+                                            target->record);
+                    need(it!=incoming.records.end() &&
+                         std::find(it+1,incoming.records.end(),target->record)==incoming.records.end(),
+                         "RRIP leaf relocation has ambiguous incoming directory record");
+                    validate_directory_reference(*it,*target);
+                }
+            }
             // A single serializer is used for preflight sizing and
             // the final staged write. Preflight needs record lengths
             // only; stage assigns all directory LBAs before serializing.
@@ -6000,7 +6067,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return data;
             };
             std::array<std::uint64_t,2> new_directory_blocks{};
-            if(root_mkdir) {
+            if(rewrite_tables) {
                 // LBA and length fields have fixed record widths. The
                 // preflight sizes are therefore independent of the final
                 // assigned LBAs and other directories' computed sizes.
@@ -6013,6 +6080,9 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         new_directory_blocks[view]+=size/block;
                     }
                 }
+                for(const auto& patch:roots)
+                    if(patch.relocating())
+                        new_directory_blocks[patch.view]+=patch.planned_size/block;
                 plan.iso_metadata_blocks=0;
                 for(unsigned view=0;view<(image.joliet?2u:1u);++view)
                     plan.iso_metadata_blocks+=new_directory_blocks[view]+2u*new_table_blocks[view];
@@ -6075,7 +6145,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
                 need(bool(out),"cannot open staged RRIP root directory");
                 auto expected_descriptors=image.descriptors;
-                if(root_mkdir) {
+                if(rewrite_tables) {
                     const auto first=directory_reservation.first_lba;
                     need(first>=257 && first<=directory_reservation.limit_lba &&
                          plan.iso_metadata_blocks<=directory_reservation.limit_lba-first,
@@ -6121,6 +6191,30 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                             addition.node.new_lba[view]=static_cast<std::uint32_t>(next);
                             next+=bytes/block;
                         }
+                        for(auto& patch:roots) {
+                            if(patch.view!=view || !patch.relocating())continue;
+                            need(next<=table_lba && patch.planned_size/block<=table_lba-next,
+                                 "RRIP leaf relocation exceeds metadata reservation");
+                            patch.new_lba=static_cast<std::uint32_t>(next);
+                            next+=patch.planned_size/block;
+                            const auto change_reference=[&](Bytes& rec) {
+                                validate_directory_reference(rec,*patch.node);
+                                both(rec,2,patch.new_lba);
+                                both(rec,10,static_cast<std::uint32_t>(patch.planned_size));
+                            };
+                            change_reference(patch.records[0]);
+                            const auto ancestor=parent_path(patch.parent);
+                            const auto parent=std::find_if(roots.begin(),roots.end(),
+                                [&](const RootPatch& p){return p.parent==ancestor && p.view==view;});
+                            need(parent!=roots.end() && !parent->relocating(),
+                                 "RRIP leaf relocation lost its established parent patch");
+                            const auto it=std::find(parent->records.begin()+2,parent->records.end(),
+                                                    patch.node->record);
+                            need(it!=parent->records.end() &&
+                                 std::find(it+1,parent->records.end(),patch.node->record)==parent->records.end(),
+                                 "RRIP leaf relocation lost unique incoming record");
+                            change_reference(*it);
+                        }
                         need(next==table_lba,"shared RRIP F7 directory reservation mismatch");
                         for(const auto& [key,addition]:additions) {
                             if(!addition.node.directory)continue;
@@ -6130,6 +6224,17 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                  "shared RRIP staged directory size differs from preflight");
                             for(std::size_t offset=0;offset<data.size();offset+=block)
                                 write_reserved(std::uint64_t(addition.node.new_lba[view])+offset/block,
+                                    Bytes(data.begin()+static_cast<std::ptrdiff_t>(offset),
+                                          data.begin()+static_cast<std::ptrdiff_t>(offset+block)));
+                        }
+                        for(const auto& patch:roots) {
+                            if(patch.view!=view || !patch.relocating())continue;
+                            edit_tick(progress);
+                            const auto data=existing_directory_data(patch);
+                            need(data.size()==patch.planned_size,
+                                 "RRIP relocated leaf differs from planned extent size");
+                            for(std::size_t offset=0;offset<data.size();offset+=block)
+                                write_reserved(std::uint64_t(patch.new_lba)+offset/block,
                                     Bytes(data.begin()+static_cast<std::ptrdiff_t>(offset),
                                           data.begin()+static_cast<std::ptrdiff_t>(offset+block)));
                         }
@@ -6169,6 +6274,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 for(const auto& patch:roots) {
                     edit_tick(progress);
+                    if(patch.relocating())continue; // old directory extent stays immutable
                     auto data=existing_directory_data(patch);
                     need(data.size()==patch.original.size(),
                          "RRIP existing directory extent size changed during staging");
@@ -6196,6 +6302,21 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                      checked.boot_descriptor_lbas==image.boot_descriptor_lbas,
                      "RRIP root addition changed the optical envelope");
                 verify_fixed_partition_envelope(path,staged,image,checked,progress);
+                if(leaf_growth) {
+                    const auto primary=index_iso_tree(*checked.root);
+                    const auto supplementary=checked.rr_bridge_joliet_root?
+                        index_iso_tree(*checked.rr_bridge_joliet_root):IsoNodeIndex{};
+                    for(const auto& patch:roots) {
+                        if(!patch.relocating())continue;
+                        const auto& index=patch.view?supplementary:primary;
+                        const auto found=index.find(upper(patch.parent));
+                        need(found!=index.end() && found->second->directory &&
+                             found->second->lba==patch.new_lba &&
+                             found->second->size==patch.planned_size &&
+                             checked.read(patch.at,patch.original.size())==patch.original,
+                             "RRIP relocated directory mapping or obsolete extent differs");
+                    }
+                }
                 for(const auto& [at,sector]:expected_sectors)
                     need(checked.read(at,sector.size())==sector,
                          "RRIP added root sector differs from plan");

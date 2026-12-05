@@ -1658,3 +1658,21 @@ multi-sector path-table regression now explicitly verifies a
 four-sector primary directory paired with its three-sector Joliet
 directory, and rejects an unmatched literal supplementary name
 without altering the image.
+
+### Fixed-reservation growth of one established RRIP leaf
+
+A file-only batch targeting one existing nonroot directory without
+subdirectories may relocate that directory when its records cannot
+fit the original optical extent. Each view independently decides
+whether growth is needed. The old directory and old path table
+extents remain allocated and byte-protected. The allocator reserves
+the replacement directory extent and fresh validated path tables;
+the writer changes the relocated directory's dot record, its
+unique incoming parent record, and the corresponding table pointers.
+Dot-dot continues to describe the unchanged ancestor. Final
+validation checks the new directory mapping, original extent bytes,
+both optical views and the staged UDF data before commit. This
+profile does not relocate the root, directories with descendants,
+or directories in mixed mkdir batches. Regression coverage includes
+existing file preservation, growth beyond one sector, readback,
+allocation accounting, optional Joliet, MBR/GPT and cancellation.
