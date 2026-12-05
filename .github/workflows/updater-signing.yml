@@ -15,6 +15,8 @@ on:
       - 'tools/validate-release-candidate.py'
       - '.github/workflows/publish-signed-stable.yml'
       - 'tools/sign-release.py'
+      - 'tools/init-release-key.py'
+      - 'tests/test_release_key_init.py'
       - 'CMakeLists.txt'
   pull_request:
     paths:
@@ -29,6 +31,8 @@ on:
       - 'tools/validate-release-candidate.py'
       - '.github/workflows/publish-signed-stable.yml'
       - 'tools/sign-release.py'
+      - 'tools/init-release-key.py'
+      - 'tests/test_release_key_init.py'
       - 'CMakeLists.txt'
   workflow_dispatch:
 permissions:
@@ -46,6 +50,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-cryptography
       - name: Verify exact archive and signature binding
         run: /usr/bin/python3 tests/test_sign_release.py tools/sign-release.py
+      - name: Verify encrypted offline key initialization
+        run: /usr/bin/python3 tests/test_release_key_init.py tools/init-release-key.py
       - name: Reject unsafe release candidate provenance
         run: python3 tests/test_release_candidate.py
   windows:
