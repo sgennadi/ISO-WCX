@@ -47,6 +47,9 @@
 #ifndef ISO_WCX_BUILD_NUMBER
 #define ISO_WCX_BUILD_NUMBER 0
 #endif
+#ifndef ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX
+#define ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX ""
+#endif
 
 namespace iso_wcx {
 namespace {
@@ -325,22 +328,23 @@ void write_all(HANDLE handle,const std::vector<std::uint8_t>& data) {
         at+=written;
     }
 }
+bool release_key_configured() noexcept {
+    std::array<std::uint8_t,64> key{};
+    return signed_update::decode_public_key(ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,key);
+}
 std::filesystem::path save_verified_archive(const std::wstring& tag) {
     require(bool(update::parse_version(narrow(tag))),
             "invalid update version from GitHub");
     const auto filename=L"ISO-WCX-"+tag+L".zip";
     const auto base=L"https://github.com/sgennadi/ISO-WCX/releases/download/"+
                     tag+L"/";
-    const auto manifest=http_get(base+L"SHA256SUMS.txt",16384);
-    // Authentication is mandatory. A checksum hosted beside the ZIP cannot
-    // authenticate the publisher. No fallback to unsigned installation.
-#ifndef ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX
-#define ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX ""
-#endif
+    // Reject an unprovisioned build before performing any download.
+    // Authentication is mandatory; do not fall back after verification fails.
     std::array<std::uint8_t,64> public_key{};
     require(signed_update::decode_public_key(
                 ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,public_key),
             "signed updates are not provisioned: no trusted release public key");
+    const auto manifest=http_get(base+L"SHA256SUMS.txt",16384);
     const auto signature=http_get(base+L"SHA256SUMS.txt.sig",1024);
     require(signed_update::verify_p256_sha256(manifest,signature,public_key),
             "release signature invalid; refusing unsigned or modified update");
@@ -530,10 +534,37 @@ void scroll_control_into_view(HWND dlg,State& state,HWND control) {
     else if(bounds.right>client.right-margin)
         scroll_settings(dlg,state,SB_HORZ,bounds.right-client.right+margin);
 }
+// Manual-only builds open a fixed official release page, never an installer.
+void offer_manual_stable(HWND owner,bool ru,const std::wstring& tag) {
+    if(!update::parse_version(narrow(tag)))return;
+    if(!modern_dialog::confirm(owner,modern_dialog::Tone::information,
+            L"ISO-WCX Update",
+            tr(ru,L"Manual Stable download",L"Ручная загрузка Stable"),
+            tr(ru,L"No trusted release key is configured in this build. "
+                  L"The updater cannot authenticate the publisher or download an installer. "
+                  L"Open the official GitHub release page instead?",
+                  L"В этой сборке не настроен доверенный ключ выпуска. "
+                  L"Updater не может проверить издателя и скачать установщик. "
+                  L"Открыть официальную страницу выпуска на GitHub?"),
+            tr(ru,L"Open GitHub",L"Открыть GitHub"),
+            tr(ru,L"Later",L"Позже"),
+            tr(ru,L"Manual installation only; no archive is opened.",
+                  L"Только ручная установка; архив не открывается.")))return;
+    const auto url=L"https://github.com/sgennadi/ISO-WCX/releases/tag/"+tag;
+    const auto rc=reinterpret_cast<std::intptr_t>(
+        ShellExecuteW(owner,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL));
+    if(rc<=32)modern_dialog::notice(owner,modern_dialog::Tone::error,
+        L"ISO-WCX Update",
+        tr(ru,L"Could not open GitHub",L"Не удалось открыть GitHub"),
+        tr(ru,L"The installed plugin was not modified.",
+              L"Установленный плагин не изменён."));
+}
 void update_channel_button(HWND dlg,const State& state){
     SetDlgItemTextW(dlg,id_install,tr(state.russian,
-        state.preview_channel?L"Open RC download":L"Download update",
-        state.preview_channel?L"Открыть RC":L"Скачать обновление"));
+        state.preview_channel?L"Open RC download":
+            (release_key_configured()?L"Download update":L"Open Stable page"),
+        state.preview_channel?L"Открыть RC":
+            (release_key_configured()?L"Скачать обновление":L"Открыть Stable")));
     EnableWindow(GetDlgItem(dlg,id_install),selected_update_available(state));
 }
 void update_release_labels(HWND dlg,const State& state) {
@@ -591,9 +622,11 @@ void check_release(HWND dlg,State& state,bool forced) {
     if(selected_update_available(state))
         put_status(dlg,tr(state.russian,
             state.preview_channel?L"New RC build available (manual GitHub download).":
-                                  L"New checksum-checked Stable release available.",
+                (release_key_configured()?L"New Stable available; signature verification required.":
+                                         L"New Stable available (manual GitHub download only)."),
             state.preview_channel?L"Доступен новый RC (скачивание через GitHub).":
-                                  L"Доступна Stable-версия с проверкой контрольной суммы."));
+                (release_key_configured()?L"Доступна Stable-версия; требуется проверка подписи.":
+                                         L"Доступна Stable-версия (только ручная загрузка).")));
     else if(state.preview_channel && !state.preview_checked)
         put_status(dlg,tr(state.russian,
             L"Preview/RC check failed. Retry; Stable status may still be valid.",
@@ -639,9 +672,17 @@ void download_and_offer(HWND dlg,State& state) {
             }
         }
     }else if(!state.latest_tag.empty()){
+        if(!release_key_configured()){
+            offer_manual_stable(dlg,state.russian,state.latest_tag);
+            put_status(dlg,tr(state.russian,
+                L"Stable: manual download only (no trusted key).",
+                L"Stable: только ручная загрузка (нет доверенного ключа)."));
+            update_channel_button(dlg,state);
+            return;
+        }
         put_status(dlg,tr(state.russian,
-              L"Downloading Stable release and verifying SHA-256...",
-              L"Скачивание Stable и проверка SHA-256..."));
+              L"Downloading Stable; verifying signature and SHA-256...",
+              L"Скачивание Stable; проверка подписи и SHA-256..."));
         try {
             const auto verified=save_verified_archive(state.latest_tag);
             // A verified download is not an installation decision. The user
@@ -649,13 +690,14 @@ void download_and_offer(HWND dlg,State& state) {
             // button) without opening any executable or installer archive.
             const bool open_installer=modern_dialog::confirm(
                 dlg,modern_dialog::Tone::success,L"ISO-WCX Update",
-                tr(state.russian,L"Stable checksum matched",
-                                 L"Контрольная сумма Stable совпала"),
+                tr(state.russian,L"Stable signature and checksum verified",
+                                 L"Подпись и контрольная сумма Stable проверены"),
                 tr(state.russian,
-                   L"The Stable ZIP matches its published SHA-256 checksum. "
-                   L"This does not authenticate the publisher. "
+                   L"The manifest signature matches the trusted release key "
+                   L"and the Stable ZIP matches its SHA-256 checksum. "
                    L"Open the archive in Total Commander now?",
-                   L"Stable ZIP скачан, контрольная сумма SHA-256 проверена. "
+                   L"Подпись манифеста проверена доверенным ключом, "
+                   L"контрольная сумма SHA-256 архива совпала. "
                    L"Открыть архив в Total Commander сейчас?"),
                 tr(state.russian,L"Open installer",L"Открыть установщик"),
                 tr(state.russian,L"Later",L"Позже"),
@@ -678,17 +720,17 @@ void download_and_offer(HWND dlg,State& state) {
             }
         }catch(...) {
             put_status(dlg,tr(state.russian,
-                  L"Stable download or SHA-256 verification failed.",
-                  L"Ошибка скачивания Stable или проверки SHA-256."));
+                  L"Stable download, signature or SHA-256 verification failed.",
+                  L"Ошибка скачивания Stable, проверки подписи или SHA-256."));
             modern_dialog::notice(dlg,modern_dialog::Tone::error,
                 L"ISO-WCX Update",
                 tr(state.russian,L"Stable update unavailable",
                                  L"Не удалось подготовить Stable"),
                 tr(state.russian,
-                   L"The download failed or the SHA-256 checksum was invalid. "
-                   L"The installed plugin was not modified.",
-                   L"Ошибка скачивания или неверная контрольная сумма SHA-256. "
-                   L"Установленный плагин не изменён."));
+                   L"The download or signature/checksum verification failed. "
+                   L"No unsigned fallback is allowed. The installed plugin was not modified.",
+                   L"Ошибка скачивания, проверки подписи или контрольной суммы. "
+                   L"Загрузка без проверки подписи запрещена. Плагин не изменён."));
         }
     }
     update_channel_button(dlg,state);
@@ -931,12 +973,15 @@ DWORD WINAPI background_worker(LPVOID argument) {
             if(parsed && (update::newer(*parsed,installed) ||
                           (ISO_WCX_RC_NUMBER>0 && *parsed==installed)) &&
                !has_notified(tag) && read_dword(L"AutoCheck",1)) {
-                record_notified(tag);
+                if(!release_key_configured()){
+                    record_notified(tag);
+                    offer_manual_stable(nullptr,russian(),tag);
+                }else{
                 const auto message=std::wstring(tr(russian(),
                   L"New Stable ISO-WCX: ",L"Новый ISO-WCX Stable: "))+tag+
                   tr(russian(),
-                     L"\nDownload and verify SHA-256? Confirm install in TC.",
-                     L"\nСкачать и проверить SHA-256? Установка через TC.");
+                     L"\nDownload and verify the signature and SHA-256? Confirm install in TC.",
+                     L"\nСкачать и проверить подпись и SHA-256? Установка через TC.");
                 if(modern_dialog::confirm(nullptr,modern_dialog::Tone::information,
                           L"ISO-WCX Update",
                           tr(russian(),L"New Stable release",L"Новая Stable-версия"),
@@ -945,7 +990,9 @@ DWORD WINAPI background_worker(LPVOID argument) {
                           tr(russian(),L"Later",L"Позже"),
                           tr(russian(),L"Install through Total Commander with confirmation.",
                                        L"Установка подтверждается в Total Commander."))){
+                    try {
                     const auto verified=save_verified_archive(tag);
+                    record_notified(tag);
                     // A background "Download and verify" consent is not
                     // consent to open the installer. Escape and Later keep
                     // the verified ZIP on disk without launching anything.
@@ -966,6 +1013,16 @@ DWORD WINAPI background_worker(LPVOID argument) {
                                L"Установка требует отдельного подтверждения "
                                L"в Total Commander.")))
                         open_in_totalcmd(nullptr,verified);
+                    }catch(const std::exception&){
+                        // Keep the tag eligible for a later retry; do not
+                        // silently fall back to an unauthenticated installer.
+                        modern_dialog::notice(nullptr,modern_dialog::Tone::error,
+                            L"ISO-WCX Update",
+                            tr(russian(),L"Stable verification failed",L"Ошибка проверки Stable"),
+                            tr(russian(),L"Download or signature/checksum verification failed. No installer was opened.",
+                                         L"Ошибка скачивания или проверки подписи/контрольной суммы. Установщик не открыт."));
+                    }
+                }else record_notified(tag);
                 }
             }
         }
@@ -1000,7 +1057,9 @@ INT_PTR CALLBACK dialog_proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
              id_channel,114,77,238,130);
         if(const auto channel=GetDlgItem(dlg,id_channel)){
             SendMessageW(channel,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(
-                tr(state->russian,L"Stable (verified)",L"Stable (проверенный)")));
+                tr(state->russian,
+                    release_key_configured()?L"Stable (signed verification)":L"Stable (manual download)",
+                    release_key_configured()?L"Stable (проверка подписи)":L"Stable (ручная загрузка)")));
             SendMessageW(channel,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(
                 tr(state->russian,L"Preview / Release Candidate (RC)",
                                    L"Preview / Release Candidate (RC)")));
@@ -1147,9 +1206,11 @@ INT_PTR CALLBACK dialog_proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
             update_channel_button(dlg,*state);
             put_status(dlg,tr(state->russian,
                 state->preview_channel?L"Preview/RC selected. Only manual RC installation is offered.":
-                                       L"Stable selected. Downloads are SHA-256 verified.",
+                    (release_key_configured()?L"Stable selected. Signature and SHA-256 required.":
+                                              L"Stable selected. Manual GitHub download only."),
                 state->preview_channel?L"Выбран Preview/RC: установка вручную через GitHub.":
-                                       L"Выбран Stable: загрузка с проверкой SHA-256."));
+                    (release_key_configured()?L"Выбран Stable: обязательная проверка подписи и SHA-256.":
+                                              L"Выбран Stable: только ручная загрузка через GitHub.")));
             return TRUE;
         }
         if(cmd==id_check) {check_release(dlg,*state,true);return TRUE;}
