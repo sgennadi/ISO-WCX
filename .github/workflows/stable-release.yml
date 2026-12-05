@@ -32,7 +32,7 @@ permissions:
 concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
-  # Final publishing is serialized by the release job's tag-specific lock.
+  # Publication is a separate, manually approved signed-release workflow.
   group: iso-wcx-v0.21.1-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -44,8 +44,25 @@ jobs:
   diagnostics:
     name: Verify submitted ISO-WCX error reports before Stable builds
     runs-on: ubuntu-24.04
+    outputs:
+      public_key: ${{ steps.release_key.outputs.public_key }}
     steps:
       - uses: actions/checkout@v7
+      - name: Snapshot independently provisioned public release key
+        id: release_key
+        env:
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          pin="${RELEASE_PUBLIC_KEY,,}"
+          if [[ -n "$pin" && ! "$pin" =~ ^[0-9a-f]{128}$ ]]; then
+            echo "Invalid public release key configuration" >&2
+            exit 1
+          fi
+          printf 'public_key=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+          if [[ -z "$pin" ]]; then
+            echo "::notice::Unprovisioned build; candidate is not eligible for signed publication."
+          fi
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions
@@ -71,7 +88,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Configure Visual Studio 2026 with actual C++26 draft flags
-        run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=26
+        shell: pwsh
+        env:
+          RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
+        run: |
+          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=26 "-DISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX=$env:RELEASE_PUBLIC_KEY"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake failed' }
+          $cache = Get-Content build/CMakeCache.txt
+          if ($cache -notcontains "ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX:STRING=$env:RELEASE_PUBLIC_KEY") { throw 'Release key cache mismatch' }
       - name: Verify VS2026 generator, requested dialect and MSVC 19.50+
         shell: pwsh
         run: |
@@ -315,7 +339,7 @@ jobs:
 
   package:
     name: Verify Stable installable ZIP
-    needs: [windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd]
+    needs: [diagnostics, windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -326,6 +350,8 @@ jobs:
           path: binaries
           merge-multiple: true
       - name: Build and verify ZIP and SHA256
+        env:
+          RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
           python3 tests/test_release_metadata.py 0.21.1
@@ -342,82 +368,38 @@ jobs:
           mkdir -p dist
           cp binaries/ISO-WCX.wcx binaries/ISO-WCX.wcx64 dist/
           cp pluginst.inf INSTALL_EN.txt INSTALL_RU.txt PREVIEW.md \
-             THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md dist/
+             LICENSE THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md dist/
           (cd dist && zip -9 "../${ISO_WCX_RELEASE_FILE}" \
             pluginst.inf ISO-WCX.wcx ISO-WCX.wcx64 \
             INSTALL_EN.txt INSTALL_RU.txt PREVIEW.md \
-            THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md)
+            LICENSE THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md)
           unzip -t "${ISO_WCX_RELEASE_FILE}"
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx'
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx64'
           sha256sum "${ISO_WCX_RELEASE_FILE}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - name: Upload Stable installer
+          jq -n --arg tag "$ISO_WCX_RELEASE_TAG" --arg commit "$GITHUB_SHA" \
+            --arg public_key_hex "$RELEASE_PUBLIC_KEY" \
+            '{tag:$tag,commit:$commit,public_key_hex:$public_key_hex}' > RELEASE_CANDIDATE.json
+      - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
           name: ISO-WCX-Installable-v0.21.1-Stable
           path: |
             ISO-WCX-v0.21.1.zip
             SHA256SUMS.txt
+            RELEASE_CANDIDATE.json
           if-no-files-found: error
           retention-days: 90
 
-  release:
-    name: Publish Stable v0.21.1 only after all checks succeed
+  release-handoff:
+    name: Stable candidate handoff (no publication)
     needs: [package]
     if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
-    concurrency:
-      # Only one publish job per immutable version. Every main commit must
-      # still pass the complete matrix and package gate before arriving here.
-      group: iso-wcx-publish-v0.21.1
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: ISO-WCX-Installable-v0.21.1-Stable
-          path: release-asset
-      - name: Publish unique tagged GitHub Stable release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test -s release-asset/"${ISO_WCX_RELEASE_FILE}"
-          test -s release-asset/SHA256SUMS.txt
-          if gh release view "${ISO_WCX_RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "::notice::${ISO_WCX_RELEASE_TAG} is already published and immutable; tested source changes will ship in a later version."
-            exit 0
-          fi
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ISO_WCX_RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "Version tag exists without a release; refusing to overwrite it." >&2
-            exit 1
-          fi
-          gh release create "${ISO_WCX_RELEASE_TAG}" \
-            "release-asset/${ISO_WCX_RELEASE_FILE}" \
-            release-asset/SHA256SUMS.txt \
-            --target "${GITHUB_SHA}" \
-            --title "ISO-WCX v0.21.1 - Guarded ISO/WIM F5, modern Configure and WCX repair" \
-            --notes-file RELEASE_NOTES.md \
-            --latest
-          gh release view "${ISO_WCX_RELEASE_TAG}" --json url,tagName,isPrerelease
-
-  repository-about:
-    name: Update GitHub About when admin token is configured
-    needs: [release]
-    if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
     runs-on: ubuntu-24.04
     steps:
-      - name: Synchronize repository description (optional admin permission)
-        env:
-          GH_TOKEN: ${{ secrets.ISO_WCX_REPO_ADMIN_TOKEN }}
+      - name: Require offline signing and separate publication approval
         run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "ISO_WCX_REPO_ADMIN_TOKEN is not configured; README and release notes were updated."
-            echo "GitHub About requires a token with repository Administration: write."
-            exit 0
-          fi
-          gh api -X PATCH "repos/${GITHUB_REPOSITORY}" \
-            -f description='ISO-WCX - native C++26 draft Total Commander plugin (Win32/x64): ISO/UDF, WIM/ESD/SWM, IMA/IMG/BIF/IMZ, VHD/VHDX. No external runtime tools.'
+          echo "Candidate built from $GITHUB_SHA in run $GITHUB_RUN_ID."
+          echo "Download the candidate, sign its exact manifest offline, then dispatch Publish signed Stable."
+          echo "This workflow has read-only permissions and cannot publish a release."

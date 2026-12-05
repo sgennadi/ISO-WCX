@@ -66,3 +66,38 @@ Python signer. It rejects newline normalization and swapped signature
 halves. The fixed public key belongs to an ephemeral test key and must
 never be used as a production pin. The Linux job tests the offline signer
 against disposable keys and altered archive/manifest/signature cases.
+
+## Protected publication handoff
+
+The Stable build workflow is read-only and produces a candidate ZIP,
+SHA256SUMS.txt and RELEASE_CANDIDATE.json. Both packaged Windows architectures
+use the same public key snapshot from repository variable
+`ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX`. An empty pin is permitted for tests
+but cannot be published through the signed release workflow.
+
+Before deploying the publisher:
+
+1. Independently provision the production key offline. Set only its 128-hex
+   public X||Y coordinates in the repository variable. Never upload the private
+   key to GitHub.
+2. Configure the GitHub environment `stable-release` with required reviewers,
+   restrict deployments to protected main, and protect main/workflow changes.
+   Creating the workflow does not configure these protections.
+3. Run the Stable candidate workflow on main at the intended new version.
+   Wait until the full matrix and packaging are successful. Download the
+   candidate from that run, check its recorded commit and key, and sign the
+   exact manifest offline. Keep the signature file unchanged.
+4. Manually dispatch **Publish signed Stable** on the same main commit with
+   the successful build run ID and the 128-character hexadecimal representation
+   of the 64-byte signature (e.g. `xxd -p -c 64 SHA256SUMS.txt.sig`).
+   The signature is public; the private key must never enter the workflow.
+
+The publisher rejects PR artifacts, other workflows, stale source commits,
+failed runs, duplicate/expired candidate artifacts, missing or changed public
+keys, incorrect version metadata, invalid signatures and altered archives.
+It creates a new tag atomically and refuses any existing tag, including
+v0.21.1. If publication fails after tag creation, it deliberately leaves the
+tag untouched; inspect the incomplete release and recover manually rather
+than rewriting version history. The release carries the combined ZIP,
+SHA256SUMS.txt and SHA256SUMS.txt.sig. No signing key is provisioned by this
+change. Advance release metadata to a new version only after validation.

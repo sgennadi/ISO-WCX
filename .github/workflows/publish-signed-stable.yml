@@ -1,0 +1,121 @@
+name: Publish signed Stable
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Stable candidate workflow run ID on current main
+        required: true
+        type: string
+      signature_hex:
+        description: Offline raw ECDSA signature (128 hexadecimal characters; not a secret)
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: iso-wcx-signed-stable-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    name: Verify and publish an immutable signed Stable release
+    if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: stable-release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check trusted build provenance
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+          SIGNATURE_HEX: ${{ inputs.signature_hex }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          [[ "$RELEASE_PUBLIC_KEY" =~ ^[0-9a-fA-F]{128}$ ]]
+          [[ "$SIGNATURE_HEX" =~ ^[0-9a-fA-F]{128}$ ]]
+          version="$(sed -n 's/^version=//p' pluginst.inf | tr -d '\r')"
+          [[ "$version" =~ ^[0-9]{1,7}\.[0-9]{1,7}\.[0-9]{1,7}$ ]]
+          python3 tests/test_release_metadata.py "$version"
+          tag="v$version"
+          workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stable-release.yml" --jq '.id')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/stable-run.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg commit "$GITHUB_SHA" \
+            --argjson workflow_id "$workflow_id" \
+            '.workflow_id==$workflow_id and .head_repository.full_name==$repo and
+             .head_branch=="main" and .head_sha==$commit and .status=="completed" and
+             .conclusion=="success" and (.event=="push" or .event=="workflow_dispatch")' \
+            "$RUNNER_TEMP/stable-run.json" >/dev/null
+          artifact="ISO-WCX-Installable-$tag-Stable"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" \
+            --paginate --slurp | jq -e --arg name "$artifact" \
+            '[.[].artifacts[] | select(.name==$name and .expired==false)] | length==1' >/dev/null
+          printf 'run_id=%s\ntag=%s\nartifact=%s\n' "$BUILD_RUN_ID" "$tag" "$artifact" >> "$GITHUB_OUTPUT"
+      - name: Download exact tested candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.candidate.outputs.artifact }}
+          run-id: ${{ steps.candidate.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: release-asset
+      - name: Install independent signature verifier
+        run: |
+          bash .github/scripts/prepare-ubuntu-apt.sh
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Verify build key, exact manifest and detached signature
+        env:
+          TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+          SIGNATURE_HEX: ${{ inputs.signature_hex }}
+        run: |
+          set -euo pipefail
+          pin="${RELEASE_PUBLIC_KEY,,}"
+          [[ "$pin" =~ ^[0-9a-f]{128}$ ]]
+          [[ "$SIGNATURE_HEX" =~ ^[0-9a-fA-F]{128}$ ]]
+          jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" --arg pin "$pin" \
+            '. == {tag:$tag,commit:$commit,public_key_hex:$pin}' \
+            release-asset/RELEASE_CANDIDATE.json >/dev/null
+          test ! -e release-asset/SHA256SUMS.txt.sig
+          printf '%s' "$SIGNATURE_HEX" | xxd -r -p > release-asset/SHA256SUMS.txt.sig
+          /usr/bin/python3 tools/sign-release.py verify --directory release-asset --tag "$TAG" --public-key-hex "$pin"
+      - name: Publish only a new immutable signed tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Atomic ref creation fails if any existing tag (including v0.21.1) exists.
+          # Never move or replace an existing tag/release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          gh release create "$TAG" --verify-tag \
+            "release-asset/ISO-WCX-$TAG.zip" release-asset/SHA256SUMS.txt release-asset/SHA256SUMS.txt.sig \
+            --title "ISO-WCX $TAG" --notes-file RELEASE_NOTES.md --latest
+
+  repository-about:
+    name: Update GitHub About when admin token is configured
+    needs: [publish]
+    if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Synchronize repository description (optional admin permission)
+        env:
+          GH_TOKEN: ${{ secrets.ISO_WCX_REPO_ADMIN_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No repository admin token configured; skipping About."
+            exit 0
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}" \
+            -f description='ISO-WCX - native C++26 draft Total Commander plugin (Win32/x64): ISO/UDF, WIM/ESD/SWM, IMA/IMG/BIF/IMZ, VHD/VHDX. No external runtime tools.'
