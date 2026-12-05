@@ -153,8 +153,8 @@ jobs:
           # Keep Stable pluginst.inf separate; render RC1 metadata only in the Preview ZIP.
           python3 -c 'from pathlib import Path; s=Path("pluginst-preview.inf.in").read_text(); s=s.replace("@ISO_WCX_VERSION_DISPLAY@", "v0.21.2 RC1 (Build ${{ github.run_number }})").replace("@ISO_WCX_VERSION_INI@", "0.21.2"); Path("package/pluginst.inf").write_text(s)'
           grep -Fxq 'version=0.21.2' package/pluginst.inf
-          cp PREVIEW.md INSTALL_RU.txt INSTALL_EN.txt THIRD_PARTY_NOTICES.txt ISO-WCX-F5-Repair.ps1 package/
-          (cd package && zip -9 "../ISO-WCX-v0.21.2-RC1-B${{ github.run_number }}.zip" pluginst.inf PREVIEW.md INSTALL_RU.txt INSTALL_EN.txt THIRD_PARTY_NOTICES.txt ISO-WCX-F5-Repair.ps1 ISO-WCX.wcx ISO-WCX.wcx64)
+          cp PREVIEW.md INSTALL_RU.txt INSTALL_EN.txt LICENSE THIRD_PARTY_NOTICES.txt ISO-WCX-F5-Repair.ps1 package/
+          (cd package && zip -9 "../ISO-WCX-v0.21.2-RC1-B${{ github.run_number }}.zip" pluginst.inf PREVIEW.md INSTALL_RU.txt INSTALL_EN.txt LICENSE THIRD_PARTY_NOTICES.txt ISO-WCX-F5-Repair.ps1 ISO-WCX.wcx ISO-WCX.wcx64)
           unzip -t "ISO-WCX-v0.21.2-RC1-B${{ github.run_number }}.zip"
           unzip -Z1 "ISO-WCX-v0.21.2-RC1-B${{ github.run_number }}.zip" | grep -qx 'THIRD_PARTY_NOTICES.txt'
           unzip -Z1 "ISO-WCX-v0.21.2-RC1-B${{ github.run_number }}.zip" | grep -qx 'ISO-WCX-F5-Repair.ps1'

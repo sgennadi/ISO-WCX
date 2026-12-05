@@ -1,0 +1,27 @@
+name: Installer package validation
+on:
+  push:
+    branches: ['work/updater-*']
+    paths:
+      - 'tests/test_installer_zip.py'
+      - '.github/workflows/installer-package.yml'
+  pull_request:
+    paths:
+      - 'tests/test_installer_zip.py'
+      - '.github/workflows/installer-package.yml'
+      - '.github/workflows/stable-release.yml'
+      - '.github/workflows/wcx-preview.yml'
+      - '.github/workflows/publish-signed-stable.yml'
+      - 'pluginst.inf'
+      - 'pluginst-preview.inf.in'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate Stable and Preview package contracts
+        run: python3 tests/test_installer_zip.py --selftest

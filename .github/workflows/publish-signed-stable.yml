@@ -84,6 +84,7 @@ jobs:
           test ! -e release-asset/SHA256SUMS.txt.sig
           printf '%s' "$SIGNATURE_HEX" | xxd -r -p > release-asset/SHA256SUMS.txt.sig
           /usr/bin/python3 tools/sign-release.py verify --directory release-asset --tag "$TAG" --public-key-hex "$pin"
+          python3 tests/test_installer_zip.py "release-asset/ISO-WCX-$TAG.zip" "${TAG#v}" 0 0
       - name: Publish only a new immutable signed tag
         env:
           GH_TOKEN: ${{ github.token }}
