@@ -3882,11 +3882,71 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 assert not (rr_deleted_out/'FRAG.BIN').exists()
                 assert (rr_deleted_out/'rr-spare').read_bytes()==b'I'*B
 
-                # Replacement of an existing Level-3 file remains outside
-                # the bounded delete-only input profile.
-                bridge_image.write_bytes(rr_frag_added)
-                run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source,success=False)
-                assert bridge_image.read_bytes()==rr_frag_added
+                # Replace the old chain with a newly allocated fragmented
+                # chain or a single short record. Keep old payload bytes
+                # and every nonmapping byte of the original RRIP record.
+                for rr_replacement in (b'R'*B+b'S'*B+b'T'*B+b'U'*B+b'NEW END',
+                                       b'SHORT RRIP REPLACEMENT'):
+                    bridge_image.write_bytes(rr_frag_added)
+                    rr_fragment_source.write_bytes(rr_replacement)
+                    result=run(editor,bridge_image,'batchcancelstagedfixed',
+                               'add','FRAG.BIN',rr_fragment_source,success=False)
+                    assert result.returncode==3,(result.stdout,result.stderr)
+                    assert bridge_image.read_bytes()==rr_frag_added
+                    run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source)
+                    rr_frag_replaced=bridge_image.read_bytes()
+                    assert len(rr_frag_replaced)==len(rr_frag_added)
+                    assert read_image(bridge_image)=={
+                        'FRAG.BIN':rr_replacement,'SPARE.BIN':b'I'*B}
+                    assert struct.unpack_from('<I',rr_frag_replaced,lvid+80)[0]==(
+                        struct.unpack_from('<I',rr_frag_added,lvid+80)[0]+5-
+                        (len(rr_replacement)+B-1)//B-
+                        (2 if root_kind=='rr-only' else 4))
+                    for lba,size,_ in previous_sections:
+                        span=(size+B-1)//B*B
+                        assert rr_frag_replaced[lba*B:lba*B+span]==rr_frag_added[lba*B:lba*B+span]
+                    for view,vd_lba in ((0,16),(1,18)):
+                        if view and root_kind=='rr-only':continue
+                        ident='FRAG.BIN;1'.encode('utf-16-be' if view else 'ascii')
+                        def chain(data):
+                            root_lba=struct.unpack_from('<I',data,vd_lba*B+158)[0]
+                            root_bytes=struct.unpack_from('<I',data,vd_lba*B+166)[0]
+                            root_start=root_lba*B
+                            pos=0;records=[]
+                            while pos<root_bytes:
+                                at=root_start+pos;n=data[at]
+                                if not n:
+                                    pos=(pos//B+1)*B
+                                    continue
+                                assert n>=34 and pos%B+n<=B
+                                rec=data[at:at+n]
+                                if rec[33:33+rec[32]]==ident:records.append(rec)
+                                pos+=n
+                            return records
+                        original=chain(rr_frag_added)
+                        replaced=chain(rr_frag_replaced)
+                        assert len(original)>1 and replaced
+                        assert (len(replaced)>1)==(len(rr_replacement)>B)
+                        actual=b''
+                        for idx,rec in enumerate(replaced):
+                            lba=struct.unpack_from('<I',rec,2)[0]
+                            size=struct.unpack_from('<I',rec,10)[0]
+                            assert struct.unpack_from('>I',rec,6)[0]==lba
+                            assert struct.unpack_from('>I',rec,14)[0]==size
+                            assert bool(rec[25]&128)==(idx+1<len(replaced))
+                            assert all(lba!=old_lba for old_lba,_,_ in previous_sections)
+                            normalized=bytearray(rec)
+                            normalized[2:18]=original[0][2:18]
+                            normalized[25]=original[0][25]
+                            assert normalized==original[0]
+                            actual+=rr_frag_replaced[lba*B:lba*B+size]
+                        assert actual==rr_replacement
+                    assert rr_frag_replaced[563*B:564*B]==rr_frag_added[563*B:564*B]
+                    assert rr_frag_replaced[575*B:]==rr_frag_added[575*B:]
+                    rr_replaced_out=root/f'rr-fragmented-replace-{root_kind}-{table_allocator}-{len(rr_replacement)}'
+                    run(inspector,bridge_image,'--extract',rr_replaced_out)
+                    assert (rr_replaced_out/'FRAG.BIN').read_bytes()==rr_replacement
+                    assert (rr_replaced_out/'rr-spare').read_bytes()==b'I'*B
 
             # One transaction creates multiple shared records. Input
             # order is intentionally opposite to identifier order.
