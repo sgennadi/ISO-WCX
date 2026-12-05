@@ -4131,7 +4131,21 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             # recursive removal alone, with replacement of a survivor,
             # and with replacement plus a newly created sibling tree.
             rr_l3_tree_before=bytearray(rr_l3_after)
-            set_free(rr_l3_tree_before,[(200,8),(216,4),(224,4),(232,4)])
+            # Reserve enough fresh, disjoint space for the worst case:
+            # 13 payload sectors, sibling F5/F7 metadata and both endian
+            # path tables for both optical views. Retired sectors cannot
+            # be reused inside the same transaction. Keep every free run
+            # smaller than 13 sectors to force a fragmented replacement.
+            set_free(rr_l3_tree_before,[(192,4),(200,8),(210,4),(216,4),
+                                        (224,4),(232,4),(240,4)])
+            # Keep a separate true exhaustion case: no complete staging
+            # plan can fit and the original image must remain byte-identical.
+            rr_l3_exhausted=bytearray(rr_l3_after)
+            set_free(rr_l3_exhausted,[(240,1)])
+            bridge_image.write_bytes(rr_l3_exhausted)
+            run(editor,bridge_image,'batch','delete','EXTRA','delete','EXTRA/NEW.BIN',
+                'add','FRAG.BIN',rr_l3_new_source,success=False)
+            assert bridge_image.read_bytes()==rr_l3_exhausted
             for tree_mode in ('delete','replace','mixed'):
                 bridge_image.write_bytes(rr_l3_tree_before)
                 rr_l3_tree_args=['delete','EXTRA','delete','EXTRA/NEW.BIN']
@@ -4144,7 +4158,8 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     rr_l3_tree_expected.update({'NEXT/':None,'NEXT/FILE.BIN':rr_l3_short_payload})
                 result=run(editor,bridge_image,'batchcancelstagedfixed',
                            *rr_l3_tree_args,success=False)
-                assert result.returncode==3,(result.stdout,result.stderr)
+                assert result.returncode==3,(root_kind,table_allocator,tree_mode,
+                                             result.stdout,result.stderr)
                 assert bridge_image.read_bytes()==rr_l3_tree_before
                 run(editor,bridge_image,'batch',*rr_l3_tree_args)
                 rr_l3_tree_after=bridge_image.read_bytes()
