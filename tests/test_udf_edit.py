@@ -4351,6 +4351,142 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 for name in grow_names:
                     assert (out/growth_parent/name).read_bytes()==first.read_bytes()
 
+            # Simultaneously grow the root and its existing child. In a
+            # mixed F5/F7 batch, their PX counts and incoming extents
+            # change together, and new child backlinks use the new LBA.
+            for mixed_growth in (False,True):
+                multi_base=bytearray(mkdir_root)
+                set_free(multi_base,[(18,14),(48,150)])
+                bridge_image.write_bytes(multi_base)
+                run(editor,bridge_image,'batch','mkdir','NEW_DIR',
+                    'mkdir','NEW_DIR/INNER')
+                multi_before=bridge_image.read_bytes()
+                multi_expected={'NEW_DIR/':None,'NEW_DIR/INNER/':None,
+                                'SPARE.BIN':b'I'*B}
+                multi_growth_args=[]
+                for name in reversed(grow_names):
+                    multi_growth_args+=['add',name,first,
+                                        'add','NEW_DIR/'+name,first]
+                    multi_expected[name]=first.read_bytes()
+                    multi_expected['NEW_DIR/'+name]=first.read_bytes()
+                if mixed_growth:
+                    multi_growth_args+=['add','NEW_DIR/EXTRA/FILE.BIN',first,
+                                        'mkdir','NEW_DIR/EXTRA','mkdir','ROOT_EXTRA']
+                    multi_expected.update({'NEW_DIR/EXTRA/':None,'ROOT_EXTRA/':None,
+                                           'NEW_DIR/EXTRA/FILE.BIN':first.read_bytes()})
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *multi_growth_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==multi_before
+                run(editor,bridge_image,'batch',*multi_growth_args)
+                multi_after=bridge_image.read_bytes()
+                assert len(multi_after)==len(multi_before)
+                assert read_image(bridge_image)==multi_expected
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    fmt_name='utf-16-be' if view else 'ascii'
+                    def path_entries(raw,big):
+                        fmt='>' if big else '<'
+                        size=struct.unpack_from('<I',raw,vd_lba*B+132)[0]
+                        assert struct.unpack_from('>I',raw,vd_lba*B+136)[0]==size
+                        start=struct.unpack_from(fmt+'I',raw,vd_lba*B+(148 if big else 140))[0]
+                        data=raw[start*B:start*B+size]
+                        entries=[]
+                        p=0
+                        while p<len(data):
+                            n=data[p]
+                            assert n and p+8+n+(n%2)<=len(data)
+                            loc,parent=struct.unpack_from(fmt+'IH',data,p+2)
+                            name=data[p+8:p+8+n]
+                            if not entries:
+                                assert name==b'\x00' and parent==1
+                                key=''
+                            else:
+                                assert 1<=parent<=len(entries)
+                                base=entries[parent-1][0]
+                                leaf=name.decode(fmt_name)
+                                key=base+'/'+leaf if base else leaf
+                            entries.append((key,loc,parent))
+                            p+=8+n+(n%2)
+                        return start,size,entries
+                    old_start,old_bytes,old_entries=path_entries(multi_before,False)
+                    new_start,new_bytes,new_entries=path_entries(multi_after,False)
+                    old_dirs={key:loc for key,loc,_ in old_entries}
+                    new_dirs={key:loc for key,loc,_ in new_entries}
+                    assert set(new_dirs)==({'','NEW_DIR','NEW_DIR/INNER',
+                                           'NEW_DIR/EXTRA','ROOT_EXTRA'} if mixed_growth
+                                          else set(old_dirs))
+                    for big in (False,True):
+                        old_start,old_bytes,entries=path_entries(multi_before,big)
+                        new_start,new_bytes,actual=path_entries(multi_after,big)
+                        assert entries==old_entries and actual==new_entries
+                        assert old_start!=new_start
+                        count=(old_bytes+B-1)//B
+                        assert multi_after[old_start*B:(old_start+count)*B]==multi_before[old_start*B:(old_start+count)*B]
+                    def directory_records(raw,lba):
+                        size=struct.unpack_from('<I',raw,lba*B+10)[0]
+                        assert size and size%B==0
+                        result=[]
+                        for at in range(lba*B,lba*B+size,B):
+                            p=0
+                            sector=raw[at:at+B]
+                            while p<B and sector[p]:
+                                n=sector[p]
+                                assert n>=34 and p+n<=B
+                                result.append(sector[p:p+n])
+                                p+=n
+                            assert sector[p:]==bytes(B-p)
+                        return result
+                    def verify_mapping(rec,lba,size):
+                        assert struct.unpack_from('<I',rec,2)[0]==lba
+                        assert struct.unpack_from('>I',rec,6)[0]==lba
+                        assert struct.unpack_from('<I',rec,10)[0]==size
+                        assert struct.unpack_from('>I',rec,14)[0]==size
+                    for key in ('','NEW_DIR'):
+                        old_lba,new_lba=old_dirs[key],new_dirs[key]
+                        assert new_lba!=old_lba
+                        assert multi_after[old_lba*B:(old_lba+1)*B]==multi_before[old_lba*B:(old_lba+1)*B]
+                        recs=directory_records(multi_after,new_lba)
+                        size=struct.unpack_from('<I',recs[0],10)[0]
+                        assert size>=2*B
+                        verify_mapping(recs[0],new_lba,size)
+                        parent='' # root is the parent of both these directories
+                        parent_lba=new_dirs[parent]
+                        parent_size=struct.unpack_from('<I',multi_after,parent_lba*B+10)[0]
+                        verify_mapping(recs[1],parent_lba,parent_size)
+                        if key:
+                            incoming=[r for r in directory_records(multi_after,parent_lba)[2:]
+                                      if r[33:33+r[32]]==key.encode(fmt_name)]
+                            assert len(incoming)==1
+                            verify_mapping(incoming[0],new_lba,size)
+                            if not view:
+                                assert px_count(recs[0])==(4 if mixed_growth else 3)
+                                assert px_count(incoming[0])==(4 if mixed_growth else 3)
+                        else:
+                            verify_mapping(multi_after[vd_lba*B+156:vd_lba*B+190],
+                                           new_lba,size)
+                    assert new_dirs['NEW_DIR/INNER']==old_dirs['NEW_DIR/INNER']
+                    for key in ('NEW_DIR/INNER','NEW_DIR/EXTRA','ROOT_EXTRA'):
+                        if key not in new_dirs:continue
+                        parent=key.rpartition('/')[0]
+                        parent_lba=new_dirs[parent]
+                        parent_size=struct.unpack_from('<I',multi_after,parent_lba*B+10)[0]
+                        recs=directory_records(multi_after,new_dirs[key])
+                        verify_mapping(recs[1],parent_lba,parent_size)
+                        if not view and parent=='NEW_DIR':
+                            assert px_count(recs[1])==(4 if mixed_growth else 3)
+                assert multi_after[560*B:562*B]==multi_before[560*B:562*B]
+                assert multi_after[563*B:564*B]==multi_before[563*B:564*B]
+                assert multi_after[575*B:]==multi_before[575*B:]
+                out=root/f'rr-multi-growth-{mixed_growth}-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',out)
+                for name in grow_names:
+                    assert (out/name).read_bytes()==first.read_bytes()
+                    assert (out/'NEW_DIR'/name).read_bytes()==first.read_bytes()
+                if mixed_growth:
+                    assert (out/'NEW_DIR'/'EXTRA'/'FILE.BIN').read_bytes()==first.read_bytes()
+                    assert (out/'ROOT_EXTRA').is_dir()
+
             # Newly authored directories can span multiple sectors.
             # Long names exercise both RRIP and literal Joliet packing.
             # Each record must stay within its own logical sector.
