@@ -4566,8 +4566,8 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                         new_table,new_size,actual=removal_table(delete_after,big_endian)
                         assert entries==old_entries and actual==new_entries
                         assert new_table!=old_table
-                        blocks=(old_size+B-1)//B
-                        assert delete_after[old_table*B:(old_table+blocks)*B]==delete_before[old_table*B:(old_table+blocks)*B]
+                        removal_table_blocks=(old_size+B-1)//B
+                        assert delete_after[old_table*B:(old_table+removal_table_blocks)*B]==delete_before[old_table*B:(old_table+removal_table_blocks)*B]
                     old_dirs=dict(old_entries)
                     new_dirs=dict(new_entries)
                     for key,lba in old_entries:
