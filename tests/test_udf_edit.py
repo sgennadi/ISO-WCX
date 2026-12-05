@@ -3762,7 +3762,8 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             # five-sector payload. A separate four-sector run can hold
             # both endian path tables in both optical views.
             rr_fragmented=bytearray(rr_root)
-            rr_fragment_free=set_free(rr_fragmented,[(64,4),(72,3),(80,3),(88,3)])
+            rr_fragment_free=set_free(rr_fragmented,[(64,4),(72,3),(80,3),(88,3),
+                                                     (96,4),(104,4),(112,4)])
             rr_fragment_payload=b''.join(bytes([65+i])*B for i in range(4))+b'RRIP END'
             rr_fragment_source=root/'rr-fragment-source.bin'
             rr_fragment_source.write_bytes(rr_fragment_payload)
@@ -3822,9 +3823,69 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 run(inspector,bridge_image,'--extract',rr_frag_out)
                 assert (rr_frag_out/'FRAG.BIN').read_bytes()==rr_fragment_payload
                 assert (rr_frag_out/'rr-spare').read_bytes()==b'I'*B
-                # Existing Level-3 RRIP input remains outside this writer
-                # profile until its replacement/deletion planner is ready.
-                run(editor,bridge_image,'delete','FRAG.BIN',success=False)
+                # Delete a different file first. The untouched Level-3
+                # chain must survive byte-for-byte, including each section.
+                run(editor,bridge_image,'delete','rr-spare')
+                rr_frag_kept=bridge_image.read_bytes()
+                assert read_image(bridge_image)=={'FRAG.BIN':rr_fragment_payload}
+                rr_kept_out=root/f'rr-fragmented-kept-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',rr_kept_out)
+                assert (rr_kept_out/'FRAG.BIN').read_bytes()==rr_fragment_payload
+                for lba,size,_ in previous_sections:
+                    span=(size+B-1)//B*B
+                    assert rr_frag_kept[lba*B:lba*B+span]==rr_frag_added[lba*B:lba*B+span]
+
+                # Restore the original two-file image. Unlink all
+                # continuation records and reclaim the FE and payload,
+                # while retaining their original optical payload bytes.
+                bridge_image.write_bytes(rr_frag_added)
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           'delete','FRAG.BIN',success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==rr_frag_added
+                run(editor,bridge_image,'delete','FRAG.BIN')
+                rr_frag_deleted=bridge_image.read_bytes()
+                assert len(rr_frag_deleted)==len(rr_frag_added)
+                assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
+                assert struct.unpack_from('<I',rr_frag_deleted,lvid+80)[0]==(
+                    struct.unpack_from('<I',rr_frag_added,lvid+80)[0]+6-
+                    (2 if root_kind=='rr-only' else 4))
+                for lba,size,_ in previous_sections:
+                    span=(size+B-1)//B*B
+                    assert rr_frag_deleted[lba*B:lba*B+span]==rr_frag_added[lba*B:lba*B+span]
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    root_lba=struct.unpack_from('<I',rr_frag_deleted,vd_lba*B+158)[0]
+                    root_bytes=struct.unpack_from('<I',rr_frag_deleted,vd_lba*B+166)[0]
+                    root_start=root_lba*B
+                    ident='FRAG.BIN;1'.encode('utf-16-be' if view else 'ascii')
+                    pos=0
+                    while pos<root_bytes:
+                        at=root_start+pos
+                        n=rr_frag_deleted[at]
+                        if not n:
+                            pos=(pos//B+1)*B
+                            continue
+                        assert n>=34 and pos%B+n<=B
+                        assert rr_frag_deleted[at+33:at+33+rr_frag_deleted[at+32]]!=ident
+                        assert not rr_frag_deleted[at+25]&128
+                        pos+=n
+                    for order,field in (('<',140),('>',148)):
+                        old_lba=struct.unpack_from(order+'I',rr_frag_added,vd_lba*B+field)[0]
+                        table_size=struct.unpack_from('<I',rr_frag_added,vd_lba*B+132)[0]
+                        table_span=(table_size+B-1)//B*B
+                        assert rr_frag_deleted[old_lba*B:old_lba*B+table_span]==rr_frag_added[old_lba*B:old_lba*B+table_span]
+                assert rr_frag_deleted[563*B:564*B]==rr_frag_added[563*B:564*B]
+                assert rr_frag_deleted[575*B:]==rr_frag_added[575*B:]
+                rr_deleted_out=root/f'rr-fragmented-delete-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',rr_deleted_out)
+                assert not (rr_deleted_out/'FRAG.BIN').exists()
+                assert (rr_deleted_out/'rr-spare').read_bytes()==b'I'*B
+
+                # Replacement of an existing Level-3 file remains outside
+                # the bounded delete-only input profile.
+                bridge_image.write_bytes(rr_frag_added)
+                run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source,success=False)
                 assert bridge_image.read_bytes()==rr_frag_added
 
             # One transaction creates multiple shared records. Input

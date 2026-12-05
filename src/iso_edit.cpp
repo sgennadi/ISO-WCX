@@ -5353,7 +5353,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
     auto changes=requested_changes;
     const bool rr_private=image.iso_system_use;
     need(image.boot_regions_bounded &&
-         (!rr_private || (!image.has_multi_extent &&
+         (!rr_private || ((!image.has_multi_extent || !image.hybrid_system_area) &&
                           image.rr_bridge_preservable && image.susp_skip &&
                           *image.susp_skip==0)),
          "UDF Sparable Bridge requires bounded plain ISO/Joliet or recognized independent RRIP");
@@ -5426,7 +5426,24 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                    ((item.directory && key=="BOOT.IMAGES") ||
                     key.starts_with("BOOT.IMAGES/"));
         };
-        const auto same_extent=[](const Item& a,const Item& b) {
+        const auto same_extent=[&](const Item& a,const Item& b) {
+            if(image.has_multi_extent) {
+                // A logical optical file may contain a chain of sections
+                // while UDF splits adjacent allocation descriptors. Compare
+                // their complete physical mapping in logical order.
+                Node mapping;
+                mapping.size=a.size;
+                if(a.directory || a.extents.empty() || !a.inline_data.empty() ||
+                   !a.direct_source.empty())return false;
+                for(const auto& e:a.extents) {
+                    if(e.sparse || !e.length || e.length>0xffffffffull ||
+                       e.offset%block || e.offset/block>0xffffffffull)return false;
+                    mapping.sections.push_back({static_cast<std::uint32_t>(e.offset/block),
+                                                static_cast<std::uint32_t>(e.length)});
+                }
+                mapping.lba=mapping.sections.front().lba;
+                return shared_physical_mapping(b,mapping);
+            }
             return !a.directory && !b.directory && a.size && a.size==b.size &&
                    a.inline_data.empty() && b.inline_data.empty() &&
                    a.direct_source.empty() && b.direct_source.empty() &&
@@ -5456,6 +5473,18 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             rr_visible.emplace(item.path,item.directory);
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
+        // An existing Level-3 RRIP image can enter only the independently
+        // validated regular-file deletion planner. No legacy single-record
+        // patcher or directory-removal path may interpret a section chain.
+        const bool level3_delete=image.has_multi_extent;
+        if(level3_delete)
+            need(!partitioned && !fragmented_payload && !changes.empty() &&
+                 std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
+                     const auto key=edit_path(change.path);
+                     const auto found=udf_named.find(upper(key));
+                     return change.remove && !change.directory && found!=udf_named.end() &&
+                            !found->second->directory && found->second->path==key;
+                 }),"existing RRIP Level-3 input supports only exact regular-file deletion");
         // Recursive shared RRIP deletion is intentionally delete-only.
         // Verify each optical view independently before expanding a
         // directory selection into exact UDF targets.
@@ -6016,10 +6045,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             [&](const ArchiveChange& change) {
                 return !change.remove && !udf_named.count(upper(edit_path(change.path)));
             });
-        const bool mixed_existing=has_new && std::any_of(changes.begin(),changes.end(),
+        const bool mixed_existing=level3_delete || (has_new && std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& change) {
                 return udf_named.count(upper(edit_path(change.path)))!=0;
-            });
+            }));
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
@@ -6074,51 +6103,65 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 need(item->size && item->size<=0xffffffffull &&
                      item->inline_data.empty() && item->direct_source.empty() &&
-                     item->extents.size()==1 && !item->extents.front().sparse &&
-                     item->extents.front().length==item->size,
+                     !item->extents.empty() &&
+                     (level3_delete || item->extents.size()==1),
                      "mixed RRIP deletion requires an independent external file");
-                const auto at=item->extents.front().offset;
-                const auto rounded=(item->size+block-1)/block*block;
-                need(at>=257ull*block && at%block==0 && at<=image.size &&
-                     rounded<=image.size-at,
-                     "mixed RRIP existing file has invalid allocation");
                 if(change.remove) {
                     need(removed_keys.insert(key).second &&
-                         removed_extents.emplace(at,item->size).second,
+                         (level3_delete ||
+                          removed_extents.emplace(item->extents.front().offset,item->size).second),
                          "mixed RRIP deletion has duplicate allocation");
                 } else {
                     const auto length=std::filesystem::file_size(change.source);
                     need(length && length<=0xffffffffull && length<=image.size &&
                          replacement_sizes.emplace(key,length).second &&
-                         replacement_extents.emplace(std::pair{at,item->size},key).second,
+                         replacement_extents.emplace(
+                             std::pair{item->extents.front().offset,item->size},key).second,
                          "mixed RRIP replacement needs nonempty single-record data");
                 }
-                const auto disjoint=[&](std::uint64_t start,std::uint64_t length) {
-                    need(!intersect(at,rounded,start,length),
-                         "mixed RRIP deletion aliases protected optical data");
-                };
-                for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
-                                        &image.iso_auxiliary_regions,&image.hybrid_protected_regions,
-                                        &image.joliet_directory_regions})
-                    for(const auto& [start,length]:*ranges)disjoint(start,length);
-                each_extent(*image.root,disjoint);
-                for(const auto& [name,node]:optical) {
-                    (void)name;
-                    if(node->directory)each_extent(*node,disjoint);
+                EditProtectedRanges target_allocations;
+                auto remaining=item->size;
+                for(std::size_t i=0;i<item->extents.size();++i) {
+                    edit_tick(progress);
+                    const auto& section=item->extents[i];
+                    const auto at=section.offset;
+                    need(!section.sparse && section.length && section.length<=remaining &&
+                         at>=257ull*block && at%block==0 && at<=image.size &&
+                         section.length<=image.size-at &&
+                         (i+1==item->extents.size() || section.length%block==0),
+                         "mixed RRIP existing file has invalid allocation");
+                    remaining-=section.length;
+                    const auto rounded=(section.length+block-1)/block*block;
+                    need(rounded<=image.size-at,"mixed RRIP allocation exceeds image");
+                    const auto disjoint=[&](std::uint64_t start,std::uint64_t length) {
+                        need(!intersect(at,rounded,start,length),
+                             "mixed RRIP deletion aliases protected optical data");
+                    };
+                    for(const auto& [start,length]:target_allocations)disjoint(start,length);
+                    target_allocations.emplace_back(at,rounded);
+                    for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
+                                            &image.iso_auxiliary_regions,&image.hybrid_protected_regions,
+                                            &image.joliet_directory_regions})
+                        for(const auto& [start,length]:*ranges)disjoint(start,length);
+                    each_extent(*image.root,disjoint);
+                    for(const auto& [name,node]:optical) {
+                        (void)name;
+                        if(node->directory)each_extent(*node,disjoint);
+                    }
+                    for(const auto& candidate:udf.items()) {
+                        if(candidate.directory || candidate.path==key)continue;
+                        for(const auto& extent:candidate.extents)
+                            if(!extent.sparse && extent.length) {
+                                need(extent.length<=image.size && extent.offset<=image.size &&
+                                     extent.length<=image.size-extent.offset,
+                                     "mixed RRIP file mapping outside image");
+                                const auto start=extent.offset/block*block;
+                                const auto end=(extent.offset+extent.length+block-1)/block*block;
+                                disjoint(start,end-start);
+                            }
+                    }
                 }
-                for(const auto& candidate:udf.items()) {
-                    if(candidate.directory || candidate.path==key)continue;
-                    for(const auto& extent:candidate.extents)
-                        if(!extent.sparse && extent.length) {
-                            need(extent.length<=image.size && extent.offset<=image.size &&
-                                 extent.length<=image.size-extent.offset,
-                                 "mixed RRIP file mapping outside image");
-                            // Check sector-rounded allocations, not only visible bytes.
-                            const auto start=extent.offset/block*block;
-                            const auto end=(extent.offset+extent.length+block-1)/block*block;
-                            disjoint(start,end-start);
-                        }
-                }
+                need(!remaining,"mixed RRIP original allocation does not cover file");
             }
             // Prove each literal view and the RRIP view have a bijective
             // physical mapping to the original UDF files.
@@ -6169,6 +6212,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::uint32_t relocated_lba=0;
                 std::set<std::size_t> removed_records{};
                 std::map<std::size_t,std::string> replacement_records{};
+                std::size_t removed_logical=0;
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
@@ -6313,7 +6357,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     const auto id=directory_identifier(current);
                     const auto next_id=directory_identifier(records[i+1]);
                     if(more)
-                        need(fragmented_payload && id==next_id &&
+                        need((fragmented_payload || level3_delete) && id==next_id &&
                              !(current[25]&2u) && !(records[i+1][25]&2u),
                              "RRIP Level-3 chain has inconsistent identifiers");
                     else
@@ -6400,45 +6444,74 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                      [](auto c){return c==0;}),
                          "RRIP existing directory has nonzero sector padding");
                 }
-                need(patch.records.size()==root.children.size()+2 &&
+                need(patch.records.size()>=2 &&
                      directory_identifier(patch.records[0])==Bytes{0} &&
                      directory_identifier(patch.records[1])==Bytes{1} &&
                      patch.record_offsets[0]==0 &&
                      patch.record_offsets[1]==patch.records[0].size(),
                      "RRIP directory has unsupported dot records or namespace coverage");
-                for(std::size_t i=2;i<patch.records.size();++i) {
-                    const auto id=directory_identifier(patch.records[i]);
-                    need(patch.records[i]==root.children[i-2]->record &&
-                         (i==2 || iso_identifier_less(
-                              directory_identifier(patch.records[i-1]),id)),
-                         "RRIP root directory identifiers are unsorted or ambiguous");
-                }
-                for(std::size_t i=0;i<root.children.size();++i) {
-                    const auto& node=*root.children[i];
+                std::size_t index=2;
+                Bytes previous;
+                for(const auto& child:root.children) {
+                    const auto& node=*child;
+                    const auto first=index;
+                    const auto count=1+node.continuation_records.size();
+                    need(index<=patch.records.size() && count<=patch.records.size()-index &&
+                         patch.records[index]==node.record &&
+                         (previous.empty() || iso_identifier_less(previous,node.identifier)) &&
+                         (node.directory?count==1:node.sections.size()==count) &&
+                         (count==1 || level3_delete),
+                         "RRIP directory record chain differs from literal tree");
+                    previous=node.identifier;
+                    for(std::size_t part=0;part<count;++part,++index) {
+                        const auto& rec=patch.records[index];
+                        need((!part || rec==node.continuation_records[part-1]) &&
+                             directory_identifier(rec)==node.identifier &&
+                             ((rec[25]&0x80u)!=0)==(part+1<count),
+                             "RRIP continuation record differs from original chain");
+                        if(!node.directory) {
+                            auto expected=rec;
+                            both(expected,2,node.sections[part].lba);
+                            both(expected,10,node.sections[part].length);
+                            need(expected==rec,"RRIP section byte orders disagree");
+                        }
+                    }
                     if(node.directory) {
                         const auto key=child_path(parent,decode(node.identifier,view!=0,true));
                         if(removed_dirs.count(key)) {
                             auto expected=node.record;
                             both(expected,2,node.lba);
                             both(expected,10,static_cast<std::uint32_t>(node.size));
-                            need(expected==node.record && patch.removed_records.insert(i+2).second,
+                            need(expected==node.record && patch.removed_records.insert(first).second,
                                  "mixed RRIP removed directory mapping differs from record");
+                            ++patch.removed_logical;
                         }
                         continue;
                     }
                     const auto mapping=std::pair{std::uint64_t(node.lba)*block,node.size};
-                    if(removed_extents.count(mapping))
-                        patch.removed_records.insert(i+2);
+                    bool remove=removed_extents.count(mapping)!=0;
+                    if(level3_delete) {
+                        for(const auto& key:removed_keys) {
+                            if(parent_path(key)!=parent ||
+                               !shared_physical_mapping(*udf_named.at(upper(key)),node))continue;
+                            need(!remove,"RRIP Level-3 deletion has ambiguous target mapping");
+                            remove=true;
+                        }
+                    }
+                    if(remove) {
+                        for(auto pos=first;pos<index;++pos)
+                            need(patch.removed_records.insert(pos).second,
+                                 "RRIP deletion selected a section twice");
+                        ++patch.removed_logical;
+                    }
                     const auto replacement=replacement_extents.find(mapping);
                     if(replacement!=replacement_extents.end()) {
-                        auto expected=node.record;
-                        both(expected,2,node.lba);
-                        both(expected,10,static_cast<std::uint32_t>(node.size));
-                        need(expected==node.record && !patch.removed_records.count(i+2) &&
-                             patch.replacement_records.emplace(i+2,replacement->second).second,
-                             "mixed RRIP replacement record byte orders disagree");
+                        need(count==1 && !remove &&
+                             patch.replacement_records.emplace(first,replacement->second).second,
+                             "mixed RRIP replacement requires a distinct single record");
                     }
                 }
+                need(index==patch.records.size(),"RRIP directory has unaccounted records");
                 const auto packed_size=existing_directory_data(patch).size();
                 if(packed_size>span)patch.relocated_size=packed_size;
                 roots.push_back(std::move(patch));
@@ -6468,7 +6541,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::set<std::string> replaced;
                 for(const auto& patch:roots) {
                     if(patch.view!=view)continue;
-                    count+=patch.removed_records.size();
+                    count+=patch.removed_logical;
                     for(const auto& [index,key]:patch.replacement_records) {
                         (void)index;
                         need(replaced.insert(key).second,
@@ -7277,7 +7350,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             return;
         }
-        need(!fragmented_payload,"RRIP fragmented retry lost its mirrored addition plan");
+        need(!fragmented_payload && !level3_delete,
+             "RRIP Level-3 edit lacks an independently mirrored namespace plan");
         const bool shared_payload=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
         EditProtectedRanges writable_payloads;
