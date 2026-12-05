@@ -4057,6 +4057,74 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 assert (rr_l3_out/'FRAG.BIN').read_bytes()==rr_l3_expected['FRAG.BIN']
                 assert (rr_l3_out/'rr-spare').exists()!=rr_l3_mixed
 
+            # The mixed fixture now has a single-record root file and
+            # a directory containing an external Level-3 chain. Exercise
+            # recursive removal alone, with replacement of a survivor,
+            # and with replacement plus a newly created sibling tree.
+            rr_l3_tree_before=bytearray(rr_l3_after)
+            set_free(rr_l3_tree_before,[(200,8),(216,4),(224,4),(232,4)])
+            for tree_mode in ('delete','replace','mixed'):
+                bridge_image.write_bytes(rr_l3_tree_before)
+                rr_l3_tree_args=['delete','EXTRA','delete','EXTRA/NEW.BIN']
+                rr_l3_tree_expected={'FRAG.BIN':rr_l3_short_payload}
+                if tree_mode!='delete':
+                    rr_l3_tree_args+=['add','FRAG.BIN',rr_l3_new_source]
+                    rr_l3_tree_expected['FRAG.BIN']=rr_l3_new_payload
+                if tree_mode=='mixed':
+                    rr_l3_tree_args+=['mkdir','NEXT','add','NEXT/FILE.BIN',rr_l3_short_source]
+                    rr_l3_tree_expected.update({'NEXT/':None,'NEXT/FILE.BIN':rr_l3_short_payload})
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *rr_l3_tree_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==rr_l3_tree_before
+                run(editor,bridge_image,'batch',*rr_l3_tree_args)
+                rr_l3_tree_after=bridge_image.read_bytes()
+                assert len(rr_l3_tree_after)==len(rr_l3_tree_before)
+                assert read_image(bridge_image)==rr_l3_tree_expected
+                assert rr_l3_tree_after[:16*B]==rr_l3_tree_before[:16*B]
+                assert rr_l3_tree_after[563*B:564*B]==rr_l3_tree_before[563*B:564*B]
+                assert rr_l3_tree_after[575*B:]==rr_l3_tree_before[575*B:]
+                for loc,length in rr_l3_sections:
+                    span=(length+B-1)//B*B
+                    assert rr_l3_tree_after[loc*B:loc*B+span]==rr_l3_tree_before[loc*B:loc*B+span]
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    encoding='utf-16-be' if view else 'ascii'
+                    old_root_lba=struct.unpack_from('<I',rr_l3_tree_before,vd_lba*B+158)[0]
+                    old_root_len=struct.unpack_from('<I',rr_l3_tree_before,vd_lba*B+166)[0]
+                    old_entries=rr_l3_records(rr_l3_tree_before,old_root_lba,old_root_len)
+                    old_extra=[rec for rec in old_entries
+                               if rec[33:33+rec[32]]=='EXTRA'.encode(encoding)]
+                    assert len(old_extra)==1 and old_extra[0][25]&2
+                    extra_lba=struct.unpack_from('<I',old_extra[0],2)[0]
+                    extra_len=struct.unpack_from('<I',old_extra[0],10)[0]
+                    assert rr_l3_tree_after[extra_lba*B:extra_lba*B+extra_len]==rr_l3_tree_before[extra_lba*B:extra_lba*B+extra_len]
+                    new_root_lba=struct.unpack_from('<I',rr_l3_tree_after,vd_lba*B+158)[0]
+                    new_root_len=struct.unpack_from('<I',rr_l3_tree_after,vd_lba*B+166)[0]
+                    new_entries=rr_l3_records(rr_l3_tree_after,new_root_lba,new_root_len)
+                    assert all(rec[33:33+rec[32]]!='EXTRA'.encode(encoding) for rec in new_entries)
+                    for endian,field in (('<',140),('>',148)):
+                        size=struct.unpack_from('<I',rr_l3_tree_after,vd_lba*B+132)[0]
+                        table_lba=struct.unpack_from(endian+'I',rr_l3_tree_after,vd_lba*B+field)[0]
+                        table=rr_l3_tree_after[table_lba*B:table_lba*B+size]
+                        pos=0;names=[]
+                        while pos<size:
+                            n=table[pos]
+                            assert n and pos+8+n+(n%2)<=size
+                            names.append(table[pos+8:pos+8+n])
+                            pos+=8+n+(n%2)
+                        assert names==([b'\x00','NEXT'.encode(encoding)] if tree_mode=='mixed' else [b'\x00'])
+                rr_l3_tree_out=root/f'rr-level3-tree-delete-{root_kind}-{table_allocator}-{tree_mode}'
+                run(inspector,bridge_image,'--extract',rr_l3_tree_out)
+                assert not (rr_l3_tree_out/'EXTRA').exists()
+                assert (rr_l3_tree_out/'FRAG.BIN').read_bytes()==rr_l3_tree_expected['FRAG.BIN']
+                if tree_mode=='mixed':
+                    assert (rr_l3_tree_out/'NEXT'/'FILE.BIN').read_bytes()==rr_l3_short_payload
+            bridge_image.write_bytes(rr_l3_tree_before)
+            run(editor,bridge_image,'batch','delete','EXTRA','add','EXTRA/BAD.BIN',
+                rr_l3_short_source,success=False)
+            assert bridge_image.read_bytes()==rr_l3_tree_before
+
             # One transaction creates multiple shared records. Input
             # order is intentionally opposite to identifier order.
             first=root/'rr-root-first.bin'

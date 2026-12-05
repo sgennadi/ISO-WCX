@@ -5478,8 +5478,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
         // Existing Level-3 images must use the independently mirrored
-        // tree planner. New regular files and F7 are allowed there, but
-        // recursive directory removal still needs a chain-aware closure.
+        // tree planner, including exact recursive directory selections.
+        // The closure is expanded below before any allocation or write.
         const bool level3_existing=image.has_multi_extent;
         if(level3_existing)
             need(!fragmented_payload && !changes.empty() &&
@@ -5490,14 +5490,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          return !change.remove && (change.directory ||
                              std::filesystem::is_regular_file(
                                  std::filesystem::symlink_status(change.source)));
-                     return !change.directory && !found->second->directory &&
-                            found->second->path==key &&
+                     if(found->second->path!=key)return false;
+                     if(found->second->directory)return change.remove;
+                     return !change.directory &&
                             (change.remove || std::filesystem::is_regular_file(
                                 std::filesystem::symlink_status(change.source)));
-                 }),"existing RRIP Level-3 input requires regular-file edits or new directories");
-        // Recursive shared RRIP deletion is intentionally delete-only.
-        // Verify each optical view independently before expanding a
-        // directory selection into exact UDF targets.
+                 }),"existing RRIP Level-3 input requires exact mirrored edits");
+        // Keep the established single-record delete-only planner for
+        // non-Level-3 images. Section chains use the expanded tree planner,
+        // which verifies every optical view and the exact UDF closure.
         const bool rr_directory_removal=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& change) {
                 const auto found=udf_named.find(upper(edit_path(change.path)));
@@ -5505,9 +5506,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                        found->second->directory && conflicts(found->first);
             });
         const bool rr_mixed_tree_removal=rr_directory_removal &&
-            std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
-                return !change.remove && !udf_named.count(upper(edit_path(change.path)));
-            });
+            (level3_existing || std::any_of(changes.begin(),changes.end(),
+                [&](const ArchiveChange& change) {
+                    return !change.remove && !udf_named.count(upper(edit_path(change.path)));
+                }));
         if(rr_directory_removal && !rr_mixed_tree_removal) {
             need(!image.rr_bridge_has_hardlinks &&
                  (!image.joliet || image.rr_bridge_joliet_root) &&
@@ -6239,7 +6241,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             CoordinatedIsoUpdate plan;
             plan.type1_fixed_shared_add=true;
             plan.type1_fixed_shared_existing=mixed_existing;
-            plan.type1_fixed_recursive_delete=rr_mixed_tree_removal;
+            // A delete-only closure is already authorized by the strict
+            // UDF planner. Explicit authorization is needed when this
+            // transaction also creates or replaces a surviving entry.
+            plan.type1_fixed_recursive_delete=rr_mixed_tree_removal &&
+                std::any_of(changes.begin(),changes.end(),
+                    [](const ArchiveChange& change){return !change.remove;});
             // Mixed edits reserve a tree. The bounded fragmented retry
             // plans Level-3 records for new files. Existing Level-3 input
             // reserves replacement chains using the same ShortAD budget.

@@ -5362,9 +5362,17 @@ void edit_udf(const std::filesystem::path& image,
             fixed_tree && coordinated->type1_fragmented_payload &&
             (!coordinated->shared_additions.empty() || !coordinated->shared_directories.empty()) &&
             (!coordinated->shared_replacements.empty() || !coordinated->shared_deletions.empty());
+        // A recursively deleted subtree may be combined with only
+        // existing-file replacements, without any new namespace entry.
+        // The fixed existing contract below still requires exact coverage;
+        // validate_udf_existing_change independently proves descendants.
         need((!coordinated->type1_fixed_recursive_delete ||
-              (fixed_mixed_sparable && std::any_of(changes.begin(),changes.end(),
-                  [](const ArchiveChange& c){return c.remove && c.directory;}))) &&
+              (volume.has_sparing() && fixed_existing && fixed_tree &&
+               coordinated->type1_fragmented_payload &&
+               std::any_of(changes.begin(),changes.end(),
+                   [](const ArchiveChange& c){return c.remove && c.directory;}) &&
+               std::any_of(changes.begin(),changes.end(),
+                   [](const ArchiveChange& c){return !c.remove;}))) &&
              (!coordinated->type1_fragmented_payload || fixed_tree) &&
              (coordinated->type1_fixed_metadata!=nullptr)==fixed_tree &&
              (!fixed_tree || (!coordinated->type1_fixed_metadata->first_lba &&
