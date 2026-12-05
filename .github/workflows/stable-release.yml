@@ -68,6 +68,8 @@ jobs:
           if [[ -z "$pin" ]]; then
             echo "::notice::Unprovisioned build; candidate is not eligible for signed publication."
           fi
+      - name: Check pinned dependency and vendored source identities
+        run: python3 tests/test_dependency_provenance.py
       - name: Test candidate provenance rules
         run: python3 tests/test_release_candidate.py
       - name: Run offline diagnostic analyzer tests

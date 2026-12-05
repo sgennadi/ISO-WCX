@@ -6,6 +6,11 @@ on:
       - 'tests/test_installer_zip.py'
       - 'tools/preview-package-version.py'
       - 'tests/test_release_metadata.py'
+      - 'tests/test_dependency_provenance.py'
+      - 'PROVENANCE.md'
+      - 'THIRD_PARTY_NOTICES.txt'
+      - 'third_party/**'
+      - 'src/vendor/**'
       - 'CMakeLists.txt'
       - 'RELEASE_NOTES.md'
       - '.github/workflows/installer-package.yml'
@@ -14,6 +19,11 @@ on:
       - 'tests/test_installer_zip.py'
       - 'tools/preview-package-version.py'
       - 'tests/test_release_metadata.py'
+      - 'tests/test_dependency_provenance.py'
+      - 'PROVENANCE.md'
+      - 'THIRD_PARTY_NOTICES.txt'
+      - 'third_party/**'
+      - 'src/vendor/**'
       - 'CMakeLists.txt'
       - 'RELEASE_NOTES.md'
       - '.github/workflows/installer-package.yml'
@@ -40,3 +50,5 @@ jobs:
           set -euo pipefail
           version="$(sed -n 's/^version=//p' pluginst.inf | tr -d '\r')"
           python3 tests/test_release_metadata.py "$version"
+      - name: Check pinned dependency and vendored source identities
+        run: python3 tests/test_dependency_provenance.py
