@@ -5492,14 +5492,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     }
                 }
             }
+            // Image::pair may replace primary Node::logical with the
+            // Joliet name. The raw identifier still belongs to its own
+            // namespace. Build independent literal indices for matching
+            // the reader's ignore-RR snapshots; never use paired names.
+            const auto literal_index=[&](const Node& root,bool joliet) {
+                IsoNodeIndex result;
+                const auto gather=[&](auto&& self,const Node& parent,
+                                      const std::string& prefix)->void {
+                    for(const auto& child:parent.children) {
+                        const auto leaf=decode(child->identifier,joliet,child->directory);
+                        const auto key=child_path(prefix,leaf);
+                        need(result.emplace(upper(key),child.get()).second,
+                             "RRIP deletion has ambiguous literal identifiers");
+                        if(child->directory)self(self,*child,key);
+                    }
+                };
+                gather(gather,root,"");
+                return result;
+            };
+            const auto primary_literal=literal_index(*image.root,false);
             const auto supplementary=image.joliet?
-                index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
+                literal_index(*image.rr_bridge_joliet_root,true):IsoNodeIndex{};
             const unsigned views=image.joliet?2u:1u;
             std::array<std::set<const Node*>,2> removed_nodes;
             std::vector<std::set<std::string>> removed_names(rr_snapshots.size());
             for(std::size_t i=0;i<rr_snapshots.size();++i) {
                 const auto& snapshot=rr_snapshots[i];
-                const auto& nodes=snapshot.primary?optical:supplementary;
+                const auto& nodes=snapshot.primary?primary_literal:supplementary;
                 std::set<std::string> seen;
                 std::set<const Node*> seen_nodes;
                 for(const auto& item:snapshot.view.items) {
