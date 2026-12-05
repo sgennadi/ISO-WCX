@@ -4576,6 +4576,62 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 assert (out/'TREE'/'INNER'/'ADDED.BIN').read_bytes()==second.read_bytes()
                 assert (out/'NEW_ROOT.BIN').read_bytes()==first.read_bytes()
                 if make_dir:assert (out/'EXTRA'/'NEW.BIN').read_bytes()==first.read_bytes()
+            # Replace existing shared files (both growing and shrinking)
+            # while deleting a sibling, adding a file and creating F7.
+            # All original record bytes except the two both-endian
+            # mapping fields must survive, including the CE-based alias.
+            bridge_image.write_bytes(mixed_rr_before)
+            rr_replace_args=['add','rr-spare',second,
+                'add','TREE/INNER/DEEP/OTHER.BIN',first,
+                'delete','TREE/INNER/FILE.BIN',
+                'add','TREE/INNER/ADDED.BIN',second,
+                'mkdir','EXTRA','add','EXTRA/NEW.BIN',first]
+            rr_replace_expected=dict(recursive_expected)
+            rr_replace_expected['SPARE.BIN']=second.read_bytes()
+            rr_replace_expected['TREE/INNER/DEEP/OTHER.BIN']=first.read_bytes()
+            del rr_replace_expected['TREE/INNER/FILE.BIN']
+            rr_replace_expected.update({'TREE/INNER/ADDED.BIN':second.read_bytes(),
+                                         'EXTRA/':None,'EXTRA/NEW.BIN':first.read_bytes()})
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *rr_replace_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==mixed_rr_before
+            run(editor,bridge_image,'batch',*rr_replace_args)
+            rr_replace_after=bridge_image.read_bytes()
+            assert len(rr_replace_after)==len(mixed_rr_before)
+            assert read_image(bridge_image)==rr_replace_expected
+            for view,vd_lba in ((0,16),(1,18)):
+                if view and root_kind=='rr-only':continue
+                fmt_name='utf-16-be' if view else 'ascii'
+                def rr_replace_find(raw,parts):
+                    loc=struct.unpack_from('<I',raw,vd_lba*B+158)[0]
+                    for part in parts[:-1]:
+                        loc=struct.unpack_from('<I',child_record(raw,loc,part),2)[0]
+                    return child_record(raw,loc,parts[-1])
+                for parts,source in ((('joliet-spare;1' if view else 'SPARE.BIN;1',),second),
+                    (('TREE','INNER','DEEP','OTHER.BIN;1'),first)):
+                    rr_old_rec=rr_replace_find(mixed_rr_before,parts)
+                    rr_new_rec=rr_replace_find(rr_replace_after,parts)
+                    rr_old_lba=struct.unpack_from('<I',rr_old_rec,2)[0]
+                    rr_old_len=struct.unpack_from('<I',rr_old_rec,10)[0]
+                    rr_new_lba=struct.unpack_from('<I',rr_new_rec,2)[0]
+                    rr_new_len=struct.unpack_from('<I',rr_new_rec,10)[0]
+                    assert rr_new_lba!=rr_old_lba and rr_new_len==len(source.read_bytes())
+                    rr_rec_expected=bytearray(rr_old_rec)
+                    both(rr_rec_expected,2,rr_new_lba)
+                    both(rr_rec_expected,10,rr_new_len)
+                    assert rr_new_rec==rr_rec_expected
+                    rr_old_span=(rr_old_len+B-1)//B*B
+                    assert rr_replace_after[rr_old_lba*B:rr_old_lba*B+rr_old_span]==mixed_rr_before[rr_old_lba*B:rr_old_lba*B+rr_old_span]
+                    assert rr_replace_after[rr_new_lba*B:rr_new_lba*B+rr_new_len]==source.read_bytes()
+            assert rr_replace_after[563*B:564*B]==mixed_rr_before[563*B:564*B]
+            assert rr_replace_after[575*B:]==mixed_rr_before[575*B:]
+            rr_replace_out=root/f'rr-mixed-replace-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',rr_replace_out)
+            assert (rr_replace_out/'rr-spare').read_bytes()==second.read_bytes()
+            assert (rr_replace_out/'TREE'/'INNER'/'DEEP'/'OTHER.BIN').read_bytes()==first.read_bytes()
+            assert not (rr_replace_out/'TREE'/'INNER'/'FILE.BIN').exists()
+            assert (rr_replace_out/'EXTRA'/'NEW.BIN').read_bytes()==first.read_bytes()
             bridge_image.write_bytes(mixed_rr_before)
             for selection in ('TREE/INNER','TREE'):
                 delete_before=bridge_image.read_bytes()

@@ -5955,20 +5955,29 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             if(change.directory && !change.remove)
                 planned_directories.insert(edit_path(change.path));
         const bool root_mkdir=!planned_directories.empty();
-        const bool mixed_delete=std::any_of(changes.begin(),changes.end(),
-            [](const ArchiveChange& change){return change.remove;}) &&
-            std::any_of(changes.begin(),changes.end(),
-            [](const ArchiveChange& change){return !change.remove;});
+        // The fixed mixed allocator needs at least one genuinely new
+        // entry. Leave existing-only replacements/deletions on their
+        // established route, rather than reauthoring a needless tree.
+        const bool has_new=std::any_of(changes.begin(),changes.end(),
+            [&](const ArchiveChange& change) {
+                return !change.remove && !udf_named.count(upper(edit_path(change.path)));
+            });
+        const bool mixed_existing=has_new && std::any_of(changes.begin(),changes.end(),
+            [&](const ArchiveChange& change) {
+                return udf_named.count(upper(edit_path(change.path)))!=0;
+            });
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
                 const auto parent=parent_path(key);
                 const auto old=udf_named.find(upper(parent));
-                if(change.remove) {
-                    const auto target=udf_named.find(upper(key));
-                    return mixed_delete && !change.directory &&
+                const auto target=udf_named.find(upper(key));
+                if(change.remove || target!=udf_named.end()) {
+                    return mixed_existing && !change.directory &&
                         target!=udf_named.end() && !target->second->directory &&
-                        target->second->path==key;
+                        target->second->path==key &&
+                        (change.remove || std::filesystem::is_regular_file(
+                            std::filesystem::symlink_status(change.source)));
                 }
                 return (!change.directory || root_mkdir) && new_optical_path(key) &&
                        !udf_named.count(upper(key)) &&
@@ -5990,11 +5999,16 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             std::set<std::string> removed_keys;
             std::set<std::pair<std::uint64_t,std::uint64_t>> removed_extents;
             std::map<std::string,std::set<std::string>> removed_names;
+            std::map<std::string,std::map<std::string,std::string>> replacement_names;
+            std::map<std::string,std::uint64_t> replacement_sizes;
+            std::map<std::pair<std::uint64_t,std::uint64_t>,std::string> replacement_extents;
+            std::set<std::string> existing_keys;
             for(const auto& change:changes) {
-                if(!change.remove)continue;
                 const auto key=edit_path(change.path);
-                const auto* item=udf_named.at(upper(key));
-                need(removed_keys.insert(key).second &&
+                const auto found=udf_named.find(upper(key));
+                if(found==udf_named.end())continue;
+                const auto* item=found->second;
+                need(existing_keys.insert(key).second &&
                      item->size && item->size<=0xffffffffull &&
                      item->inline_data.empty() && item->direct_source.empty() &&
                      item->extents.size()==1 && !item->extents.front().sparse &&
@@ -6003,9 +6017,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 const auto at=item->extents.front().offset;
                 const auto rounded=(item->size+block-1)/block*block;
                 need(at>=257ull*block && at%block==0 && at<=image.size &&
-                     rounded<=image.size-at &&
-                     removed_extents.emplace(at,item->size).second,
-                     "mixed RRIP deletion has invalid or duplicate allocation");
+                     rounded<=image.size-at,
+                     "mixed RRIP existing file has invalid allocation");
+                if(change.remove) {
+                    need(removed_keys.insert(key).second &&
+                         removed_extents.emplace(at,item->size).second,
+                         "mixed RRIP deletion has duplicate allocation");
+                } else {
+                    const auto length=std::filesystem::file_size(change.source);
+                    need(length && length<=0xffffffffull && length<=image.size &&
+                         replacement_sizes.emplace(key,length).second &&
+                         replacement_extents.emplace(std::pair{at,item->size},key).second,
+                         "mixed RRIP replacement needs nonempty single-record data");
+                }
                 const auto disjoint=[&](std::uint64_t start,std::uint64_t length) {
                     need(!intersect(at,rounded,start,length),
                          "mixed RRIP deletion aliases protected optical data");
@@ -6054,9 +6078,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     if(removed_keys.count(matched->path))
                         need(removed_names[snapshot.view.format].insert(item.path).second,
                              "mixed RRIP deletion has duplicate optical target");
+                    if(replacement_sizes.count(matched->path))
+                        need(replacement_names[snapshot.view.format].emplace(
+                                 item.path,matched->path).second,
+                             "mixed RRIP replacement has duplicate optical target");
                 }
                 need(seen.size()==udf.items().size() &&
-                     removed_names[snapshot.view.format].size()==removed_keys.size(),
+                     removed_names[snapshot.view.format].size()==removed_keys.size() &&
+                     replacement_names[snapshot.view.format].size()==replacement_sizes.size(),
                      "RRIP root addition has an incomplete optical namespace");
             }
             struct RootAddition {
@@ -6076,19 +6105,23 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::size_t relocated_size=0;
                 std::uint32_t relocated_lba=0;
                 std::set<std::size_t> removed_records{};
+                std::map<std::size_t,std::string> replacement_records{};
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
             plan.type1_fixed_shared_add=true;
-            plan.type1_fixed_shared_existing=mixed_delete;
+            plan.type1_fixed_shared_existing=mixed_existing;
             // The existing Sparable mixed-edit contract requires a
             // reserved tree. This RRIP writer still validates contiguous
             // data and refuses fragmented allocation before commit.
-            plan.type1_fragmented_payload=mixed_delete;
+            plan.type1_fragmented_payload=mixed_existing;
             plan.shared_deletions=removed_keys;
+            for(const auto& [key,length]:replacement_sizes) {
+                (void)length;plan.shared_replacements.insert(key);
+            }
             plan.type1_fixed_partitioned=partitioned;
             FixedIsoMetadataReservation directory_reservation;
-            if(root_mkdir || mixed_delete) {
+            if(root_mkdir || mixed_existing) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks;
@@ -6098,8 +6131,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             for(const auto& change:changes) {
                 edit_tick(progress);
-                if(change.remove)continue;
                 const auto key=edit_path(change.path);
+                if(existing_keys.count(key))continue;
                 need(!key.empty() && key.back()!='.' && upper(key)!="BOOT.IMAGES" &&
                      (change.directory ||
                       std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source))),
@@ -6286,9 +6319,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 for(std::size_t i=0;i<root.children.size();++i) {
                     const auto& node=*root.children[i];
-                    if(!node.directory && removed_extents.count({
-                            std::uint64_t(node.lba)*block,node.size}))
+                    if(node.directory)continue;
+                    const auto mapping=std::pair{std::uint64_t(node.lba)*block,node.size};
+                    if(removed_extents.count(mapping))
                         patch.removed_records.insert(i+2);
+                    const auto replacement=replacement_extents.find(mapping);
+                    if(replacement!=replacement_extents.end()) {
+                        auto expected=node.record;
+                        both(expected,2,node.lba);
+                        both(expected,10,static_cast<std::uint32_t>(node.size));
+                        need(expected==node.record && !patch.removed_records.count(i+2) &&
+                             patch.replacement_records.emplace(i+2,replacement->second).second,
+                             "mixed RRIP replacement record byte orders disagree");
+                    }
                 }
                 const auto packed_size=existing_directory_data(patch).size();
                 if(packed_size>span)patch.relocated_size=packed_size;
@@ -6298,7 +6341,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             for(const auto& [key,addition]:additions) {
                 (void)key;parents.insert(addition.parent);
             }
-            for(const auto& key:removed_keys)parents.insert(parent_path(key));
+            for(const auto& key:existing_keys)parents.insert(parent_path(key));
             for(const auto& parent:parents) {
                 edit_tick(progress);
                 if(planned_directories.count(parent))continue;
@@ -6312,10 +6355,18 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
                 std::size_t count=0;
-                for(const auto& patch:roots)
-                    if(patch.view==view)count+=patch.removed_records.size();
-                need(count==removed_keys.size(),
-                     "mixed RRIP deletion lacks exact original record coverage");
+                std::set<std::string> replaced;
+                for(const auto& patch:roots) {
+                    if(patch.view!=view)continue;
+                    count+=patch.removed_records.size();
+                    for(const auto& [index,key]:patch.replacement_records) {
+                        (void)index;
+                        need(replaced.insert(key).second,
+                             "mixed RRIP replacement has ambiguous record coverage");
+                    }
+                }
+                need(count==removed_keys.size() && replaced.size()==replacement_sizes.size(),
+                     "mixed RRIP existing edit lacks exact original record coverage");
             }
             // Collect every existing directory that needs a larger extent.
             // Old extents remain protected. Parent and child can both move.
@@ -6324,7 +6375,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 if(patch.relocated_size)
                     need(grown_directories.emplace(patch.parent,patch.view).second,
                          "RRIP duplicate directory growth plan");
-            const bool rebuild_tables=root_mkdir || mixed_delete || !grown_directories.empty();
+            const bool rebuild_tables=root_mkdir || mixed_existing || !grown_directories.empty();
             if(!grown_directories.empty()) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
@@ -6709,16 +6760,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks)*block;
                 EditProtectedRanges new_payloads;
-                for(auto& [key,addition]:additions) {
+                const auto staged_mapping=[&](const std::string& key,std::uint64_t length) {
                     edit_tick(progress);
-                    const auto length=addition.node.size;
                     const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
                         [&](const Item& item){return item.path==key;});
-                    if(addition.node.directory) {
-                        need(root_mkdir && added!=final_udf.items().end() && added->directory,
-                             "shared RRIP F7 lacks staged UDF directory");
-                        continue;
-                    }
                     need(added!=final_udf.items().end() && !added->directory &&
                          added->size==length && added->inline_data.empty() &&
                          added->direct_source.empty() && !added->extents.empty(),
@@ -6743,7 +6788,32 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         need(!intersect(start,rounded,at,bytes),
                              "RRIP root batch payloads overlap");
                     new_payloads.emplace_back(start,rounded);
-                    addition.node.lba=static_cast<std::uint32_t>(start/block);
+                    return Extent{start,length,false};
+                };
+                for(auto& [key,addition]:additions) {
+                    edit_tick(progress);
+                    if(addition.node.directory) {
+                        const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
+                            [&](const Item& item){return item.path==key;});
+                        need(root_mkdir && added!=final_udf.items().end() && added->directory,
+                             "shared RRIP F7 lacks staged UDF directory");
+                        continue;
+                    }
+                    const auto data=staged_mapping(key,addition.node.size);
+                    addition.node.lba=static_cast<std::uint32_t>(data.offset/block);
+                }
+                std::map<std::string,Extent> replacement_data;
+                for(const auto& [key,length]:replacement_sizes)
+                    replacement_data.emplace(key,staged_mapping(key,length));
+                // Patch the original records, retaining identifiers,
+                // timestamps, flags and complete SUSP/PX/NM/CE bytes.
+                for(auto& patch:roots) {
+                    for(const auto& [index,key]:patch.replacement_records) {
+                        const auto& data=replacement_data.at(key);
+                        auto& entry=patch.records.at(index);
+                        both(entry,2,static_cast<std::uint32_t>(data.offset/block));
+                        both(entry,10,static_cast<std::uint32_t>(data.length));
+                    }
                 }
                 std::map<std::uint64_t,Bytes> expected_sectors;
                 std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
@@ -6985,6 +7055,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         }
                         need(found!=by_name.end(),"RRIP root addition lost an original path");
                         const auto& a=*found->second;
+                        const auto& replacements=replacement_names.at(snapshot.view.format);
+                        const auto replaced=replacements.find(old.path);
+                        if(replaced!=replacements.end()) {
+                            const auto& data=replacement_data.at(replaced->second);
+                            need(!a.directory && a.size==data.length &&
+                                 a.attributes==old.attributes && a.dos_time==old.dos_time &&
+                                 a.inline_data==old.inline_data && a.extents.size()==1 &&
+                                 !a.extents.front().sparse &&
+                                 a.extents.front().offset==data.offset &&
+                                 a.extents.front().length==data.length,
+                                 "mixed RRIP replacement changed name, metadata or mapping");
+                            by_name.erase(found);
+                            continue;
+                        }
                         need(a.directory==old.directory && a.size==old.size &&
                              a.attributes==old.attributes && a.dos_time==old.dos_time &&
                              a.inline_data==old.inline_data &&
