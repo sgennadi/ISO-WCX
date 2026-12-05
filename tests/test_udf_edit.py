@@ -4378,19 +4378,19 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 if view and root_kind=='rr-only':continue
                 size=struct.unpack_from('<I',tables,vd_lba*B+132)[0]
                 assert size>B and struct.unpack_from('>I',tables,vd_lba*B+136)[0]==size
-                blocks=(size+B-1)//B
-                assert blocks==(3 if view else 2)
+                path_table_blocks=(size+B-1)//B
+                assert path_table_blocks==(3 if view else 2)
                 starts=[]
                 copies=[]
                 for big,field in ((False,140),(True,148)):
                     fmt='>' if big else '<'
                     start=struct.unpack_from(fmt+'I',tables,vd_lba*B+field)[0]
                     starts.append(start)
-                    span=set(range(start,start+blocks))
+                    span=set(range(start,start+path_table_blocks))
                     assert not optical_sectors&span
                     optical_sectors.update(span)
-                    data=tables[start*B:(start+blocks)*B]
-                    assert len(data)==blocks*B and data[size:]==bytes(blocks*B-size)
+                    data=tables[start*B:(start+path_table_blocks)*B]
+                    assert len(data)==path_table_blocks*B and data[size:]==bytes(path_table_blocks*B-size)
                     entries=[]
                     pos=0
                     crosses=False
@@ -4412,8 +4412,8 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     assert [v[2] for v in entries]==[1,1,1]+[3]*len(table_names)
                     assert entries[0][1]==root_lba
                     copies.append(entries)
-                assert starts[1]==starts[0]+blocks and copies[0]==copies[1]
-                metadata_blocks+=2*blocks
+                assert starts[1]==starts[0]+path_table_blocks and copies[0]==copies[1]
+                metadata_blocks+=2*path_table_blocks
                 for index,(_,lba,_) in enumerate(copies[0][1:],1):
                     at=lba*B
                     assert struct.unpack_from('<I',tables,at+2)[0]==lba
@@ -4478,10 +4478,10 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             for view,vd_lba in ((0,16),(1,18)):
                 if view and root_kind=='rr-only':continue
                 length=struct.unpack_from('<I',tables,vd_lba*B+132)[0]
-                blocks=(length+B-1)//B
+                path_table_blocks=(length+B-1)//B
                 for big,field in ((False,140),(True,148)):
                     start=struct.unpack_from(('>' if big else '<')+'I',tables,vd_lba*B+field)[0]
-                    assert renewed[start*B:(start+blocks)*B]==tables[start*B:(start+blocks)*B]
+                    assert renewed[start*B:(start+path_table_blocks)*B]==tables[start*B:(start+path_table_blocks)*B]
             expected['SINGLE/CHILD/']=None
             assert read_image(bridge_image)==expected
 
@@ -4683,7 +4683,12 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
         # delete another, add a sibling and create a new directory with
         # a file. One reserved optical tree and one UDF transaction.
         mixed_tree=bytearray(tree_image)
-        initial_mixed=set_free(mixed_tree,[(20+blocks,32-(20+blocks)),(64,5)])
+        # Retain the original shared payload's block count independently
+        # of any later optical path-table sizing or directory fixtures.
+        shared_payload_blocks=(len(payload_bytes)+B-1)//B
+        assert blocks==shared_payload_blocks
+        initial_mixed=set_free(mixed_tree,[(20+shared_payload_blocks,
+                                           32-(20+shared_payload_blocks)),(64,5)])
         bridge_image.write_bytes(mixed_tree)
         replace_source=root/f'sparable-mixed-replace-{table_allocator}.bin'
         replace_body=b'REPLACED'*400
