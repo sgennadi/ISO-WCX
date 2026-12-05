@@ -40,7 +40,12 @@ jobs:
           $hash = (Get-FileHash candidate/ISO-WCX-v0.21.2.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($hash -ne 'a766ec9dd22a1976d61aa235c33658b2946405c47929ed35b71cb05582beaa8f') { throw 'Candidate hash mismatch' }
           $manifest = Get-Content candidate/RELEASE_CANDIDATE.json -Raw | ConvertFrom-Json
-          if ($manifest.tag -ne 'v0.21.2' -or $manifest.commit -ne '43d01a32b8035af4be671a72de500ed6f418d0dc') { throw 'Candidate identity mismatch' }
+          # PR CI checked out its synthetic merge, not the PR head SHA.
+          # Exact run 47582519715 package log records this commit, merging
+          # 43d01a32b8035af4be671a72de500ed6f418d0dc into
+          # efb8d1c60573fe199f8f0d1b392efeaafd49ac3f. Keep the exact ZIP hash check above.
+          if ($manifest.tag -ne 'v0.21.2' -or $manifest.commit -ne '077e98e2d81083a7ab83f1f487afaa91954645f0') { throw 'Candidate identity mismatch' }
+          Write-Host "PASS: verified original ZIP hash and exact PR merge $($manifest.commit)"
           $root = Join-Path $env:RUNNER_TEMP 'real-tc'
           New-Item -ItemType Directory -Path $root | Out-Null
           Expand-Archive candidate/ISO-WCX-v0.21.2.zip (Join-Path $root 'plugin')
