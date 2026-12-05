@@ -4147,6 +4147,100 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (subtree_out/'TREE'/'DEEP'/'LEAF'/'ZZ.BIN').read_bytes()==second.read_bytes()
             assert (subtree_out/'rr-spare').read_bytes()==b'I'*B
 
+            # F5 into an established non-root leaf can require fresh
+            # optical directory extents and new path tables. The old
+            # directory and table sectors must remain byte-identical.
+            bridge_image.write_bytes(created_dir)
+            grow_names=[f'G_{i:02d}_'+('B'*55)+'.BIN' for i in range(14)]
+            grow_args=[]
+            for name in reversed(grow_names):
+                grow_args+=['add','NEW_DIR/'+name,first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *grow_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==created_dir
+            run(editor,bridge_image,'batch',*grow_args)
+            grown=bridge_image.read_bytes()
+            assert len(grown)==len(created_dir)
+            grown_expected={'NEW_DIR/':None,'SPARE.BIN':b'I'*B}
+            grown_expected.update({'NEW_DIR/'+n:first.read_bytes() for n in grow_names})
+            assert read_image(bridge_image)==grown_expected
+            grown_metadata=0
+            for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                ident='NEW_DIR'.encode('utf-16-be' if view else 'ascii')
+                def growth_incoming(raw):
+                    p=root_lba*B
+                    while raw[p]:
+                        rec=raw[p:p+raw[p]]
+                        if rec[33:33+rec[32]]==ident:return rec
+                        p+=len(rec)
+                    raise AssertionError('missing NEW_DIR')
+                old_rec=growth_incoming(created_dir)
+                new_rec=growth_incoming(grown)
+                old_lba,old_size=struct.unpack_from('<I',old_rec,2)[0],struct.unpack_from('<I',old_rec,10)[0]
+                new_lba,new_size=struct.unpack_from('<I',new_rec,2)[0],struct.unpack_from('<I',new_rec,10)[0]
+                assert old_size==B and new_size>=2*B and new_size%B==0
+                assert new_lba!=old_lba
+                assert struct.unpack_from('>I',new_rec,6)[0]==new_lba
+                assert struct.unpack_from('>I',new_rec,14)[0]==new_size
+                assert grown[old_lba*B:old_lba*B+old_size]==created_dir[old_lba*B:old_lba*B+old_size]
+                patched=bytearray(old_rec)
+                both(patched,2,new_lba)
+                both(patched,10,new_size)
+                assert new_rec==patched
+                records=[]
+                for at in range(new_lba*B,new_lba*B+new_size,B):
+                    sector=grown[at:at+B]
+                    pos=0
+                    while pos<B and sector[pos]:
+                        n=sector[pos]
+                        assert n>=34 and pos+n<=B
+                        records.append(sector[pos:pos+n])
+                        pos+=n
+                    assert sector[pos:]==bytes(B-pos)
+                assert len(records)==len(grow_names)+2
+                assert struct.unpack_from('<I',records[0],2)[0]==new_lba
+                assert struct.unpack_from('>I',records[0],6)[0]==new_lba
+                assert struct.unpack_from('<I',records[0],10)[0]==new_size
+                assert struct.unpack_from('>I',records[0],14)[0]==new_size
+                assert struct.unpack_from('<I',records[1],2)[0]==root_lba
+                assert [r[33:33+r[32]] for r in records[2:]]==[
+                    (n+';1').encode('utf-16-be' if view else 'ascii') for n in grow_names]
+                grown_metadata+=new_size//B
+                table_size=struct.unpack_from('<I',grown,vd_lba*B+132)[0]
+                assert table_size==struct.unpack_from('<I',created_dir,vd_lba*B+132)[0]
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_table=struct.unpack_from(fmt+'I',created_dir,vd_lba*B+field)[0]
+                    new_table=struct.unpack_from(fmt+'I',grown,vd_lba*B+field)[0]
+                    table_blocks=(table_size+B-1)//B
+                    grown_metadata+=table_blocks
+                    assert new_table!=old_table
+                    assert grown[old_table*B:(old_table+table_blocks)*B]==created_dir[old_table*B:(old_table+table_blocks)*B]
+                    data=grown[new_table*B:new_table*B+table_size]
+                    assert struct.unpack_from(fmt+'IH',data,2)==(root_lba,1)
+                    assert struct.unpack_from(fmt+'IH',data,12)==(new_lba,1)
+                    assert data[18:18+len(ident)]==ident
+            assert struct.unpack_from('<I',grown,lvid+80)[0]==(
+                struct.unpack_from('<I',created_dir,lvid+80)[0]-grown_metadata-2*len(grow_names))
+            assert grown[560*B:562*B]==created_dir[560*B:562*B]
+            assert grown[563*B:564*B]==created_dir[563*B:564*B]
+            assert grown[575*B:]==created_dir[575*B:]
+            grow_out=root/f'rr-shared-grown-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',grow_out)
+            for name in grow_names:
+                assert (grow_out/'NEW_DIR'/name).read_bytes()==first.read_bytes()
+
+            # The root is not a relocatable leaf. An overflowing root
+            # batch must still fail with no change to the input image.
+            bridge_image.write_bytes(created_dir)
+            root_overflow=[]
+            for name in grow_names:
+                root_overflow+=['add',name,first]
+            run(editor,bridge_image,'batch',*root_overflow,success=False)
+            assert bridge_image.read_bytes()==created_dir
+
             # Newly authored directories can span multiple sectors.
             # Long names exercise both RRIP and literal Joliet packing.
             # Each record must stay within its own logical sector.
