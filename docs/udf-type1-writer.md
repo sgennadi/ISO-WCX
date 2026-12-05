@@ -1644,3 +1644,17 @@ Tests cover existing wide directory additions, malformed padding,
 cancellation and a wide parent F7 including its existing children's
 PX counts. Growing or relocating an existing directory beyond its
 allocated extent remains unsupported.
+
+### Independently sized optical directory pairing
+
+A plain RRIP/UDF bridge with Joliet can have different sector counts
+for the same directory in its primary and supplementary views. The
+bridge reader accepts unequal directory lengths only when their
+literal names agree exactly. If more than one sibling candidate
+exists, an exact literal name must be unique before it is preferred.
+Regular file size and extent equality, recursive tree checks and
+the independent optical namespace validators are unchanged. The
+multi-sector path-table regression now explicitly verifies a
+four-sector primary directory paired with its three-sector Joliet
+directory, and rejects an unmatched literal supplementary name
+without altering the image.

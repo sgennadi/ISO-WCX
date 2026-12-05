@@ -4301,6 +4301,7 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert read_image(bridge_image)==expected
             metadata_blocks=0
             optical_sectors=set()
+            table_parent_lengths={}
             for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
                 if view and root_kind=='rr-only':continue
                 size=struct.unpack_from('<I',tables,vd_lba*B+132)[0]
@@ -4351,11 +4352,38 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     assert not optical_sectors&span
                     optical_sectors.update(span)
                     metadata_blocks+=length//B
+                    if index==2:
+                        table_parent_lengths[view]=length
                     parent=root_lba if index<=2 else copies[0][2][1]
                     assert struct.unpack_from('<I',tables,at+tables[at]+2)[0]==parent
                     if not view:
                         assert px_count(tables[at:at+tables[at]])==(26 if index==2 else 2)
             assert metadata_blocks==len(optical_sectors)
+            # The independently packed streams deliberately have unequal
+            # directory lengths. Pairing a bridge by size alone would
+            # reject its own successfully authored namespace.
+            assert table_parent_lengths[0]==4*B
+            if root_kind!='rr-only':
+                assert table_parent_lengths[1]==3*B
+            if root_kind=='plain':
+                # An unrelated unequal-length directory may not be
+                # matched just because it occupies a unique tree slot.
+                # Damage the literal Joliet name without altering its
+                # record width or the underlying directory allocation.
+                unmatched=bytearray(tables)
+                p=341*B
+                while p<342*B and unmatched[p]:
+                    n=unmatched[p]
+                    identifier=bytes(unmatched[p+33:p+33+unmatched[p+32]])
+                    if identifier=='TABLES'.encode('utf-16-be'):
+                        unmatched[p+34]=ord('X')
+                        break
+                    p+=n
+                assert p<342*B and unmatched[p]
+                bridge_image.write_bytes(unmatched)
+                run(editor,bridge_image,'mkdir','SINGLE/CHILD',success=False)
+                assert bridge_image.read_bytes()==unmatched
+                bridge_image.write_bytes(tables)
             used=len(table_free)-struct.unpack_from('<I',tables,lvid+80)[0]
             # One FE per directory, plus the spilled TABLES FID stream.
             assert used==metadata_blocks+2+len(table_names)+2

@@ -1066,13 +1066,27 @@ public:
         a.joliet_record_at=b.record_at;
         if(!rr_rebuild)a.logical=b.logical;
         need(a.children.size()==b.children.size(),"ISO and Joliet trees differ");std::set<const Node*> used;
+        // RRIP/UDF directories are independently allocated optical
+        // streams. Their PX/NM and UTF-16 record sizes need not produce
+        // the same sector count. Permit differing directory lengths
+        // only for exact literal names in this bridge profile; the
+        // unique sibling match and recursive tree checks still apply.
+        const bool independent_rr_dirs=udf_bridge && iso_system_use;
         for(auto& x:a.children){std::vector<const Node*> found;
             for(const auto& y:b.children)if(!used.count(y.get())&&x->directory==y->directory&&
-                    (x->directory?(rr_rebuild||x->size==y->size):
+                    (x->directory?(rr_rebuild||x->size==y->size||
+                     (independent_rr_dirs && !x->name.empty() && x->name==y->name)):
                      (x->size==y->size&&x->sections==y->sections)) &&
                     (!hybrid_rr_strict || !x->directory ||
                      upper(x->logical)==upper(y->logical) ||
                      upper(x->name)==upper(y->logical)))found.push_back(y.get());
+            if(independent_rr_dirs && x->directory && found.size()>1) {
+                std::vector<const Node*> exact;
+                for(const auto* y:found)
+                    if(x->name==y->name)exact.push_back(y);
+                need(exact.size()<=1,"ambiguous literal RRIP/Joliet directory name");
+                if(exact.size()==1)found=std::move(exact);
+            }
             if(found.size()>1) {
                 std::vector<const Node*> named;
                 for(const auto* y:found)
