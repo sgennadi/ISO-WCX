@@ -48,16 +48,15 @@ jobs:
           tag="v$version"
           workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stable-release.yml" --jq '.id')"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/stable-run.json"
-          jq -e --arg repo "$GITHUB_REPOSITORY" --arg commit "$GITHUB_SHA" \
-            --argjson workflow_id "$workflow_id" \
-            '.workflow_id==$workflow_id and .head_repository.full_name==$repo and
-             .head_branch=="main" and .head_sha==$commit and .status=="completed" and
-             .conclusion=="success" and (.event=="push" or .event=="workflow_dispatch")' \
-            "$RUNNER_TEMP/stable-run.json" >/dev/null
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          python3 tools/validate-release-candidate.py run --run-json "$RUNNER_TEMP/stable-run.json" \
+            --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --main-sha "$main_sha" \
+            --workflow-id "$workflow_id" --run-id "$BUILD_RUN_ID"
           artifact="ISO-WCX-Installable-$tag-Stable"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" \
-            --paginate --slurp | jq -e --arg name "$artifact" \
-            '[.[].artifacts[] | select(.name==$name and .expired==false)] | length==1' >/dev/null
+            --paginate --slurp > "$RUNNER_TEMP/stable-artifacts.json"
+          python3 tools/validate-release-candidate.py artifacts --pages "$RUNNER_TEMP/stable-artifacts.json" \
+            --name "$artifact" >/dev/null
           printf 'run_id=%s\ntag=%s\nartifact=%s\n' "$BUILD_RUN_ID" "$tag" "$artifact" >> "$GITHUB_OUTPUT"
       - name: Download exact tested candidate
         uses: actions/download-artifact@v8
@@ -80,9 +79,8 @@ jobs:
           pin="${RELEASE_PUBLIC_KEY,,}"
           [[ "$pin" =~ ^[0-9a-f]{128}$ ]]
           [[ "$SIGNATURE_HEX" =~ ^[0-9a-fA-F]{128}$ ]]
-          jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" --arg pin "$pin" \
-            '. == {tag:$tag,commit:$commit,public_key_hex:$pin}' \
-            release-asset/RELEASE_CANDIDATE.json >/dev/null
+          python3 tools/validate-release-candidate.py metadata --file release-asset/RELEASE_CANDIDATE.json \
+            --tag "$TAG" --commit "$GITHUB_SHA" --public-key "$pin"
           test ! -e release-asset/SHA256SUMS.txt.sig
           printf '%s' "$SIGNATURE_HEX" | xxd -r -p > release-asset/SHA256SUMS.txt.sig
           /usr/bin/python3 tools/sign-release.py verify --directory release-asset --tag "$TAG" --public-key-hex "$pin"
@@ -98,6 +96,9 @@ jobs:
             echo "Release already exists; refusing to replace it." >&2
             exit 1
           fi
+          # Recheck immediately before tag creation; the tag still points to the exact tested SHA.
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$main_sha" == "$GITHUB_SHA" ]]
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
           gh release create "$TAG" --verify-tag \
             "release-asset/ISO-WCX-$TAG.zip" release-asset/SHA256SUMS.txt release-asset/SHA256SUMS.txt.sig \

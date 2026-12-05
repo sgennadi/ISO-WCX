@@ -7,6 +7,9 @@ on:
       - '.github/workflows/stable-release.yml'
       - 'RELEASE_NOTES.md'
       - 'pluginst.inf'
+      - 'tools/validate-release-candidate.py'
+      - 'tests/test_release_candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
   pull_request:
     paths:
       - '.github/workflows/stable-release.yml'
@@ -22,6 +25,8 @@ on:
       - 'src/**'
       - 'include/**'
       - 'tests/**'
+      - 'tools/validate-release-candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
       - '.github/scripts/analyze-user-telemetry.py'
   workflow_dispatch:
 
@@ -63,6 +68,8 @@ jobs:
           if [[ -z "$pin" ]]; then
             echo "::notice::Unprovisioned build; candidate is not eligible for signed publication."
           fi
+      - name: Test candidate provenance rules
+        run: python3 tests/test_release_candidate.py
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions

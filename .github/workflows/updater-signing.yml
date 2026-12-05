@@ -11,6 +11,9 @@ on:
       - 'tests/signed_update_windows.cpp'
       - 'tests/update_policy.cpp'
       - 'tests/test_sign_release.py'
+      - 'tests/test_release_candidate.py'
+      - 'tools/validate-release-candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
       - 'tools/sign-release.py'
       - 'CMakeLists.txt'
   pull_request:
@@ -22,6 +25,9 @@ on:
       - 'tests/signed_update_windows.cpp'
       - 'tests/update_policy.cpp'
       - 'tests/test_sign_release.py'
+      - 'tests/test_release_candidate.py'
+      - 'tools/validate-release-candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
       - 'tools/sign-release.py'
       - 'CMakeLists.txt'
   workflow_dispatch:
@@ -40,6 +46,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-cryptography
       - name: Verify exact archive and signature binding
         run: /usr/bin/python3 tests/test_sign_release.py tools/sign-release.py
+      - name: Reject unsafe release candidate provenance
+        run: python3 tests/test_release_candidate.py
   windows:
     name: Windows Updater ${{ matrix.arch }} C++${{ matrix.dialect }}
     runs-on: windows-2025
