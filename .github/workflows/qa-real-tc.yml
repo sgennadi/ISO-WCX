@@ -1,0 +1,93 @@
+name: Real Total Commander v0.21.2 host acceptance
+on:
+  push:
+    branches: [qa/real-total-commander-v0212-20261206]
+    paths:
+      - 'qa/real_tc_host.py'
+      - '.github/workflows/qa-real-tc.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: qa-real-tc-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-tc:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Win32
+            exe: TOTALCMD.EXE
+          - arch: x64
+            exe: TOTALCMD64.EXE
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download exact frozen Stable candidate, not rebuild
+        uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.2-Stable
+          run-id: 47582519715
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Validate original package hash and identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash candidate/ISO-WCX-v0.21.2.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'a766ec9dd22a1976d61aa235c33658b2946405c47929ed35b71cb05582beaa8f') { throw 'Candidate hash mismatch' }
+          $manifest = Get-Content candidate/RELEASE_CANDIDATE.json -Raw | ConvertFrom-Json
+          if ($manifest.tag -ne 'v0.21.2' -or $manifest.commit -ne '43d01a32b8035af4be671a72de500ed6f418d0dc') { throw 'Candidate identity mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          Expand-Archive candidate/ISO-WCX-v0.21.2.zip (Join-Path $root 'plugin')
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install official unmodified Total Commander 11.58
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT 'tcmd1158x32_64.exe'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/1158/tcmd1158x32_64.exe' -OutFile $installer -TimeoutSec 90
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw "Official installer signature not verified: $($signature.Status)" }
+          $target = Join-Path $env:TC_QA_ROOT 'TC'
+          $p = Start-Process -FilePath $installer -ArgumentList @('/AHFL1M0G0D0SR', ('"' + $target + '"')) -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'Installer timeout' }
+          if ($p.ExitCode -ne 0) { throw "Installer returned $($p.ExitCode)" }
+          $exe = Join-Path $target '${{ matrix.exe }}'
+          if (-not (Test-Path $exe)) { throw "Official host missing: $exe" }
+          (Get-Item $exe).VersionInfo | Format-List FileVersion,ProductVersion,CompanyName
+          Get-FileHash $exe -Algorithm SHA256
+          "TC_QA_EXE=$exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install UI automation helpers for QA only
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311
+          if ($LASTEXITCODE -ne 0) { throw 'QA dependency install failed' }
+          python -m py_compile qa/real_tc_host.py
+          if ($LASTEXITCODE -ne 0) { throw 'QA script syntax failed' }
+      - name: Exercise actual host UI and independently verify image content
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Current Windows session: $([System.Diagnostics.Process]::GetCurrentProcess().SessionId)"
+          if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { throw 'BLOCKED: runner is in service Session 0; interactive host is required' }
+          python -u qa/real_tc_host.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'results') (Join-Path $env:TC_QA_ROOT 'plugin')
+          if ($LASTEXITCODE -ne 0) { throw 'Real-host test failed or was blocked; inspect evidence' }
+      - name: Preserve QA screenshots and bounded diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Real-TC-v0.21.2-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/real-tc/results/**/window-*.png
+            ${{ runner.temp }}/real-tc/results/**/operations.jsonl
+            ${{ runner.temp }}/real-tc/results/**/edit-errors.log
+          if-no-files-found: warn
+          retention-days: 14
