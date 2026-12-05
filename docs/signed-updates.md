@@ -35,6 +35,31 @@ release page for manual download; they do not download an unsigned ZIP.
 Do not publish a Stable release claiming signed updates until the full
 contract is implemented and validated on supported Windows versions.
 
+## Owner-controlled key provisioning
+
+On the maintainer's trusted offline computer, with independently installed
+Python 3.11+ and cryptography:
+
+```sh
+python3 tools/init-release-key.py --directory /secure/new-iso-wcx-release-key
+```
+
+The parent directory must already exist, be private, and not be shared,
+cloud-synchronized, or inside a Git worktree. On Windows select a parent
+with owner-only NTFS permissions (POSIX file modes do not configure
+Windows ACLs). Enter a strong passphrase twice at the hidden terminal
+prompt. Do not pass it on the command line or via CI.
+
+The new directory contains encrypted PKCS#8 `release-key.pem`,
+`release-public.pem`, and `release-public-hex.txt` (128 hexadecimal
+characters, X||Y). Only the public hex value goes into GitHub Settings >
+Secrets and variables > Actions > Variables, repository variable
+`ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX`. Keep the private key and passphrase
+offline and make secure independent backups. Existing keys or directories
+are never overwritten. This tool does not upload files or configure the
+repository. CI uses disposable keys only. Key loss requires a reviewed
+trust-anchor migration, not a silent pin replacement.
+
 ## Offline signer (Python 3.11+)
 
 The maintainer can sign a tested release candidate offline using Python
