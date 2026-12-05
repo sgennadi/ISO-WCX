@@ -362,7 +362,8 @@ IsoRecord record(const Bytes& b,std::size_t p,bool joliet) {
     else r.name=iso_name(b,p+33,n,joliet,(r.flags&2)!=0);
     return r;
 }
-std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=false) {
+std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=false,
+                            bool ignore_rock_ridge=false) {
     Bytes primary,alternative,boot_record;
     for(std::uint64_t i=16;i<16+128;i++) {
         require(i<=src.size()/iso_sector && src.size()/iso_sector-i>=1,"ISO volume descriptors truncated");
@@ -422,7 +423,7 @@ std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=fa
     // The root '.' entry advertises Rock Ridge through SUSP SP. When both
     // Rock Ridge and Joliet are present, prefer RRIP's original POSIX names.
     std::optional<std::uint8_t> rr_skip;
-    if(!primary.empty()) {
+    if(!ignore_rock_ridge && !primary.empty()) {
         auto pvd_root=read_record(primary,156,false);
         if((pvd_root.flags&2) && pvd_root.size>=34) {
             auto first=src.read(std::uint64_t(pvd_root.lba)*iso_sector,
@@ -553,7 +554,7 @@ std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=fa
         // Some mastering programs ship a valid ISO9660 primary descriptor
         // alongside a broken/incomplete Joliet tree. The base ISO tree must
         // remain accessible. Never let an incomplete Joliet listing leak out.
-        if(!joliet || primary.empty())throw;
+        if(ignore_rock_ridge || !joliet || primary.empty())throw;
         out.clear();active.clear();
         joliet=false;
         root=read_record(primary,156,false);
@@ -875,24 +876,52 @@ class Udf {
                 if(u16(descriptor,0)!=261 && u16(descriptor,0)!=266)continue;
                 try {
                     check_tag(descriptor,0,u16(descriptor,0));
-                    if(descriptor[27]!=248)continue;
+                    const auto type=descriptor[27];
+                    if(type!=0 && type!=248)continue;
+                    // UDF 1.50 uses ICB file type 0 with an EntityID
+                    // trailer; UDF 2.x uses type 248 with a length header.
+                    // Do not guess the format from the first table entries.
+                    require(u16(descriptor,2)==2 || u16(descriptor,2)==3,
+                            "unsupported VAT ICB descriptor version");
+                    require(u32(descriptor,12)==at,
+                            "VAT ICB tag location mismatch");
                     const auto file=fe(static_cast<std::uint32_t>(at),physical);
+                    for(const auto& extent:file.extents)
+                        require(!extent.sparse,"unrecorded VAT table extent");
                     const auto vat=data_bytes(file,16*1024*1024);
                     std::size_t header=0,entries_end=vat.size();
-                    if(vat.size()>=152 && u16(vat,0)>=152 && u16(vat,0)<=vat.size() &&
-                       u16(vat,0)==152u+u16(vat,2)) header=u16(vat,0);
-                    else {
-                        // UDF 1.50 layout has a 36-byte trailer, not a header.
+                    std::uint32_t previous=0xffffffffu;
+                    if(type==248) {
+                        require(vat.size()>=156 &&
+                                u16(vat,0)==152u+u16(vat,2) &&
+                                u16(vat,0)<=vat.size()-4u,
+                                "invalid UDF 2.x VAT header");
+                        header=u16(vat,0);
+                        previous=u32(vat,132);
+                    } else {
                         require(vat.size()>=40 &&
                                 std::string_view(reinterpret_cast<const char*>(vat.data()+vat.size()-35),22)==
-                                "*UDF Virtual Alloc Tbl","invalid VAT header or trailer");
+                                "*UDF Virtual Alloc Tbl","invalid UDF 1.50 VAT trailer");
                         entries_end=vat.size()-36;
+                        previous=u32(vat,vat.size()-4);
                     }
-                    require((entries_end-header)%4==0 && entries_end>header &&
+                    require(previous==0xffffffffu || previous<at,
+                            "VAT previous ICB is not an earlier physical block");
+                    require(entries_end>header && (entries_end-header)%4==0 &&
                             (entries_end-header)/4<=8*1024*1024,
                             "invalid VAT length");
-                    vt.entries.clear();
-                    for(auto p=header;p<entries_end;p+=4)vt.entries.push_back(u32(vat,p));
+                    // Publish the candidate only after the ENTIRE table
+                    // validates. A hole is legal, an out-of-range mapping
+                    // (including an unused entry) is not.
+                    std::vector<std::uint32_t> candidate;
+                    candidate.reserve((entries_end-header)/4);
+                    for(auto p=header;p<entries_end;p+=4) {
+                        const auto mapped=u32(vat,p);
+                        require(mapped==0xffffffffu || mapped<at,
+                                "VAT entry exceeds recorded backing partition");
+                        candidate.push_back(mapped);
+                    }
+                    vt.entries=std::move(candidate);
                     found=true;break;
                 } catch(const std::exception&) { /* Ignore damaged historic VAT ICB. */ }
             }
@@ -982,6 +1011,13 @@ class Udf {
         require(depth<64,"UDF nesting too deep");
         auto key=(std::uint64_t(map)<<32)|lba;
         require(active_.insert(key).second,"cyclic UDF directory");
+        // Keep traversal state consistent even when a malformed descriptor
+        // throws during FID parsing or while visiting a child directory.
+        struct ActiveDirectoryGuard {
+            decltype(active_)& active;
+            std::uint64_t key;
+            ~ActiveDirectoryGuard() noexcept { active.erase(key); }
+        } active_guard{active_,key};
         auto directory=fe(lba,map);require(directory.type==4,"UDF ICB is not a directory");
         auto bytes=directory_bytes(directory);
         for(std::size_t p=0;p<bytes.size();) {
@@ -1035,7 +1071,6 @@ class Udf {
             }
             p+=record_length;
         }
-        active_.erase(key);
     }
 public:
     explicit Udf(Source& src) : src_(src) {}
@@ -1046,8 +1081,11 @@ public:
             2048,512,1024,4096,8192,16384,32768};
         for(auto sector:candidates) {
             auto count=src_.size()/sector;
-            std::array<std::uint64_t,4> anchors={
-                256,count>=256?count-256:0,count?count-1:0,512};
+            // N denotes the final LBA. Retain the historical count-256
+            // candidate as a compatibility fallback for older masters.
+            std::array<std::uint64_t,5> anchors={
+                256,count>=257?count-257:0,
+                count>=256?count-256:0,count?count-1:0,512};
             for(auto anchor:anchors) {
                 if(anchor>=count)continue;
                 try {
@@ -1127,6 +1165,8 @@ public:
         }
         return false;
     }
+    bool has_virtual_partition() const noexcept {return !virtual_.empty();}
+    bool has_sparable_partition() const noexcept {return !sparable_.empty();}
     std::vector<Item> take() {return std::move(entries_);}
 };
 
@@ -1161,7 +1201,7 @@ void append_chd_audio_items(std::vector<Item>& entries, const ChdStream& chd) {
 }
 
 IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
-                                        bool primary_only) {
+                                        bool primary_only,bool ignore_rock_ridge) {
     auto extension=image.extension().wstring();
     std::transform(extension.begin(),extension.end(),extension.begin(),
                    [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
@@ -1169,7 +1209,7 @@ IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
         throw std::runtime_error("ISO namespace inspection requires raw .iso/.udf");
     Source source(image);
     IsoNamespaceView view;
-    view.items=parse_iso(source,view.format,primary_only);
+    view.items=parse_iso(source,view.format,primary_only,ignore_rock_ridge);
     return view;
 }
 
@@ -1338,7 +1378,11 @@ Disc::Disc(std::filesystem::path image,
     }
     Source source(image_);
     Udf udf(source);
-    if(udf.parse()) {entries_=udf.take();format_="UDF";}
+    if(udf.parse()) {
+        udf_virtual_partition_=udf.has_virtual_partition();
+        udf_sparable_partition_=udf.has_sparable_partition();
+        entries_=udf.take();format_="UDF";
+    }
     else {
         try {entries_=parse_iso(source,format_);}
         catch(const std::exception&) {

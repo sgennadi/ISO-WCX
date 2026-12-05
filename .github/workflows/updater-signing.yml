@@ -1,0 +1,83 @@
+name: Updater signing interoperability
+on:
+  push:
+    branches:
+      - 'work/updater-*'
+    paths:
+      - '.github/workflows/updater-signing.yml'
+      - 'src/wcx_updater.cpp'
+      - 'include/iso_wcx/signed_update.hpp'
+      - 'include/iso_wcx/update_policy.hpp'
+      - 'tests/signed_update_windows.cpp'
+      - 'tests/update_policy.cpp'
+      - 'tests/test_sign_release.py'
+      - 'tests/test_release_candidate.py'
+      - 'tools/validate-release-candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
+      - 'tools/sign-release.py'
+      - 'tools/init-release-key.py'
+      - 'tests/test_release_key_init.py'
+      - 'CMakeLists.txt'
+  pull_request:
+    paths:
+      - '.github/workflows/updater-signing.yml'
+      - 'src/wcx_updater.cpp'
+      - 'include/iso_wcx/signed_update.hpp'
+      - 'include/iso_wcx/update_policy.hpp'
+      - 'tests/signed_update_windows.cpp'
+      - 'tests/update_policy.cpp'
+      - 'tests/test_sign_release.py'
+      - 'tests/test_release_candidate.py'
+      - 'tools/validate-release-candidate.py'
+      - '.github/workflows/publish-signed-stable.yml'
+      - 'tools/sign-release.py'
+      - 'tools/init-release-key.py'
+      - 'tests/test_release_key_init.py'
+      - 'CMakeLists.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-signer:
+    name: Offline signer and tamper regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install independent Python crypto provider
+        run: |
+          bash .github/scripts/prepare-ubuntu-apt.sh
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Verify exact archive and signature binding
+        run: /usr/bin/python3 tests/test_sign_release.py tools/sign-release.py
+      - name: Verify encrypted offline key initialization
+        run: /usr/bin/python3 tests/test_release_key_init.py tools/init-release-key.py
+      - name: Reject unsafe release candidate provenance
+        run: python3 tests/test_release_candidate.py
+  windows:
+    name: Windows Updater ${{ matrix.arch }} C++${{ matrix.dialect }}
+    runs-on: windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Win32
+            dialect: 20
+            test_key: ''
+          - arch: x64
+            dialect: 26
+            # Ephemeral TEST public key only. Never publish these binaries.
+            test_key: '1b60ab6c481f9b04da009cf86022ec3fd5fd0408525c539bc56a703318955b7ae3ff4b8558ab15878e810abf5e69d1ce1707812e6102fbe23d7b474d2c46e6c2'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure test-only updater
+        shell: pwsh
+        env:
+          TEST_PUBLIC_KEY: ${{ matrix.test_key }}
+        run: |
+          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} "-DISO_WCX_CXX_STANDARD=${{ matrix.dialect }}" "-DISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX=$env:TEST_PUBLIC_KEY" -DBUILD_TESTING=ON
+      - name: Build plugin and signing tests
+        run: cmake --build build --config Release --parallel 2 --target ISO-WCX signed_update_windows_tests update_policy_tests
+      - name: Verify Windows BCrypt and updater policy
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(signed_update_bcrypt_valid_and_tampered|native_updater_release_metadata_validation)$'

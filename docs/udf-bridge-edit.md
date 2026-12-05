@@ -1,4 +1,57 @@
-# ISO/UDF Bridge same-length data replacement (Preview)
+# ISO/UDF Bridge editing — development Preview
+
+The native WCX edit core supports **specific validated ISO/UDF Bridge
+profiles**, not arbitrary image rewriting. These are unreleased development
+capabilities; the previously published Stable package is not retroactively
+changed. No extra runtime DLL, helper executable or mount is required.
+
+## Supported profiles and boundaries
+
+| Profile | Bounded operation scope |
+| --- | --- |
+| Original shared-extent mode | Equal-length replacement where independently parsed ISO and UDF views refer to the same physical payload. |
+| Sequential VAT | Restricted UDF 1.50/2.x append and mastering, including supported ISO-only/UDF-only/shared path transactions, mirrored subtrees, Level-3 sections, and selected MBR/GPT envelopes. |
+| Read-only physical Type-1 mastering | Validated coordinated rebuild profiles, including shared multi-extent payloads; not unrestricted ISO/UDF reauthoring. |
+| Writable physical Type-1 | Fixed-size shared creation, replacement, deletion, directory updates, fragmented allocation and selected MBR/GPT layouts with a validated free-space representation. |
+| Sparable partition | Validated fixed-size standalone and bridge edits, identity and supported active spare mappings, bounded namespace operations and shared payload changes. |
+| RRIP with optional Joliet, Sparable Bridge | Selected shared and independent regular-file operations, nested F5/F7 batches, directory growth/relocation, recursive mirrored deletion, Level-3 fragmented file creation/replacement/deletion and path-table reuse under unchanged topology. |
+
+These rows are **not interchangeable**. Each implementation has its own
+sector geometry, allocation map, record capacity, path mapping, boot/partition
+constraints and namespace requirements. See the chronological implementation
+profiles in [UDF Type-1 writer](udf-type1-writer.md) for exact restrictions.
+Some edits need fresh disjoint staging allocations and may fail even when
+the deleted file will free enough blocks for a subsequent transaction.
+
+## Safety contract
+
+- Parse both optical and UDF namespaces; prove the intended shared or
+  independent mapping and reject ambiguous aliases and unsupported objects.
+- Protect original boot, partition and unrelated optical metadata ranges.
+  Never assume an unreferenced zero-filled extent is free.
+- Stage in a sibling private image using verified copy/clone semantics.
+  Independently reparse and verify the staged image, payloads, metadata
+  and protected ranges before atomic replacement.
+- On cancellation, allocator exhaustion, malformed metadata or an unsupported
+  request, preserve the original image. No in-place destructive fallback.
+- Do not equate a successful synthetic fixture with certification of every
+  bootable Windows/WinPE or Linux installation ISO.
+
+## Validation
+
+CI exercises independent mkudffs/udfinfo/7-Zip and xorriso validation,
+bitmap/table allocation, synthetic VAT/Sparable/RRIP/Level-3 layouts,
+large-file streaming, MBR/GPT protection, repeated replacement/reclamation,
+cancellation and rollback. Independent over-4-GiB jobs cover specific VAT,
+physical Type-1, ISO/Joliet and shared payload scenarios. Real Total Commander
+GUI F5/F7/Delete and actual BIOS/UEFI bootability of user media remain
+necessary release validation.
+
+## Historical original profile
+
+The remainder of this document preserves the original same-length-only
+implementation notes. Its restrictions describe **that early profile**,
+not every later development writer.
 
 ISO-WCX can update **file contents only** for a strict safe subset of
 nonbootable ISO/UDF Bridge images. This feature lives inside the main

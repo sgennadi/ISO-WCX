@@ -1,6 +1,6 @@
 # ISO-WCX
 
-**ISO-WCX v0.21.1 Stable Core + guarded ISO/WIM editing, modern Configure and VS2026 C++26 draft** — a native Total Commander WCX
+**ISO-WCX v0.21.2 — transactional ISO/UDF and WIM, signed updates and VS2026 C++26 draft** — a native Total Commander WCX
 plugin for optical ISO/UDF, WIM/ESD/SWM and virtual HDD images.
 Core browsing/extraction and packaging are verified in Windows x86/x64 and
 Linux CI. **Advanced readers and write modes explicitly marked experimental
@@ -9,7 +9,9 @@ remain limited; this is not full NTFS/ext4/UDF compatibility.**
 ## Install into Total Commander
 
 1. Open the [latest Stable release](https://github.com/sgennadi/ISO-WCX/releases/latest).
-2. Download **ISO-WCX-v0.21.1.zip** and open it in Total Commander.
+2. Download the combined ZIP from the published release and open it in Total Commander.
+   The v0.21.2 package is named **ISO-WCX-v0.21.2.zip**; a source branch or CI
+   candidate is not a published release.
 3. Let `pluginst.inf` install `ISO-WCX.wcx` (32-bit) and `ISO-WCX.wcx64` (64-bit).
 4. Restart Total Commander and open a supported image with Ctrl+PgDn.
 
@@ -28,7 +30,45 @@ manually in TC's Packer settings and then run Configure.
 
 For installation see [INSTALL_EN.txt](INSTALL_EN.txt) and
 [INSTALL_RU.txt](INSTALL_RU.txt); [PREVIEW.md](PREVIEW.md) describes
-experimental support. See [v0.21.1 release notes](RELEASE_NOTES.md).
+experimental support. See [v0.21.2 release notes](RELEASE_NOTES.md).
+
+## Development Preview: current ISO/UDF editing
+
+The published v0.21.1 ZIP is immutable. The following describes the
+v0.21.2 source and its restricted development write profiles, not capabilities
+of that historical ZIP. A candidate is eligible for publication only after
+all release gates pass.
+The native editor now covers additional validated profiles:
+
+| Image profile | Development write scope |
+| --- | --- |
+| Standalone UDF Type-1 | Bitmap/table-backed transactions, nested creation, replacement, deletion and ownership-checked reclamation; streamed large files. |
+| Sequential UDF VAT | Restricted append-only transactions for validated UDF 1.50/2.x layouts, including nested directories and supported split/shared ISO/UDF namespaces. |
+| Fixed Type-1 ISO/UDF Bridge | Coordinated shared file and directory changes, including Level-3 multi-extent mappings and validated MBR/GPT envelopes; separate read-only mastering profiles. |
+| UDF Sparable | Validated identity and active spare mappings, regular-file allocation/replacement and supported directory transactions; not a general defect-remapping utility. |
+| RRIP / Joliet / Sparable Bridge | Bounded mirrored directory and file creation, replacement, recursive deletion, fragmented Level-3 files, directory growth and reuse of validated path tables when topology is unchanged. |
+
+All modes require their specific preflight checks. The editor refuses
+unsupported mappings, ambiguous ownership, unsafe overlaps and malformed
+descriptors. It stages changes and verifies the resulting namespaces before
+replacing the original image. Cancellation or a failed validation must leave
+the source unchanged. Reclamation may make retired blocks available only to
+later transactions; protected boot/partition extents remain immutable.
+
+Independent CI includes mkudffs, udfinfo, 7-Zip, xorriso, ISO/UDF files over
+4 GiB, Windows x86/x64, and sanitizer/rollback fixtures. Passing these checks
+does not establish universal ISO/UDF compatibility or certify bootability
+of every modified disc. Test actual Windows/WinPE/Linux installation media
+on disposable copies before deployment.
+
+Development Updater uses mandatory ECDSA P-256/SHA-256 verification when a
+trusted release key is provisioned. Without that key it offers only a
+manual link to the official release page. See [signed updates](docs/signed-updates.md).
+No new Stable release is implied by this description.
+
+See [current Bridge profiles](docs/udf-bridge-edit.md) and
+[UDF writer implementation and validation](docs/udf-type1-writer.md).
+The historical release notes below describe the published builds.
 
 ## Stable v0.21.1 highlights
 
@@ -67,9 +107,9 @@ latest-draft mode enables implemented C++26 features, not a claim that
 the entire unfinished standard is supported. See
 [toolchain policy](docs/toolchains.md).
 
-Published **Stable v0.19.0 remains unchanged** on its original tested
-VS2022/C++20 toolchain. Stable v0.20.0 instead uses VS2026/C++26 after
-the full release-quality checks pass.
+Historical Stable v0.19.0 used the VS2022/C++20 toolchain; later releases
+use the toolchain specified by their release workflows. Preview builds
+must not be described as published Stable releases.
 
 ## Export Image Structure (Stable v0.21.0 and newer)
 
@@ -133,6 +173,9 @@ Total Commander after user confirmation.
   The **Check now** button still works when automatic checking is disabled.
 - **Download:** The updater obtains the official ZIP and `SHA256SUMS.txt`
   using HTTPS/WinHTTP and checks SHA-256 with built-in Windows BCrypt.
+  **This is an integrity check, not publisher authentication:** the
+  manifest and ZIP come from the same GitHub release. Do not treat this
+  mechanism as a digital signature.
   It stages the ZIP in a random temporary directory and offers to open it in
   Total Commander. It **never overwrites a loaded WCX DLL**; finish the
   install and restart Total Commander to activate the updated plugin.
@@ -147,14 +190,14 @@ restart TC. This updater is not present in the original v0.18.0 Stable build.
 | Format/layout | Coverage |
 | --- | --- |
 | WIM / ESD / SWM on Windows | Browse/extract multiple `imageN/` indexes with system WIMGAPI (XPRESS/LZX/LZMS as supported by Windows), including complete split SWM sets validated by GUID and sequence. **Edit:** standard unsplit WIM only, using Windows WIMGAPI and an NTFS staging workspace with elevated privileges; ESD/SWM read-only. No external utility or extra DLL. |
-| ISO 9660 / Joliet | Browse/extract Unicode names, multi-extent and interleaved files; fallback from corrupt Joliet. **Edit:** add/replace/delete files and folders in validated plain 2048-byte ISO9660/Joliet images; experimental long primary ISO identifiers up to 221 bytes and relaxed Joliet identifiers up to 110 UTF-16 units, including surrogate pairs. Deterministic collision-checked short aliases and El Torito boot-extent safeguards. Rejects system-area hybrid and Rock Ridge/multi-extent rebuilding. **ISO/UDF Bridge:** supports only equal-size replacement of an existing nonbootable file when ISO and UDF share its exact single data extent. No adding/deleting, resizing, or UDF metadata editing. Stages and validates both namespaces. |
+| ISO 9660 / Joliet | Browse/extract Unicode names, multi-extent and interleaved files; fallback from corrupt Joliet. Released Stable editing is restricted to validated layouts. **Development Preview:** guarded ISO9660/Joliet edits and selected hybrid/Level-3/RRIP/ISO-UDF Bridge transactions, with protected boot/partition ranges and independently checked optical/UDF namespaces. Unsupported variants are refused. See [Bridge profiles](docs/udf-bridge-edit.md). |
 | Rock Ridge | RRIP NM/CE and relocated CL directories; PX read-only and TF modification timestamps; no symlink/device extraction |
 | Raw BIN/IMG | CD Mode 1 / Mode 2 Form 1 (2352-byte), XA Form 1 (2336-byte); automatic probing limited to single-track images |
 | CUE/BIN | BINARY data tracks (`MODE1/2048`, `MODE1/2352`, `MODE2/2352`, `MODE2/2336`), INDEX 00/01, multiple FILE entries, audio-track skipping; latest recognizable data track |
 | CloneCD CCD/IMG | `.ccd` version 3 + matching `.img` (2352-byte sectors), single-session Mode 1 / Mode 2 Form 1 data tracks, including ECMA-130 scrambled sectors. Optional `.sub` sidecar exposed byte-for-byte under `subchannels/disc.sub`; CD-Audio and CD-Text decoding not implemented; CRC-valid Q track/index frames summarized in `subchannels/q-index.csv`. |
 | 150-sector prefix | Relative and some absolute-LBA cases (not full multisession parsing) |
-| UDF Type 1 | Browse FE/EFE, OSTA CS0 Unicode, AED continuations and reserve VDS failover. Read-only whole-disk UDF 2.01 with 512–32768-byte power-of-two blocks. **Write Preview (validated, nonhybrid UDF-only 2048-byte physical Type-1):** atomic multi-file and nested directory creation; mixed create/replace/logical-delete; bounded FE/ShortAD resize; multiple extents and files over 4 GiB; safe exclusive-ownership deleted FE/ShortAD reclamation and next-transaction block reuse; reuse of verified deleted FID slots to prevent directory growth. Atomic staged verification with optional CoW reflink/block clone and sparse fallback. **Not** a general UDF writer: ISO/UDF Bridge rewriting, VAT/metadata/sparable writes, symlinks, hard links and AED chain creation remain unsupported. See [UDF writer](docs/udf-type1-writer.md) and [portability](docs/udf-cross-platform.md). |
-| UDF Metadata / VAT / Sparable | Experimental read-only partition-map support with synthetic fixtures, not comprehensive UDF 1.02–2.60. The UDF reader exposes regular files and directories; symlinks, block devices and other special ICB types are not materialized as ordinary files. |
+| UDF Type 1 | Browse FE/EFE, OSTA CS0 Unicode, AED continuations and reserve VDS failover. Read-only whole-disk UDF 2.01 with 512–32768-byte power-of-two blocks. **Write Preview:** validated 2048-byte standalone physical Type-1 bitmap/table transactions and selected coordinated Bridge/mastering profiles; nested files/directories, multi-extent large files, safe reclamation, staged verification and CoW/sparse fallback. Not a universal UDF writer; unsupported map combinations, links and allocation forms remain restricted. See [UDF writer](docs/udf-type1-writer.md) and [portability](docs/udf-cross-platform.md). |
+| UDF Metadata / VAT / Sparable | Experimental partition-map reader; **development Write Preview** includes selected sequential VAT append/mastering profiles and validated standalone/bridged Sparable transactions. No general metadata-partition writer or arbitrary sparing-table repair. Special ICB types are not materialized as ordinary files. See [UDF writer](docs/udf-type1-writer.md). |
 | Nero NRG | Uncompressed NERO / NER5, DAOI/DAOX and ETNF/ETN2 data tracks; reads the latest detectable data track |
 | Alcohol MDS/MDF | MDS v1 session/track descriptors with sidecar MDF (2048/2336/2352/2448 data sectors). **Preview: MDS v2 / monolithic MDX**, native AES-decrypted/zlib-inflated descriptor, plain and compressed (stored/RLE/raw-DEFLATE groups) unencrypted data-track random access, extraction through WCX with real MDF/MDX ISO filesystem fixtures. Password-protected AES-LRW sectors, other optical variants and writing remain unsupported. |
 | El Torito | Exposes validated BIOS and EFI boot-load images and the boot catalog under `boot.images/`; EFI FAT BPB sizing when valid |
@@ -431,7 +474,11 @@ It rejects attribute-list continuations, encrypted/compressed data,
 reparse reconstruction and journal recovery. See [exFAT design](docs/exfat-integration.md),
 [ext reader design](docs/ext-integration.md) and [NTFS preview](docs/ntfs-integration.md).
 
-## Native UDF Type-1 writer (experimental)
+## Historical initial native UDF Type-1 writer (experimental)
+
+The following records the original restricted writer profile, not the
+current development capability matrix. Later profiles are documented in
+[the UDF writer guide](docs/udf-type1-writer.md) and the development summary above.
 
 The in-process writer edits compatible standalone 2048-byte UDF Type-1 images
 without third-party DLLs or executables. It can replace/grow/shrink existing

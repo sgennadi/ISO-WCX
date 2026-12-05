@@ -1,0 +1,54 @@
+name: Installer package validation
+on:
+  push:
+    branches: ['work/updater-*']
+    paths:
+      - 'tests/test_installer_zip.py'
+      - 'tools/preview-package-version.py'
+      - 'tests/test_release_metadata.py'
+      - 'tests/test_dependency_provenance.py'
+      - 'PROVENANCE.md'
+      - 'THIRD_PARTY_NOTICES.txt'
+      - 'third_party/**'
+      - 'src/vendor/**'
+      - 'CMakeLists.txt'
+      - 'RELEASE_NOTES.md'
+      - '.github/workflows/installer-package.yml'
+  pull_request:
+    paths:
+      - 'tests/test_installer_zip.py'
+      - 'tools/preview-package-version.py'
+      - 'tests/test_release_metadata.py'
+      - 'tests/test_dependency_provenance.py'
+      - 'PROVENANCE.md'
+      - 'THIRD_PARTY_NOTICES.txt'
+      - 'third_party/**'
+      - 'src/vendor/**'
+      - 'CMakeLists.txt'
+      - 'RELEASE_NOTES.md'
+      - '.github/workflows/installer-package.yml'
+      - '.github/workflows/stable-release.yml'
+      - '.github/workflows/wcx-preview.yml'
+      - '.github/workflows/publish-signed-stable.yml'
+      - 'pluginst.inf'
+      - 'pluginst-preview.inf.in'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate Stable and Preview package contracts
+        run: python3 tests/test_installer_zip.py --selftest
+      - name: Verify RC identity derivation
+        run: python3 tools/preview-package-version.py --selftest
+      - name: Verify Stable candidate version metadata
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version=//p' pluginst.inf | tr -d '\r')"
+          python3 tests/test_release_metadata.py "$version"
+      - name: Check pinned dependency and vendored source identities
+        run: python3 tests/test_dependency_provenance.py
