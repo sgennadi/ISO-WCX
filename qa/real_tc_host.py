@@ -1,0 +1,431 @@
+"""Real Total Commander UI acceptance of an existing v0.21.2 CI artifact.
+
+Run only in a disposable interactive Windows VM. No WCX ABI test runner
+is used. Never touches installed user configurations or production images.
+Unknown dialogs or missing dispatch are failures, never synthetic passes.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+
+from pywinauto import Desktop
+import win32clipboard
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from test_images import B
+from test_iso_edit import fixture, read_image
+
+U = C.WinDLL("user32", use_last_error=True)
+U.SendMessageTimeoutW.argtypes = [
+    W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT,
+    C.POINTER(C.c_size_t)]
+U.SendMessageTimeoutW.restype = W.LPARAM
+U.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+U.PostMessageW.restype = W.BOOL
+DESK = Desktop(backend="win32")
+UIA = Desktop(backend="uia")
+
+
+def wait_for(description, fn, seconds=45):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = fn()
+        if result:
+            return result
+        time.sleep(.25)
+    raise RuntimeError("Timeout: " + description)
+
+
+def text_of(w):
+    try:
+        return w.window_text().strip()
+    except Exception:
+        return ""
+
+
+def controls(w):
+    return [w] + list(w.descendants())
+
+
+def all_text(w):
+    return " | ".join(filter(None, map(text_of, controls(w))))
+
+
+def button(w, labels):
+    labels = {x.lower() for x in labels}
+    for c in controls(w):
+        if text_of(c).replace("&", "").strip().lower() in labels:
+            if c.is_enabled() and c.is_visible() and (
+                "button" in c.class_name().lower() or
+                c.friendly_class_name().lower() == "button"
+            ):
+                c.click()
+                return True
+    return False
+
+
+def send(hwnd, message, wp=0, lp=0):
+    out = C.c_size_t()
+    if not U.SendMessageTimeoutW(hwnd, message, wp, lp, 2, 3000,
+                                 C.byref(out)):
+        raise RuntimeError(f"Window message failed: {message}/{wp}")
+    return C.c_ssize_t(out.value).value
+
+
+def post(hwnd, message, wp=0, lp=0):
+    if not U.PostMessageW(hwnd, message, wp, lp):
+        raise RuntimeError(f"Cannot post window message {message}/{wp}")
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def dism(*args):
+    subprocess.run(["dism.exe", "/English", *map(str, args)],
+                   check=True, timeout=180)
+
+
+class Host:
+    def __init__(self, exe, root, plugin, source, archive):
+        self.exe, self.root, self.source, self.archive = exe, root, source, archive
+        self.root.mkdir()
+        self.env = dict(os.environ)
+        self.env["LOCALAPPDATA"] = str(root / "Local")
+        self.env["APPDATA"] = str(root / "Roaming")
+        Path(self.env["LOCALAPPDATA"]).mkdir()
+        Path(self.env["APPDATA"]).mkdir()
+        self.log = Path(self.env["LOCALAPPDATA"]) / "ISO-WCX/Logs/operations.jsonl"
+        ini = root / "wincmd.ini"
+        ini.write_text(
+            "[Configuration]\nUseIniInProgramDir=7\nLanguageIni=\n"
+            "FirstTime=0\nSavepanels=0\nSavepath=0\n"
+            "[PackerPlugins]\n"
+            f"iso=159,{plugin / 'ISO-WCX.wcx'}\n"
+            f"wim=159,{plugin / 'ISO-WCX.wcx'}\n",
+            encoding="ascii")
+        inc = next((p for p in exe.parent.iterdir()
+                    if p.name.lower() == "totalcmd.inc"), None)
+        if not inc:
+            raise RuntimeError("Official command table not found")
+        self.commands = dict(re.findall(r"(?m)^(cm_\w+)=(\d+)",
+                                        inc.read_text(encoding="latin1")))
+        self.proc = subprocess.Popen(
+            [str(exe), "/N", f"/I={ini}", f"/F={root / 'wcx_ftp.ini'}",
+             f"/L={source}", f"/R={archive}"], env=self.env)
+        self.main = None
+
+    def windows(self):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"TC exited with {self.proc.returncode}")
+        return DESK.windows(process=self.proc.pid, visible_only=True)
+
+    def save_evidence(self):
+        for i, w in enumerate(DESK.windows(process=self.proc.pid,
+                                           visible_only=True)):
+            try:
+                print("Window:", w.class_name(), all_text(w), flush=True)
+                w.capture_as_image().save(self.root / f"window-{i}.png")
+            except Exception as error:
+                print("Window capture:", error, flush=True)
+
+    def startup(self):
+        def ready():
+            windows = self.windows()
+            main = next((w for w in windows
+                         if w.class_name().upper() == "TTOTAL_CMD"), None)
+            for w in windows:
+                if w is main:
+                    continue
+                # Complete the normal evaluation startup dialog exactly as
+                # prompted. Do not modify the executable, license or trial.
+                prompt = all_text(w)
+                if "button" not in prompt.lower():
+                    try:
+                        prompt += " | " + all_text(
+                            UIA.window(handle=w.handle).wrapper_object())
+                    except Exception:
+                        pass
+                m = re.search(r"press\s+button\s*(?:nr\.?|no\.?)?\s*([123])",
+                              prompt, re.I)
+                if m:
+                    if not button(w, {m[1]}):
+                        raise RuntimeError("Trial prompt button unavailable")
+                    print("Normal evaluation prompt accepted", flush=True)
+                    return False
+                if main and w.handle != main.handle and w.is_enabled():
+                    raise RuntimeError("Unexpected startup dialog: " + prompt)
+            if main and main.is_enabled():
+                self.main = main
+                return True
+            return False
+
+        wait_for("interactive Total Commander startup", ready, 60)
+        self.wait_open()
+        print("Actual TC window", self.main.class_name(), text_of(self.main),
+              "PID", self.proc.pid, flush=True)
+
+    def query(self, number):
+        return send(self.main.handle, 1074, number)
+
+    def cmd(self, name):
+        post(self.main.handle, 1075, int(self.commands[name]))
+
+    def events(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in
+                self.log.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def wait_open(self):
+        def opened():
+            return any(e.get("event") == "complete" and
+                       e.get("action") == "open" and e.get("code") == 0
+                       for e in self.events())
+        wait_for("real host WCX OpenArchive dispatch", opened, 45)
+
+    def focus(self, side):
+        self.cmd("cm_FocusLeft" if side == 1 else "cm_FocusRight")
+        wait_for("expected source panel", lambda: self.query(1000) == side)
+
+    def clipboard_name(self):
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+        self.cmd("cm_CopyNamesToClip")
+        def read():
+            try:
+                win32clipboard.OpenClipboard()
+                try:
+                    if win32clipboard.IsClipboardFormatAvailable(13):
+                        return win32clipboard.GetClipboardData(13)
+                finally:
+                    win32clipboard.CloseClipboard()
+            except Exception:
+                return None
+        return wait_for("TC selected name on clipboard", read, 5).strip()
+
+    def select_file(self, side, expected):
+        self.focus(side)
+        first = self.query(1010 + side)
+        if first < 0:
+            raise RuntimeError("No file in expected panel")
+        # Move the actual TC file-list caret; the index and clipboard name
+        # are both checked before any mutation.
+        hwnd = self.query(side)
+        if not hwnd:
+            raise RuntimeError("TC file-list handle unavailable")
+        for key in [0x24] + [0x28] * first:
+            post(hwnd, 0x100, key)
+            post(hwnd, 0x101, key)
+        wait_for("file caret", lambda: self.query(1006 + side) == first)
+        selected = self.clipboard_name()
+        if Path(selected).name.upper() != expected.upper():
+            raise RuntimeError(f"Wrong selected item: {selected!r}, expected {expected!r}")
+
+    def choose_image2(self):
+        # Startup opens the WIM root, which has exactly two image folders.
+        self.focus(2)
+        hwnd = self.query(2)
+        post(hwnd, 0x100, 0x23)
+        post(hwnd, 0x101, 0x23)
+        wait_for("second WIM folder caret", lambda:
+                 self.query(1008) == self.query(1002) - 1)
+        if self.clipboard_name().strip("\\/").lower() != "image2":
+            raise RuntimeError("Second WIM index not selected")
+        post(hwnd, 0x100, 0x0D)
+        post(hwnd, 0x101, 0x0D)
+        wait_for("index2 files", lambda: self.query(1012) >= 0, 60)
+
+    def act(self, command, operation, expected_dialog, name=None):
+        prior = len(self.events())
+        self.cmd(command)
+        touched = set()
+        def done():
+            fresh = self.events()[prior:]
+            for e in fresh:
+                if e.get("event") == "complete" and e.get("action") == operation:
+                    if e.get("code") != 0:
+                        raise RuntimeError("WCX operation rejected: " + json.dumps(e))
+                    print("HOST PASS", command, json.dumps(e), flush=True)
+                    return True
+            for w in self.windows():
+                if w.handle == self.main.handle or not w.is_enabled():
+                    continue
+                title = text_of(w).lower()
+                details = all_text(w)
+                if w.handle in touched:
+                    continue
+                if expected_dialog == "folder" and re.search(r"folder|directory|mkdir", title):
+                    edits = [c for c in controls(w)
+                             if "edit" in c.class_name().lower() and c.is_visible()]
+                    if len(edits) != 1:
+                        raise RuntimeError("Unknown folder dialog: " + details)
+                    edits[0].set_edit_text(name)
+                    if not button(w, {"OK"}):
+                        raise RuntimeError("No folder confirmation: " + details)
+                    touched.add(w.handle)
+                elif expected_dialog == "copy" and re.search(r"copy|pack|compress", title):
+                    if not button(w, {"OK", "Copy", "Pack"}):
+                        raise RuntimeError("Unknown copy dialog: " + details)
+                    touched.add(w.handle)
+                elif expected_dialog == "copy" and re.search(r"overwrite|replace|confirm", title):
+                    if not button(w, {"Overwrite", "Replace", "Yes", "Overwrite all"}):
+                        raise RuntimeError("Unknown replace dialog: " + details)
+                    touched.add(w.handle)
+                elif expected_dialog == "delete" and re.search(r"delete|confirm", title):
+                    if not button(w, {"OK", "Yes", "Delete"}):
+                        raise RuntimeError("Unknown delete dialog: " + details)
+                    touched.add(w.handle)
+                elif re.search(r"progress|packing|processing|copying|deleting", title):
+                    continue
+                elif "wim" in title and not re.search(r"error|fail", title):
+                    continue
+                else:
+                    raise RuntimeError("Unexpected operation dialog: " + details)
+            return False
+        wait_for(f"actual {command} dispatch and WCX completion", done, 120)
+        wait_for("TC returned to main window", lambda: self.main.is_enabled(), 30)
+
+    def stop(self):
+        try:
+            if self.main and self.proc.poll() is None:
+                post(self.main.handle, 0x10)
+                self.proc.wait(timeout=15)
+        except Exception:
+            self.proc.terminate()
+            self.proc.wait(timeout=15)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                self.proc.wait(timeout=15)
+
+
+def iso_case(exe, base, plugin):
+    base.mkdir()
+    src = base / "src"
+    src.mkdir()
+    image = base / "fixture.iso"
+    image.write_bytes(fixture(joliet=True) + bytes(9 * B))
+    original = read_image(image, True)
+    payload = src / "EDIT.TXT"
+    payload.write_bytes(b"TC-add-unique")
+    h = Host(exe, base / "host", plugin, src, image)
+    try:
+        h.startup()
+        for data in (b"TC-add-unique", b"TC-replace-unique"):
+            payload.write_bytes(data)
+            h.select_file(1, payload.name)
+            h.act("cm_Copy", "pack", "copy")
+            for joliet in (False, True):
+                assert read_image(image, joliet)["EDIT.TXT"] == data
+        h.focus(2)
+        h.act("cm_MkDir", "pack", "folder", "ZZQA")
+        for joliet in (False, True):
+            assert "ZZQA/" in read_image(image, joliet)
+        h.select_file(2, "EDIT.TXT")
+        h.act("cm_Delete", "delete", "delete")
+        for joliet in (False, True):
+            assert "EDIT.TXT" not in read_image(image, joliet)
+        final = read_image(image, True)
+        assert all(final.get(k) == v for k, v in original.items())
+        assert not list(base.glob(".iso-wcx-edit-*"))
+        print("PASS: real TC ISO F5 add/replace, F7, Delete; both namespaces",
+              flush=True)
+    except Exception:
+        h.save_evidence()
+        raise
+    finally:
+        h.stop()
+
+
+def wim_case(exe, base, plugin):
+    base.mkdir()
+    src, one, two = (base / n for n in ("src", "one", "two"))
+    for p in (src, one, two):
+        p.mkdir()
+    (one / "HELLO.TXT").write_bytes(b"index1-untouched")
+    (two / "HELLO.TXT").write_bytes(b"index2-untouched")
+    image = base / "fixture.wim"
+    dism("/Capture-Image", f"/ImageFile:{image}", f"/CaptureDir:{one}",
+         "/Name:One", "/Compress:fast", "/CheckIntegrity")
+    dism("/Append-Image", f"/ImageFile:{image}", f"/CaptureDir:{two}",
+         "/Name:Two", "/CheckIntegrity")
+    payload = src / "EDIT.TXT"
+    payload.write_bytes(b"TC-wim-add")
+    serial = 0
+
+    def verify(data, folder=False):
+        nonlocal serial
+        serial += 1
+        snap = base / f"verify-{serial}.wim"
+        shutil.copyfile(image, snap)
+        for index in (1, 2):
+            dest = base / f"applied-{serial}-{index}"
+            dest.mkdir()
+            dism("/Apply-Image", f"/ImageFile:{snap}", f"/Index:{index}",
+                 f"/ApplyDir:{dest}", "/CheckIntegrity")
+            assert (dest / "HELLO.TXT").read_bytes() == (
+                b"index1-untouched" if index == 1 else b"index2-untouched")
+            edited = dest / "EDIT.TXT"
+            if index == 1 or data is None:
+                assert not edited.exists()
+            else:
+                assert edited.read_bytes() == data
+            assert (dest / "ZZQA").is_dir() == (index == 2 and folder)
+
+    h = Host(exe, base / "host", plugin, src, image)
+    try:
+        h.startup()
+        h.choose_image2()
+        for data in (b"TC-wim-add", b"TC-wim-replace"):
+            payload.write_bytes(data)
+            h.select_file(1, payload.name)
+            h.act("cm_Copy", "pack", "copy")
+            verify(data)
+        h.focus(2)
+        h.act("cm_MkDir", "pack", "folder", "ZZQA")
+        verify(b"TC-wim-replace", True)
+        h.select_file(2, "EDIT.TXT")
+        h.act("cm_Delete", "delete", "delete")
+        verify(None, True)
+        assert not list(base.glob(".iso-wcx-edit-*"))
+        print("PASS: real TC WIM index2 F5 add/replace, F7, Delete; "
+              "independent DISM readback of both indexes", flush=True)
+    except Exception:
+        h.save_evidence()
+        raise
+    finally:
+        h.stop()
+
+
+if __name__ == "__main__":
+    exe, root, plugin = (Path(x).resolve() for x in sys.argv[1:4])
+    print("Host executable:", exe.name, "SHA256", digest(exe), flush=True)
+    root.mkdir(parents=True, exist_ok=True)
+    failures = []
+    for kind, run in (("ISO", iso_case), ("WIM", wim_case)):
+        try:
+            run(exe, root / kind, plugin)
+        except Exception:
+            traceback.print_exc()
+            failures.append(kind)
+    if failures:
+        raise SystemExit("FAILED or BLOCKED real host cases: " + ", ".join(failures))
+    print("PASS: real Total Commander ISO and WIM host acceptance")
