@@ -381,6 +381,12 @@ void WimOpenIndicator::run() noexcept {
         // Fast WIM opens should not flash any dialog. Slow WIM loads show
         // a real indeterminate indicator, regardless of comctl32 version.
         if(WaitForSingleObject(stop_event_,450)!=WAIT_TIMEOUT)return;
+#ifdef ISO_WCX_TEST_FORCE_WIM_FALLBACK
+        // Only the dedicated regression executable defines this symbol.
+        // Exercise the real legacy window even on comctl32 v6 hosts.
+        run_fallback();
+        return;
+#endif
         HMODULE controls=GetModuleHandleW(L"comctl32.dll");
         const bool loaded=controls==nullptr;
         if(!controls)controls=LoadLibraryW(L"comctl32.dll");

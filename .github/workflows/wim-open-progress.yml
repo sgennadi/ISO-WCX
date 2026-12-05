@@ -1,0 +1,36 @@
+name: WIM progress window regression
+on:
+  push:
+    branches: ['work/updater-*']
+    paths:
+      - 'src/wim_open_indicator.cpp'
+      - 'include/iso_wcx/wim_open_indicator.hpp'
+      - 'tests/wim_open_indicator_windows.cpp'
+      - '.github/workflows/wim-open-progress.yml'
+      - 'CMakeLists.txt'
+  pull_request:
+    paths:
+      - 'src/wim_open_indicator.cpp'
+      - 'include/iso_wcx/wim_open_indicator.hpp'
+      - 'tests/wim_open_indicator_windows.cpp'
+      - '.github/workflows/wim-open-progress.yml'
+      - 'CMakeLists.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure Windows desktop regression
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=26 -DBUILD_TESTING=ON
+      - name: Compile native progress test
+        run: cmake --build build --config Release --parallel 2 --target wim_open_indicator_windows_tests
+      - name: Exercise actual fallback window and cancellation
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^wim_open_indicator_fallback_window_shutdown$'
