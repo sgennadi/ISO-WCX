@@ -1,5 +1,22 @@
 STABLE v0.21.1 - NEW FEATURES
 -----------------------------
+Historical published Stable baseline. If this file is inside a Preview
+ZIP, the actual version is the one in pluginst.inf and the WCX version
+resource. Preview does not mean a newly published Stable release.
+
+Development updater: if a trusted release public key is provisioned,
+the built-in downloader requires the ECDSA P-256 signature of SHA256SUMS.txt
+and the matching ZIP SHA-256 digest. Without that key it opens only the
+official release page for manual download. A verification failure never
+falls back to an unsigned installer. The older v0.21.1 description below
+is historical; it must not be interpreted as the new signing policy.
+
+Development ISO/UDF write modes cover additional validated Type-1, VAT,
+Sparable, hybrid MBR/GPT and RRIP/Joliet profiles, including bounded
+F5/F7/Delete and Level-3 files. Unsupported layouts still refuse writes.
+See the current repository docs/udf-bridge-edit.md and
+docs/host-validation.md. Test on disposable copies of actual media.
+The remaining format limitations below describe the earlier baseline.
 Configure ISO-WCX provides a Stable / Preview (RC) update channel picker,
 shows both latest versions, and opens the selected installation source.
 Stable uses the verified SHA-256 ZIP; Preview opens a successful GitHub
