@@ -4,10 +4,12 @@ on:
     branches: ['work/updater-*']
     paths:
       - 'tests/test_installer_zip.py'
+      - 'tools/preview-package-version.py'
       - '.github/workflows/installer-package.yml'
   pull_request:
     paths:
       - 'tests/test_installer_zip.py'
+      - 'tools/preview-package-version.py'
       - '.github/workflows/installer-package.yml'
       - '.github/workflows/stable-release.yml'
       - '.github/workflows/wcx-preview.yml'
@@ -25,3 +27,5 @@ jobs:
       - uses: actions/checkout@v7
       - name: Validate Stable and Preview package contracts
         run: python3 tests/test_installer_zip.py --selftest
+      - name: Verify RC identity derivation
+        run: python3 tools/preview-package-version.py --selftest
