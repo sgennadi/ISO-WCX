@@ -4632,12 +4632,103 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (rr_replace_out/'TREE'/'INNER'/'DEEP'/'OTHER.BIN').read_bytes()==first.read_bytes()
             assert not (rr_replace_out/'TREE'/'INNER'/'FILE.BIN').exists()
             assert (rr_replace_out/'EXTRA'/'NEW.BIN').read_bytes()==first.read_bytes()
+            # Delete entire existing subtrees while allocating new
+            # files and directories and replacing a surviving file.
+            # Compare both path tables and preserve unlinked optical bytes.
+            for selection in ('TREE/INNER','TREE'):
+                bridge_image.write_bytes(mixed_rr_before)
+                mixed_parent=selection.rpartition('/')[0]
+                new_dir=(mixed_parent+'/' if mixed_parent else '')+'REBUILT'
+                mixed_tree_args=['delete',selection,
+                    'delete',selection+'/FILE.BIN',
+                    'add','KEEP/NEW.BIN',first,
+                    'add','NEW_ROOT.BIN',second,
+                    'mkdir',new_dir,'add',new_dir+'/CHILD.BIN',first]
+                mixed_tree_expected={k:v for k,v in recursive_expected.items()
+                                     if not k.startswith(selection+'/')}
+                mixed_tree_expected.update({'KEEP/NEW.BIN':first.read_bytes(),
+                    'NEW_ROOT.BIN':second.read_bytes(),new_dir+'/':None,
+                    new_dir+'/CHILD.BIN':first.read_bytes()})
+                # Same-parent net link-count change, not merely a rename.
+                if mixed_parent:
+                    extra=mixed_parent+'/MORE'
+                    mixed_tree_args+=['mkdir',extra]
+                    mixed_tree_expected[extra+'/']=None
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *mixed_tree_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==mixed_rr_before
+                run(editor,bridge_image,'batch',*mixed_tree_args)
+                mixed_tree_after=bridge_image.read_bytes()
+                assert len(mixed_tree_after)==len(mixed_rr_before)
+                assert read_image(bridge_image)==mixed_tree_expected
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    fmt_name='utf-16-be' if view else 'ascii'
+                    def mixed_tree_table(raw,big_endian):
+                        fmt='>' if big_endian else '<'
+                        size=struct.unpack_from('<I',raw,vd_lba*B+132)[0]
+                        assert struct.unpack_from('>I',raw,vd_lba*B+136)[0]==size
+                        loc=struct.unpack_from(fmt+'I',raw,vd_lba*B+
+                                               (148 if big_endian else 140))[0]
+                        table=raw[loc*B:loc*B+size]
+                        entries=[]
+                        p=0
+                        while p<len(table):
+                            n=table[p]
+                            assert n and p+8+n+(n%2)<=len(table)
+                            lba,parent=struct.unpack_from(fmt+'IH',table,p+2)
+                            ident=table[p+8:p+8+n]
+                            if not entries:
+                                assert ident==b'\x00' and parent==1
+                                key=''
+                            else:
+                                assert 1<=parent<=len(entries)
+                                base=entries[parent-1][0]
+                                leaf=ident.decode(fmt_name)
+                                key=base+'/'+leaf if base else leaf
+                            entries.append((key,lba))
+                            p+=8+n+(n%2)
+                        return loc,size,dict(entries)
+                    old_table,old_size,old_dirs=mixed_tree_table(mixed_rr_before,False)
+                    new_table,new_size,new_dirs=mixed_tree_table(mixed_tree_after,False)
+                    assert set(new_dirs)=={''}|{k[:-1] for k,v in mixed_tree_expected.items() if v is None}
+                    assert selection not in new_dirs
+                    for big_endian in (False,True):
+                        old_table,old_size,old_view=mixed_tree_table(mixed_rr_before,big_endian)
+                        new_table,new_size,new_view=mixed_tree_table(mixed_tree_after,big_endian)
+                        assert old_view==old_dirs and new_view==new_dirs
+                        assert new_table!=old_table
+                        mixed_path_blocks=(old_size+B-1)//B
+                        assert mixed_tree_after[old_table*B:(old_table+mixed_path_blocks)*B]==mixed_rr_before[old_table*B:(old_table+mixed_path_blocks)*B]
+                    for key,lba in old_dirs.items():
+                        if key in new_dirs:continue
+                        length=struct.unpack_from('<I',mixed_rr_before,lba*B+10)[0]
+                        assert mixed_tree_after[lba*B:lba*B+length]==mixed_rr_before[lba*B:lba*B+length]
+                        for rec in directory_records(mixed_rr_before,lba)[2:]:
+                            if rec[25]&2:continue
+                            start=struct.unpack_from('<I',rec,2)[0]*B
+                            size=struct.unpack_from('<I',rec,10)[0]
+                            span=(size+B-1)//B*B
+                            assert mixed_tree_after[start:start+span]==mixed_rr_before[start:start+span]
+                    if not view and mixed_parent:
+                        assert px_count(directory_records(mixed_tree_after,new_dirs[mixed_parent])[0])==5
+                        for key in (mixed_parent+'/KEEP_SUB',new_dir,extra):
+                            assert px_count(directory_records(mixed_tree_after,new_dirs[key])[1])==5
+                assert mixed_tree_after[563*B:564*B]==mixed_rr_before[563*B:564*B]
+                assert mixed_tree_after[575*B:]==mixed_rr_before[575*B:]
+                mixed_tree_out=root/f'rr-mixed-tree-{selection.replace("/","-")}-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',mixed_tree_out)
+                assert not (mixed_tree_out/selection).exists()
+                assert (mixed_tree_out/'KEEP'/'NEW.BIN').read_bytes()==first.read_bytes()
+                assert (mixed_tree_out/new_dir/'CHILD.BIN').read_bytes()==first.read_bytes()
             bridge_image.write_bytes(mixed_rr_before)
             for selection in ('TREE/INNER','TREE'):
                 delete_before=bridge_image.read_bytes()
-                # Do not permit create or replace in a recursive deletion
-                # transaction. Even a valid unrelated path must roll back.
+                # Creation or replacement inside a selected subtree
+                # must still be rejected, even when another edit is valid.
                 run(editor,bridge_image,'batch','delete',selection,
+                    'add',selection+'/NO.BIN',first,
                     'add','KEEP/NO.BIN',first,success=False)
                 assert bridge_image.read_bytes()==delete_before
                 # The repeated explicit descendant selection is folded

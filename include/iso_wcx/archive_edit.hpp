@@ -59,6 +59,9 @@ struct CoordinatedIsoUpdate {
     // The reserved optical tree has capacity for a bounded ShortAD
     // chain; new shared payloads may use noncontiguous physical runs.
     bool type1_fragmented_payload=false;
+    // A fully expanded mixed Sparable subtree deletion. The strict
+    // allocator must prove every descendant is explicitly deleted.
+    bool type1_fixed_recursive_delete=false;
     // Explicit fixed-size partition envelope authorization, separate
     // from ROM/VAT growth. No partition table or partition payload may
     // change, even if the UDF allocator advertises those blocks as free.

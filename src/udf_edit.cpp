@@ -2841,16 +2841,18 @@ void create_udf_type1_batch(const std::filesystem::path& image,
     // Only Sparable files that outgrow their original allocation are
     // relocated. Other replacements keep their bounded in-place path.
     std::set<std::string> sparing_relocated;
-    // Only a fixed mirrored Sparable delete-only tree may remove a
-    // nonempty directory. The strict UDF namespace independently
-    // validates that every original descendant is in this exact set.
+    // A fixed mirrored Sparable tree may remove a nonempty directory
+    // only under an exact deletion contract. Mixed batches require
+    // explicit authorization; the strict namespace still proves every
+    // original descendant independently, including directory FE/FIDs.
     const auto* subtree_deletions=volume.has_sparing() && !mastering &&
         coordinated && coordinated->type1_fixed_shared_existing &&
         coordinated->type1_fixed_shared_add && coordinated->type1_fixed_metadata &&
-        coordinated->shared_deletions.size()==changes.size() &&
-        std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
-            return c.remove;
-        })?&coordinated->shared_deletions:nullptr;
+        (coordinated->type1_fixed_recursive_delete ||
+         (coordinated->shared_deletions.size()==changes.size() &&
+          std::all_of(changes.begin(),changes.end(),[](const ArchiveChange& c) {
+              return c.remove;
+          })))?&coordinated->shared_deletions:nullptr;
     for(const auto& change:changes) {
         const auto key=edit_path(change.path);
         need(changed_names.insert(fold(key)).second,
@@ -5360,7 +5362,10 @@ void edit_udf(const std::filesystem::path& image,
             fixed_tree && coordinated->type1_fragmented_payload &&
             (!coordinated->shared_additions.empty() || !coordinated->shared_directories.empty()) &&
             (!coordinated->shared_replacements.empty() || !coordinated->shared_deletions.empty());
-        need((!coordinated->type1_fragmented_payload || fixed_tree) &&
+        need((!coordinated->type1_fixed_recursive_delete ||
+              (fixed_mixed_sparable && std::any_of(changes.begin(),changes.end(),
+                  [](const ArchiveChange& c){return c.remove && c.directory;}))) &&
+             (!coordinated->type1_fragmented_payload || fixed_tree) &&
              (coordinated->type1_fixed_metadata!=nullptr)==fixed_tree &&
              (!fixed_tree || (!coordinated->type1_fixed_metadata->first_lba &&
                              coordinated->type1_fixed_metadata->limit_lba<=volume.image_size()/block &&
@@ -5400,7 +5405,8 @@ void edit_udf(const std::filesystem::path& image,
                                     coordinated->shared_replacements.count(key))):
                  existing_directory?
                     (volume.has_sparing() && fixed_existing && fixed_tree &&
-                     !fixed_mixed_sparable && change.directory && change.remove &&
+                     (!fixed_mixed_sparable || coordinated->type1_fixed_recursive_delete) &&
+                     change.directory && change.remove &&
                      coordinated->shared_deletions.count(key)):
                     (!change.remove && !volume.directories().count(key) &&
                      (change.directory?coordinated->shared_directories.count(key):
