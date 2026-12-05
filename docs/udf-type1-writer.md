@@ -5,6 +5,15 @@ Type-1 optical images**. It does not mount the image or require external
 executables, disk drivers or parser DLLs. This is an experimental write mode,
 not universal UDF 1.02–2.60 editing.
 
+## Reading this guide
+
+The opening sections describe the original standalone physical Type-1 writer.
+Later subsections expand only specific validated profiles, including VAT,
+Type-1 mastering, fixed-size Bridge, Sparable, and RRIP/Joliet. Do not apply
+an early profile's restrictions to all later profiles, or combine supported
+features across profiles without an explicit implementation. For a concise
+current matrix see [Bridge editing](udf-bridge-edit.md).
+
 ## Supported writes
 
 - Replace existing regular files and grow/shrink within their previously
@@ -1658,3 +1667,34 @@ multi-sector path-table regression now explicitly verifies a
 four-sector primary directory paired with its three-sector Joliet
 directory, and rejects an unmatched literal supplementary name
 without altering the image.
+
+
+### RRIP directory relocation, mixed Level-3 changes and reuse
+
+Later development commits extend the bounded mirrored Sparable RRIP profile:
+
+- Relocate a validated existing optical directory when its records outgrow
+  the old extent, including root and populated directory cases. Reserve new
+  metadata before payload allocation, update child backlinks and verify the
+  independently computed primary/Joliet directory and path-table mappings.
+- Coordinate shared regular-file replacements/deletions, F5 additions, F7
+  directories and recursive mirrored subtree removal in one transaction
+  when the exact original namespace and all requested changes are proven.
+- Create, replace and remove Level-3 record chains whose fragmented physical
+  sections match the UDF payload; reject aliasing of protected partition
+  ranges. Fixed-size plain/MBR/GPT fixtures exercise both bitmap and table
+  allocators and optional Joliet.
+- During repeated regular-file Level-3 edits, reuse existing validated
+  optical path tables only when no directory topology or extent changes
+  and the metadata writes cannot alias UDF objects. Reclaim retired shared
+  payload capacity for later transactions without rewriting protected old
+  sectors in the current transaction. Retain the old path tables and
+  descriptors byte-for-byte in the reuse regression.
+
+Regression coverage includes repeated replacement with unchanged free-space
+accounting and eventual block reuse; mixed recursive delete/replace/create;
+independent optical record-chain inspection; and an explicitly exhausted
+allocator fixture that must preserve the original image. A fixed-size image
+still needs enough unprotected free blocks for its entire staged allocation
+plan. These remain bounded development Preview modes, not universal RRIP,
+VAT, UDF Metadata or optical remastering support.

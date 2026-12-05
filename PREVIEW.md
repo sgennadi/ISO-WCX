@@ -13,6 +13,20 @@ Actual real-machine WinPE bootability after edits is not certified.
 
 For the full format-by-format safety matrix and next steps for bootable ISO/UDF images, see [native ISO editing strategy](docs/iso-edit-strategy.md).
 
+## Current development branch (unreleased)
+
+The experimental optical editor has advanced beyond the historical release
+notes below. See the [current ISO/UDF Bridge matrix](docs/udf-bridge-edit.md)
+for standalone Type-1, sequential VAT, fixed-size Bridge, Sparable and
+RRIP/Joliet Level-3 profiles. New support is conditional on independently
+validated layouts, free-space maps, directory record capacity, protected
+boot/partition extents and staged readback. Do not treat the historic
+v0.21.1 ZIP as containing these later changes.
+
+The development updater and signed release candidate workflow are described
+in [signed updates](docs/signed-updates.md). Production signing-key
+provisioning and manual real-host checks remain release gates.
+
 ## WIM F5 RC follow-up — Win32 ERROR_DIR_NOT_EMPTY 145 (2026-11-14)
 
 A real Total Commander WIM F5 attempt returned `remove WIM scratch entry
