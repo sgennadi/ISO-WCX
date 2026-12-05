@@ -4506,6 +4506,77 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 'TREE/FILE.BIN':first.read_bytes(),
                 'KEEP/NEW.BIN':second.read_bytes(),'SPARE.BIN':b'I'*B}
             assert read_image(bridge_image)==recursive_expected
+            # Mix regular-file deletion with additions to existing
+            # directories, optionally adding an F7 subtree. Exercise
+            # the RRIP/ISO/Joliet aliases of the original shared file.
+            mixed_rr_before=bridge_image.read_bytes()
+            for make_dir in (False,True):
+                bridge_image.write_bytes(mixed_rr_before)
+                mixed_rr_args=['delete','rr-spare',
+                    'delete','TREE/INNER/FILE.BIN',
+                    'add','TREE/INNER/ADDED.BIN',second,
+                    'add','NEW_ROOT.BIN',first]
+                mixed_rr_expected=dict(recursive_expected)
+                del mixed_rr_expected['SPARE.BIN']
+                del mixed_rr_expected['TREE/INNER/FILE.BIN']
+                mixed_rr_expected.update({'TREE/INNER/ADDED.BIN':second.read_bytes(),
+                                          'NEW_ROOT.BIN':first.read_bytes()})
+                if make_dir:
+                    mixed_rr_args+=['mkdir','EXTRA','add','EXTRA/NEW.BIN',first]
+                    mixed_rr_expected.update({'EXTRA/':None,'EXTRA/NEW.BIN':first.read_bytes()})
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *mixed_rr_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==mixed_rr_before
+                run(editor,bridge_image,'batch',*mixed_rr_args)
+                mixed_rr_after=bridge_image.read_bytes()
+                assert len(mixed_rr_after)==len(mixed_rr_before)
+                assert read_image(bridge_image)==mixed_rr_expected
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    fmt_name='utf-16-be' if view else 'ascii'
+                    def child_record(raw,parent,name):
+                        ident=name.encode(fmt_name)
+                        found=[r for r in directory_records(raw,parent)[2:]
+                               if r[33:33+r[32]]==ident]
+                        assert len(found)==1
+                        return found[0]
+                    old_root=struct.unpack_from('<I',mixed_rr_before,vd_lba*B+158)[0]
+                    new_root=struct.unpack_from('<I',mixed_rr_after,vd_lba*B+158)[0]
+                    assert old_root==new_root
+                    old_tree=struct.unpack_from('<I',child_record(
+                        mixed_rr_before,old_root,'TREE'),2)[0]
+                    old_inner=struct.unpack_from('<I',child_record(
+                        mixed_rr_before,old_tree,'INNER'),2)[0]
+                    old_file=child_record(mixed_rr_before,old_inner,'FILE.BIN;1')
+                    old_lba=struct.unpack_from('<I',old_file,2)[0]
+                    old_length=struct.unpack_from('<I',old_file,10)[0]
+                    old_span=(old_length+B-1)//B*B
+                    assert mixed_rr_after[old_lba*B:old_lba*B+old_span]==mixed_rr_before[old_lba*B:old_lba*B+old_span]
+                    new_tree=struct.unpack_from('<I',child_record(
+                        mixed_rr_after,new_root,'TREE'),2)[0]
+                    new_inner=struct.unpack_from('<I',child_record(
+                        mixed_rr_after,new_tree,'INNER'),2)[0]
+                    root_names={r[33:33+r[32]] for r in directory_records(mixed_rr_after,new_root)[2:]}
+                    old_alias='joliet-spare;1' if view else 'SPARE.BIN;1'
+                    assert old_alias.encode(fmt_name) not in root_names
+                    inner_names={r[33:33+r[32]] for r in directory_records(mixed_rr_after,new_inner)[2:]}
+                    assert 'FILE.BIN;1'.encode(fmt_name) not in inner_names
+                    added_rec=child_record(mixed_rr_after,new_inner,'ADDED.BIN;1')
+                    added_lba=struct.unpack_from('<I',added_rec,2)[0]
+                    assert added_lba!=old_lba
+                    assert mixed_rr_after[added_lba*B:added_lba*B+len(second.read_bytes())]==second.read_bytes()
+                assert mixed_rr_after[560*B:561*B]==mixed_rr_before[560*B:561*B]
+                assert mixed_rr_after[563*B:564*B]==mixed_rr_before[563*B:564*B]
+                assert mixed_rr_after[575*B:]==mixed_rr_before[575*B:]
+                out=root/f'rr-mixed-delete-add-{make_dir}-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',out)
+                assert not (out/'rr-spare').exists()
+                assert not (out/'TREE'/'INNER'/'FILE.BIN').exists()
+                assert (out/'TREE'/'INNER'/'ADDED.BIN').read_bytes()==second.read_bytes()
+                assert (out/'NEW_ROOT.BIN').read_bytes()==first.read_bytes()
+                if make_dir:assert (out/'EXTRA'/'NEW.BIN').read_bytes()==first.read_bytes()
+            bridge_image.write_bytes(mixed_rr_before)
             for selection in ('TREE/INNER','TREE'):
                 delete_before=bridge_image.read_bytes()
                 # Do not permit create or replace in a recursive deletion
