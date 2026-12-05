@@ -5477,20 +5477,24 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             rr_visible.emplace(item.path,item.directory);
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
-        // An existing Level-3 RRIP image can enter only the independently
-        // validated existing regular-file planner. No legacy single-record
-        // patcher or directory-removal path may interpret a section chain.
+        // Existing Level-3 images must use the independently mirrored
+        // tree planner. New regular files and F7 are allowed there, but
+        // recursive directory removal still needs a chain-aware closure.
         const bool level3_existing=image.has_multi_extent;
         if(level3_existing)
             need(!fragmented_payload && !changes.empty() &&
                  std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                      const auto key=edit_path(change.path);
                      const auto found=udf_named.find(upper(key));
-                     return !change.directory && found!=udf_named.end() &&
-                            !found->second->directory && found->second->path==key &&
+                     if(found==udf_named.end())
+                         return !change.remove && (change.directory ||
+                             std::filesystem::is_regular_file(
+                                 std::filesystem::symlink_status(change.source)));
+                     return !change.directory && !found->second->directory &&
+                            found->second->path==key &&
                             (change.remove || std::filesystem::is_regular_file(
                                 std::filesystem::symlink_status(change.source)));
-                 }),"existing RRIP Level-3 input requires exact regular-file edits");
+                 }),"existing RRIP Level-3 input requires regular-file edits or new directories");
         // Recursive shared RRIP deletion is intentionally delete-only.
         // Verify each optical view independently before expanding a
         // directory selection into exact UDF targets.
@@ -6044,17 +6048,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             if(change.directory && !change.remove)
                 planned_directories.insert(edit_path(change.path));
         const bool root_mkdir=!planned_directories.empty();
-        // The fixed mixed allocator needs at least one genuinely new
-        // entry. Leave existing-only replacements/deletions on their
-        // established route, rather than reauthoring a needless tree.
+        // Non-Level-3 existing-only edits retain their established
+        // route. With existing section chains, reserve the optical
+        // tree even for existing-only edits, but authorize reclamation
+        // only if this batch actually changes original entries.
         const bool has_new=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& change) {
                 return !change.remove && !udf_named.count(upper(edit_path(change.path)));
             });
-        const bool mixed_existing=level3_existing || (has_new && std::any_of(changes.begin(),changes.end(),
-            [&](const ArchiveChange& change) {
+        const bool mixed_existing=(level3_existing || has_new) &&
+            std::any_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 return udf_named.count(upper(edit_path(change.path)))!=0;
-            }));
+            });
+        const bool plan_new_sections=fragmented_payload || level3_existing;
         const bool root_add=!changes.empty() &&
             std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                 const auto key=edit_path(change.path);
@@ -6237,14 +6243,14 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             // Mixed edits reserve a tree. The bounded fragmented retry
             // plans Level-3 records for new files. Existing Level-3 input
             // reserves replacement chains using the same ShortAD budget.
-            plan.type1_fragmented_payload=mixed_existing || fragmented_payload;
+            plan.type1_fragmented_payload=mixed_existing || plan_new_sections;
             plan.shared_deletions=removed_keys;
             for(const auto& [key,length]:replacement_sizes) {
                 (void)length;plan.shared_replacements.insert(key);
             }
             plan.type1_fixed_partitioned=partitioned;
             FixedIsoMetadataReservation directory_reservation;
-            if(root_mkdir || mixed_existing || fragmented_payload) {
+            if(root_mkdir || mixed_existing || plan_new_sections) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks;
@@ -6269,7 +6275,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 addition.node.logical=leaf;
                 addition.node.directory=change.directory;
                 addition.node.size=length;
-                if(fragmented_payload && !change.directory)
+                if(plan_new_sections && !change.directory)
                     plan_fragmented_shared_sections(addition.node);
                 if(change.directory) {
                     need(leaf==upper(leaf),"shared RRIP directory needs identical optical names");
@@ -6613,7 +6619,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 if(patch.relocated_size)
                     need(grown_directories.emplace(patch.parent,patch.view).second,
                          "RRIP duplicate directory growth plan");
-            const bool rebuild_tables=root_mkdir || mixed_existing || fragmented_payload ||
+            const bool rebuild_tables=root_mkdir || mixed_existing || plan_new_sections ||
                 !grown_directories.empty();
             if(!grown_directories.empty()) {
                 directory_reservation.limit_lba=image.joliet?
@@ -6948,18 +6954,34 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::vector<Bytes> children;
                 for(const auto& [child_key,child]:additions) {
                     (void)child_key;
-                    if(child.parent==key)children.push_back(make_record(child,view));
+                    if(child.parent==key)append_addition_records(children,child,view);
                 }
-                std::sort(children.begin(),children.end(),[](const Bytes& a,const Bytes& b) {
+                // Keep equal identifiers in logical section order.
+                // Only consecutive records of the same Level-3 file
+                // may have an equal identifier; the final flag must end it.
+                std::stable_sort(children.begin(),children.end(),[](const Bytes& a,const Bytes& b) {
                     return iso_identifier_less(directory_identifier(a),directory_identifier(b));
                 });
                 for(std::size_t i=0;i<children.size();++i) {
-                    need(!i || iso_identifier_less(directory_identifier(children[i-1]),
-                                                    directory_identifier(children[i])),
-                         "shared RRIP subtree has duplicate literal identifiers");
-                    append(children[i]);
+                    const auto& current=children[i];
+                    const bool more=(current[25]&0x80u)!=0;
+                    if(i+1==children.size())
+                        need(!more,"RRIP new directory has an unterminated Level-3 chain");
+                    else if(more)
+                        need(plan_new_sections && !(current[25]&2u) &&
+                             !(children[i+1][25]&2u) &&
+                             directory_identifier(current)==directory_identifier(children[i+1]),
+                             "RRIP new directory has an invalid Level-3 chain");
+                    else
+                        need(iso_identifier_less(directory_identifier(current),
+                                                 directory_identifier(children[i+1])),
+                             "shared RRIP subtree has duplicate literal identifiers");
+                    append(current);
                 }
-                data.resize((data.size()+block-1)/block*block,0);
+                // Actual section count may shrink after UDF allocation.
+                // Keep the preflight reservation and directory LBA stable.
+                data.resize(std::max<std::size_t>(addition.node.new_size[view],
+                    (data.size()+block-1)/block*block),0);
                 need(!data.empty() && data.size()<=directory_budget,
                      "shared RRIP new directory exceeds sector budget");
                 return data;

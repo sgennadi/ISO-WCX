@@ -3970,6 +3970,93 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     run(editor,bridge_image,'delete','FRAG.BIN',success=False)
                     assert bridge_image.read_bytes()==damaged
 
+            # An existing Level-3 image can accept both additions-only
+            # and a mixed delete/replace/F5/F7 transaction. Give this
+            # independent fixture a fresh set of known unused blocks.
+            # No free run is large enough for the new 13-sector file.
+            rr_l3_new_source=root/'rr-l3-new-source.bin'
+            rr_l3_new_payload=b''.join(bytes([32+i])*B for i in range(12))+b'LAST'
+            rr_l3_new_source.write_bytes(rr_l3_new_payload)
+            rr_l3_short_source=root/'rr-l3-short-source.bin'
+            rr_l3_short_payload=b'REPLACED LEVEL THREE'
+            rr_l3_short_source.write_bytes(rr_l3_short_payload)
+            for rr_l3_mixed in (False,True):
+                rr_l3_before=bytearray(rr_frag_added)
+                set_free(rr_l3_before,[(128,12),(144,4),(152,4),(160,4),
+                                       (168,4),(176,4),(184,4)])
+                bridge_image.write_bytes(rr_l3_before)
+                rr_l3_path='EXTRA/NEW.BIN' if rr_l3_mixed else 'NEW.BIN'
+                rr_l3_args=['add',rr_l3_path,rr_l3_new_source]
+                rr_l3_expected={'FRAG.BIN':rr_fragment_payload,
+                                'SPARE.BIN':b'I'*B,rr_l3_path:rr_l3_new_payload}
+                if rr_l3_mixed:
+                    rr_l3_args+=['delete','rr-spare','add','FRAG.BIN',
+                                 rr_l3_short_source,'mkdir','EXTRA']
+                    del rr_l3_expected['SPARE.BIN']
+                    rr_l3_expected['FRAG.BIN']=rr_l3_short_payload
+                    rr_l3_expected['EXTRA/']=None
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *rr_l3_args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==rr_l3_before
+                run(editor,bridge_image,'batch',*rr_l3_args)
+                rr_l3_after=bridge_image.read_bytes()
+                assert len(rr_l3_after)==len(rr_l3_before)
+                assert read_image(bridge_image)==rr_l3_expected
+                assert rr_l3_after[:16*B]==rr_l3_before[:16*B]
+                assert rr_l3_after[563*B:564*B]==rr_l3_before[563*B:564*B]
+                assert rr_l3_after[575*B:]==rr_l3_before[575*B:]
+                for lba,size,_ in previous_sections:
+                    span=(size+B-1)//B*B
+                    assert rr_l3_after[lba*B:lba*B+span]==rr_l3_before[lba*B:lba*B+span]
+                rr_l3_sections=None
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    encoding='utf-16-be' if view else 'ascii'
+                    def rr_l3_records(data,lba,length):
+                        result=[]
+                        pos=0
+                        while pos<length:
+                            at=lba*B+pos
+                            n=data[at]
+                            if not n:
+                                pos=(pos//B+1)*B
+                                continue
+                            assert n>=34 and pos%B+n<=B
+                            result.append(data[at:at+n])
+                            pos+=n
+                        return result
+                    rr_l3_root=struct.unpack_from('<I',rr_l3_after,vd_lba*B+158)[0]
+                    rr_l3_root_bytes=struct.unpack_from('<I',rr_l3_after,vd_lba*B+166)[0]
+                    rr_l3_entries=rr_l3_records(rr_l3_after,rr_l3_root,rr_l3_root_bytes)
+                    if rr_l3_mixed:
+                        rr_l3_dir=[rec for rec in rr_l3_entries
+                                   if rec[33:33+rec[32]]=='EXTRA'.encode(encoding)]
+                        assert len(rr_l3_dir)==1 and rr_l3_dir[0][25]&2
+                        rr_l3_dir_lba=struct.unpack_from('<I',rr_l3_dir[0],2)[0]
+                        rr_l3_dir_len=struct.unpack_from('<I',rr_l3_dir[0],10)[0]
+                        rr_l3_entries=rr_l3_records(rr_l3_after,rr_l3_dir_lba,rr_l3_dir_len)
+                    rr_l3_records_new=[rec for rec in rr_l3_entries
+                                       if rec[33:33+rec[32]]=='NEW.BIN;1'.encode(encoding)]
+                    assert len(rr_l3_records_new)>1
+                    rr_l3_view=[]
+                    for idx,rec in enumerate(rr_l3_records_new):
+                        loc=struct.unpack_from('<I',rec,2)[0]
+                        length=struct.unpack_from('<I',rec,10)[0]
+                        assert struct.unpack_from('>I',rec,6)[0]==loc
+                        assert struct.unpack_from('>I',rec,14)[0]==length
+                        assert bool(rec[25]&128)==(idx+1<len(rr_l3_records_new))
+                        rr_l3_view.append((loc,length))
+                    assert b''.join(rr_l3_after[loc*B:loc*B+length]
+                                    for loc,length in rr_l3_view)==rr_l3_new_payload
+                    if rr_l3_sections is not None:assert rr_l3_sections==rr_l3_view
+                    rr_l3_sections=rr_l3_view
+                rr_l3_out=root/f'rr-level3-mixed-{root_kind}-{table_allocator}-{rr_l3_mixed}'
+                run(inspector,bridge_image,'--extract',rr_l3_out)
+                assert (rr_l3_out/rr_l3_path).read_bytes()==rr_l3_new_payload
+                assert (rr_l3_out/'FRAG.BIN').read_bytes()==rr_l3_expected['FRAG.BIN']
+                assert (rr_l3_out/'rr-spare').exists()!=rr_l3_mixed
+
             # One transaction creates multiple shared records. Input
             # order is intentionally opposite to identifier order.
             first=root/'rr-root-first.bin'
