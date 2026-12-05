@@ -6075,7 +6075,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::vector<std::size_t> record_offsets;
                 std::size_t relocated_size=0;
                 std::uint32_t relocated_lba=0;
-                std::set<std::size_t> removed_records;
+                std::set<std::size_t> removed_records{};
             };
             std::vector<RootPatch> roots;
             CoordinatedIsoUpdate plan;
