@@ -4232,14 +4232,124 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             for name in grow_names:
                 assert (grow_out/'NEW_DIR'/name).read_bytes()==first.read_bytes()
 
-            # The root is not a relocatable leaf. An overflowing root
-            # batch must still fail with no change to the input image.
-            bridge_image.write_bytes(created_dir)
-            root_overflow=[]
-            for name in grow_names:
-                root_overflow+=['add',name,first]
-            run(editor,bridge_image,'batch',*root_overflow,success=False)
-            assert bridge_image.read_bytes()==created_dir
+            # Rebuild a root or an established non-leaf directory.
+            # Verify descriptor fields, both path tables, the old extent,
+            # and every immediate child's dot-dot mapping independently.
+            for growth_parent in ('','NEW_DIR'):
+                growth_base=bytearray(mkdir_root)
+                set_free(growth_base,[(18,14),(48,100)])
+                bridge_image.write_bytes(growth_base)
+                run(editor,bridge_image,'batch','mkdir','NEW_DIR',
+                    'mkdir','NEW_DIR/INNER')
+                growth_before=bridge_image.read_bytes()
+                growth_expected={'NEW_DIR/':None,'NEW_DIR/INNER/':None,
+                                 'SPARE.BIN':b'I'*B}
+                args=[]
+                for name in reversed(grow_names):
+                    target=growth_parent+'/'+name if growth_parent else name
+                    args+=['add',target,first]
+                    growth_expected[target]=first.read_bytes()
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==growth_before
+                run(editor,bridge_image,'batch',*args)
+                growth_after=bridge_image.read_bytes()
+                assert len(growth_after)==len(growth_before)
+                assert read_image(bridge_image)==growth_expected
+                growth_metadata=0
+                for view,vd_lba,root_lba in ((0,16,20),(1,18,341)):
+                    if view and root_kind=='rr-only':continue
+                    fmt_name='utf-16-be' if view else 'ascii'
+                    def growth_tables(raw,big):
+                        fmt='>' if big else '<'
+                        size=struct.unpack_from('<I',raw,vd_lba*B+132)[0]
+                        assert struct.unpack_from('>I',raw,vd_lba*B+136)[0]==size
+                        start=struct.unpack_from(fmt+'I',raw,vd_lba*B+(148 if big else 140))[0]
+                        table=raw[start*B:start*B+size]
+                        entries=[]
+                        p=0
+                        while p<len(table):
+                            n=table[p]
+                            assert n and p+8+n+(n%2)<=len(table)
+                            lba,parent=struct.unpack_from(fmt+'IH',table,p+2)
+                            entries.append((table[p+8:p+8+n],lba,parent))
+                            p+=8+n+(n%2)
+                        return start,size,entries
+                    old_table,old_bytes,old_entries=growth_tables(growth_before,False)
+                    new_table,new_bytes,new_entries=growth_tables(growth_after,False)
+                    assert old_bytes==new_bytes
+                    assert [x[0] for x in old_entries]==[
+                        b'\x00','NEW_DIR'.encode(fmt_name),'INNER'.encode(fmt_name)]
+                    assert [x[2] for x in old_entries]==[1,1,2]
+                    assert [x[2] for x in new_entries]==[1,1,2]
+                    moved_index=int(bool(growth_parent))
+                    old_lba=old_entries[moved_index][1]
+                    new_lba=new_entries[moved_index][1]
+                    assert old_lba!=new_lba
+                    assert all(a==b for i,(a,b) in enumerate(zip(old_entries,new_entries))
+                               if i!=moved_index)
+                    assert old_entries[moved_index][0]==new_entries[moved_index][0]
+                    for big in (False,True):
+                        old_table,old_bytes,entries=growth_tables(growth_before,big)
+                        new_table,new_bytes,actual=growth_tables(growth_after,big)
+                        assert entries==old_entries and actual==new_entries
+                        assert old_table!=new_table and old_bytes==new_bytes
+                        table_blocks=(old_bytes+B-1)//B
+                        growth_metadata+=table_blocks
+                        assert growth_after[old_table*B:(old_table+table_blocks)*B]==growth_before[old_table*B:(old_table+table_blocks)*B]
+                    old_dot=growth_before[old_lba*B:old_lba*B+growth_before[old_lba*B]]
+                    new_dot=growth_after[new_lba*B:new_lba*B+growth_after[new_lba*B]]
+                    old_size=struct.unpack_from('<I',old_dot,10)[0]
+                    new_size=struct.unpack_from('<I',new_dot,10)[0]
+                    assert old_size==B and new_size>=2*B and new_size%B==0
+                    growth_metadata+=new_size//B
+                    def mapped_record(record):
+                        data=bytearray(record)
+                        both(data,2,new_lba)
+                        both(data,10,new_size)
+                        return data
+                    assert new_dot==mapped_record(old_dot)
+                    assert growth_after[old_lba*B:(old_lba+1)*B]==growth_before[old_lba*B:(old_lba+1)*B]
+                    child_lba=old_entries[moved_index+1][1]
+                    old_child=growth_before[child_lba*B:(child_lba+1)*B]
+                    new_child=growth_after[child_lba*B:(child_lba+1)*B]
+                    child_dotdot=old_child[0]
+                    child_len=old_child[child_dotdot]
+                    expect_child=bytearray(old_child)
+                    expect_child[child_dotdot:child_dotdot+child_len]=mapped_record(
+                        old_child[child_dotdot:child_dotdot+child_len])
+                    assert new_child==expect_child
+                    old_vd=growth_before[vd_lba*B:(vd_lba+1)*B]
+                    new_vd=growth_after[vd_lba*B:(vd_lba+1)*B]
+                    expected_vd=bytearray(old_vd)
+                    expected_vd[132:156]=new_vd[132:156]
+                    if not growth_parent:
+                        expected_vd[156:190]=mapped_record(old_vd[156:190])
+                        old_up=old_lba*B+old_dot[0]
+                        new_up=new_lba*B+new_dot[0]
+                        assert growth_after[new_up:new_up+growth_after[new_up]]==mapped_record(
+                            growth_before[old_up:old_up+growth_before[old_up]])
+                    else:
+                        p=root_lba*B
+                        while growth_before[p]:
+                            rec=growth_before[p:p+growth_before[p]]
+                            if rec[33:33+rec[32]]=='NEW_DIR'.encode(fmt_name):break
+                            p+=len(rec)
+                        assert growth_before[p]
+                        assert growth_after[p:p+len(rec)]==mapped_record(rec)
+                    assert new_vd==expected_vd
+                assert struct.unpack_from('<I',growth_after,lvid+80)[0]==(
+                    struct.unpack_from('<I',growth_before,lvid+80)[0]-
+                    growth_metadata-2*len(grow_names))
+                assert growth_after[560*B:562*B]==growth_before[560*B:562*B]
+                assert growth_after[563*B:564*B]==growth_before[563*B:564*B]
+                assert growth_after[575*B:]==growth_before[575*B:]
+                out=root/f'rr-growth-{growth_parent or "root"}-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',out)
+                assert (out/'NEW_DIR'/'INNER').is_dir()
+                for name in grow_names:
+                    assert (out/growth_parent/name).read_bytes()==first.read_bytes()
 
             # Newly authored directories can span multiple sectors.
             # Long names exercise both RRIP and literal Joliet packing.

@@ -5740,18 +5740,20 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     plan_root(*supplementary,1,parent);
                 }
             }
-            // Relocate only an established non-root leaf, with file-only
-            // additions to that one directory. Old extents remain protected.
+            // Relocate one established directory for file-only additions.
+            // Its old extents remain protected, including the old root.
+            bool grow_existing=false;
             std::string grown_parent;
             for(const auto& patch:roots) {
                 if(!patch.relocated_size)continue;
-                need(!root_mkdir && parents.size()==1 && !patch.parent.empty() &&
-                     (grown_parent.empty() || grown_parent==patch.parent),
-                     "RRIP directory growth requires one established non-root leaf");
+                need(!root_mkdir && parents.size()==1 &&
+                     (!grow_existing || grown_parent==patch.parent),
+                     "RRIP directory growth requires one established directory");
+                grow_existing=true;
                 grown_parent=patch.parent;
             }
-            const bool rebuild_tables=root_mkdir || !grown_parent.empty();
-            if(!grown_parent.empty()) {
+            const bool rebuild_tables=root_mkdir || grow_existing;
+            if(grow_existing) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks;
@@ -5854,33 +5856,57 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 plan_root(*directory_node(parent,view),view,parent);
                 return roots.back();
             };
-            if(!grown_parent.empty()) {
+            // Verify both endian copies before authorizing an extent change.
+            const auto growth_mapping_matches=[&](const Bytes& entry,const Node& node) {
+                return entry.size()>=34 && (entry[25]&2u) &&
+                       le(entry,2)==node.lba && be32(entry,6)==node.lba &&
+                       le(entry,10)==node.size && be32(entry,14)==node.size;
+            };
+            if(grow_existing) {
                 const auto ancestor=parent_path(grown_parent);
                 for(unsigned view=0;view<(image.joliet?2u:1u);++view) {
-                    const auto* leaf=directory_node(grown_parent,view);
-                    need(rr_subdirs(*leaf)==0,
-                         "RRIP directory growth cannot relocate a directory with children");
+                    const auto* target_node=directory_node(grown_parent,view);
                     const auto& target=get_patch(grown_parent,view);
                     if(!target.relocated_size)continue;
-                    const auto& dot=target.records[0];
-                    const auto& up=target.records[1];
-                    const auto* parent=directory_node(ancestor,view);
-                    need((dot[25]&2u) && le(dot,2)==leaf->lba &&
-                         be32(dot,6)==leaf->lba && le(dot,10)==leaf->size &&
-                         be32(dot,14)==leaf->size && (up[25]&2u) &&
-                         le(up,2)==parent->lba && be32(up,6)==parent->lba &&
-                         le(up,10)==parent->size && be32(up,14)==parent->size,
+                    const auto* parent=grown_parent.empty()?target_node:
+                        directory_node(ancestor,view);
+                    need(growth_mapping_matches(target.records[0],*target_node) &&
+                         growth_mapping_matches(target.records[1],*parent),
                          "RRIP growth has inconsistent dot or dot-dot mapping");
-                    const auto& incoming=get_patch(ancestor,view);
-                    const auto found=std::find(incoming.records.begin()+2,
-                        incoming.records.end(),leaf->record);
-                    need(!incoming.relocated_size && found!=incoming.records.end() &&
-                         std::find(found+1,incoming.records.end(),leaf->record)==
-                            incoming.records.end() &&
-                         ((*found)[25]&2u) && le(*found,2)==leaf->lba &&
-                         be32(*found,6)==leaf->lba && le(*found,10)==leaf->size &&
-                         be32(*found,14)==leaf->size,
-                         "RRIP growth has ambiguous or inconsistent incoming record");
+                    if(grown_parent.empty()) {
+                        const auto vd=std::find_if(image.descriptors.begin(),image.descriptors.end(),
+                            [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
+                        need(vd!=image.descriptors.end(),
+                             "RRIP root growth lacks a volume descriptor");
+                        const auto& v=vd->second;
+                        need(v.size()>=190 && v[156]==34 && v[188]==1 && v[189]==0 &&
+                             growth_mapping_matches(Bytes(v.begin()+156,v.begin()+190),
+                                                    *target_node),
+                             "RRIP root growth has inconsistent descriptor root mapping");
+                        plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+158,16);
+                    } else {
+                        const auto& incoming=get_patch(ancestor,view);
+                        const auto found=std::find(incoming.records.begin()+2,
+                            incoming.records.end(),target_node->record);
+                        need(!incoming.relocated_size && found!=incoming.records.end() &&
+                             std::find(found+1,incoming.records.end(),target_node->record)==
+                                incoming.records.end() &&
+                             growth_mapping_matches(*found,*target_node),
+                             "RRIP growth has ambiguous or inconsistent incoming record");
+                    }
+                    // The directory stays at the same logical depth. Only
+                    // immediate children's dot-dot mappings refer to the old extent.
+                    for(const auto& child:target_node->children) {
+                        if(!child->directory)continue;
+                        edit_tick(progress);
+                        const auto key=child_path(grown_parent,child->logical);
+                        need(directory_node(key,view)==child.get(),
+                             "RRIP growth has ambiguous child directory");
+                        const auto& child_patch=get_patch(key,view);
+                        need(!child_patch.relocated_size &&
+                             growth_mapping_matches(child_patch.records[1],*target_node),
+                             "RRIP growth has inconsistent child dot-dot mapping");
+                    }
                 }
             }
             if(rebuild_tables) {
@@ -6080,7 +6106,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 if(!patch.relocated_size)
                     plan.metadata_writes.emplace_back(patch.at,patch.original.size());
                 else
-                    need(!grown_parent.empty() && patch.parent==grown_parent,
+                    need(grow_existing && patch.parent==grown_parent,
                          "RRIP unplanned directory relocation");
             }
             std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
@@ -6192,30 +6218,41 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                  "RRIP growth exceeds planned directory reservation");
                             patch.relocated_lba=static_cast<std::uint32_t>(next);
                             next+=patch.relocated_size/block;
-                            const auto* leaf=directory_node(patch.parent,view);
-                            need(relocated_directory_lbas.emplace(leaf,patch.relocated_lba).second,
+                            const auto* target_node=directory_node(patch.parent,view);
+                            need(relocated_directory_lbas.emplace(target_node,patch.relocated_lba).second,
                                  "RRIP duplicate relocated directory");
                             const auto update_mapping=[&](Bytes& entry) {
-                                need((entry[25]&2u) && le(entry,2)==leaf->lba &&
-                                     be32(entry,6)==leaf->lba && le(entry,10)==leaf->size &&
-                                     be32(entry,14)==leaf->size,
+                                need(growth_mapping_matches(entry,*target_node),
                                      "RRIP growth mapping differs from preflight");
                                 both(entry,2,patch.relocated_lba);
                                 both(entry,10,static_cast<std::uint32_t>(patch.relocated_size));
                             };
                             update_mapping(patch.records[0]);
-                            const auto ancestor=parent_path(patch.parent);
-                            auto incoming=std::find_if(roots.begin(),roots.end(),
-                                [&](const RootPatch& p){
-                                    return p.view==view && p.parent==ancestor;
-                                });
-                            need(incoming!=roots.end() && !incoming->relocated_size,
-                                 "RRIP growth lost incoming parent patch");
-                            auto entry=std::find(incoming->records.begin()+2,
-                                                 incoming->records.end(),leaf->record);
-                            need(entry!=incoming->records.end(),
-                                 "RRIP growth lost incoming directory record");
-                            update_mapping(*entry);
+                            if(patch.parent.empty()) {
+                                update_mapping(patch.records[1]);
+                            } else {
+                                const auto ancestor=parent_path(patch.parent);
+                                auto incoming=std::find_if(roots.begin(),roots.end(),
+                                    [&](const RootPatch& p){
+                                        return p.view==view && p.parent==ancestor;
+                                    });
+                                need(incoming!=roots.end() && !incoming->relocated_size,
+                                     "RRIP growth lost incoming parent patch");
+                                auto entry=std::find(incoming->records.begin()+2,
+                                                     incoming->records.end(),target_node->record);
+                                need(entry!=incoming->records.end(),
+                                     "RRIP growth lost incoming directory record");
+                                update_mapping(*entry);
+                            }
+                            for(const auto& child:target_node->children) {
+                                if(!child->directory)continue;
+                                const auto key=child_path(patch.parent,child->logical);
+                                auto found=std::find_if(roots.begin(),roots.end(),
+                                    [&](const RootPatch& p){return p.view==view && p.parent==key;});
+                                need(found!=roots.end() && !found->relocated_size,
+                                     "RRIP growth lost child dot-dot patch");
+                                update_mapping(found->records[1]);
+                            }
                             const auto data=existing_directory_data(patch);
                             need(data.size()==patch.relocated_size,
                                  "RRIP relocated directory differs from preflight size");
@@ -6265,6 +6302,23 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 descriptor changed during UDF staging");
                         out.clear();out.seekp(static_cast<std::streamoff>(at));
                         write(out,Bytes(vd->second.begin()+132,vd->second.begin()+156));
+                        const auto moved_root=std::find_if(roots.begin(),roots.end(),
+                            [&](const RootPatch& p){
+                                return p.view==view && p.parent.empty() && p.relocated_size;
+                            });
+                        if(moved_root!=roots.end()) {
+                            const auto root_at=std::uint64_t(vd->first)*block+158;
+                            Bytes root_fields(16);
+                            out.clear();out.seekg(static_cast<std::streamoff>(root_at));
+                            out.read(reinterpret_cast<char*>(root_fields.data()),16);
+                            need(bool(out) && std::equal(root_fields.begin(),root_fields.end(),
+                                                         old.begin()+158),
+                                 "RRIP root descriptor changed during UDF staging");
+                            both(vd->second,158,moved_root->relocated_lba);
+                            both(vd->second,166,static_cast<std::uint32_t>(moved_root->relocated_size));
+                            out.clear();out.seekp(static_cast<std::streamoff>(root_at));
+                            write(out,Bytes(vd->second.begin()+158,vd->second.begin()+174));
+                        }
                         base=std::uint64_t(table_lba)+2u*table_blocks;
                     }
                     need(base-first==plan.iso_metadata_blocks,
