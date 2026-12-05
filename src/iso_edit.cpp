@@ -6628,6 +6628,17 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          "RRIP duplicate directory growth plan");
             const bool rebuild_tables=root_mkdir || mixed_existing || plan_new_sections ||
                 !grown_directories.empty();
+            // Existing path tables are independent of regular-file
+            // section mappings. Reuse them only if every directory LBA
+            // and path is unchanged and mandatory table pairs exist.
+            // The full endian/table/tree validation below still runs.
+            const bool reuse_existing_tables=level3_existing && !root_mkdir &&
+                removed_dirs.empty() && grown_directories.empty() &&
+                std::all_of(image.descriptors.begin(),image.descriptors.end(),
+                    [](const auto& d) {
+                        return (d.second[0]!=1 && d.second[0]!=2) || le(d.second,132)!=0;
+                    });
+            directory_reservation.reuse_existing_tree=reuse_existing_tables;
             if(!grown_directories.empty()) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
@@ -6861,8 +6872,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     new_table_bytes[view]=directory_table(view,false,true).size();
                     need(new_table_bytes[view]==directory_table(view,true,true).size(),
                          "shared RRIP F7 path table byte orders differ in length");
-                    new_table_blocks[view]=(new_table_bytes[view]+block-1)/block;
-                    plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
+                    if(reuse_existing_tables) {
+                        need(bytes && bytes==new_table_bytes[view] &&
+                             directory_table(view,false,false)==directory_table(view,false,true) &&
+                             directory_table(view,true,false)==directory_table(view,true,true),
+                             "RRIP reused path tables differ from original topology");
+                    } else {
+                        new_table_blocks[view]=(new_table_bytes[view]+block-1)/block;
+                        plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
+                    }
                 }
                 for(const auto& parent:parents) {
                     edit_tick(progress);
@@ -6994,7 +7012,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return data;
             };
             std::array<std::uint64_t,2> new_directory_blocks{};
-            if(rebuild_tables) {
+            if(rebuild_tables && !reuse_existing_tables) {
                 for(const auto& patch:roots)
                     if(patch.relocated_size)
                         new_directory_blocks[patch.view]+=patch.relocated_size/block;
@@ -7128,7 +7146,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
                 need(bool(out),"cannot open staged RRIP root directory");
                 auto expected_descriptors=image.descriptors;
-                if(rebuild_tables) {
+                if(reuse_existing_tables)
+                    need(!plan.iso_metadata_blocks && !directory_reservation.first_lba &&
+                         grown_directories.empty() && removed_dirs.empty() &&
+                         !root_mkdir,
+                         "RRIP reuse unexpectedly changes optical topology");
+                if(rebuild_tables && !reuse_existing_tables) {
                     const auto first=directory_reservation.first_lba;
                     need(first>=257 && first<=directory_reservation.limit_lba &&
                          plan.iso_metadata_blocks<=directory_reservation.limit_lba-first,

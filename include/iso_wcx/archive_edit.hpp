@@ -39,6 +39,10 @@ using EditProtectedRanges =
 struct FixedIsoMetadataReservation {
     std::uint64_t limit_lba=0; // exclusive common optical volume boundary
     std::uint64_t first_lba=0; // allocator-selected absolute sector
+    // Existing RRIP Level-3 directories have enough record capacity
+    // and all path tables remain unchanged. No new optical blocks
+    // are allocated; the staged callback proves the exact original tree.
+    bool reuse_existing_tree=false;
 };
 // Explicit coordinator contract: old shared data remains immutable.
 struct CoordinatedIsoUpdate {

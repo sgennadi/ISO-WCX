@@ -2778,6 +2778,24 @@ void validate_udf_existing_change(const Type1& volume,
 void validate_fixed_iso_metadata(const Type1& volume,
                                  const CoordinatedIsoUpdate& plan) {
     const auto* reservation=plan.type1_fixed_metadata;
+    if(reservation && reservation->reuse_existing_tree) {
+        need(volume.has_sparing() && plan.type1_fixed_shared_add &&
+             plan.type1_fragmented_payload && !plan.iso_metadata_blocks &&
+             !reservation->first_lba && reservation->limit_lba &&
+             reservation->limit_lba<=volume.image_size()/block &&
+             plan.shared_directories.empty() && !plan.type1_fixed_recursive_delete,
+             "invalid reused fixed ISO metadata contract");
+        // The existing optical sectors are not newly allocated. Prove
+        // every in-place write remains outside the final UDF namespace.
+        for(const auto& [at,bytes]:plan.metadata_writes) {
+            need(bytes && at<=volume.image_size() && bytes<=volume.image_size()-at,
+                 "reused fixed ISO metadata write exceeds image");
+            for(const auto& object:volume.intervals())
+                need(!intersects({at,bytes},object.range),
+                     "reused fixed ISO metadata aliases a UDF object");
+        }
+        return;
+    }
     need(reservation && plan.iso_metadata_blocks && reservation->first_lba>=257 &&
          reservation->first_lba<=reservation->limit_lba &&
          plan.iso_metadata_blocks<=reservation->limit_lba-reservation->first_lba &&
@@ -3011,7 +3029,8 @@ void create_udf_type1_batch(const std::filesystem::path& image,
              "UDF batch block counter overflow");
         allocated+=count;
     };
-    if(coordinated && coordinated->type1_fixed_metadata) {
+    if(coordinated && coordinated->type1_fixed_metadata &&
+       !coordinated->type1_fixed_metadata->reuse_existing_tree) {
         auto& reservation=*coordinated->type1_fixed_metadata;
         need(!mastering && coordinated->type1_fixed_shared_add &&
              !reservation.first_lba && coordinated->iso_metadata_blocks &&
@@ -3521,7 +3540,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                      std::ios::out);
     need(bool(out),"cannot open prepared UDF transaction stage");
     volume.close();
-    if(coordinated && coordinated->type1_fixed_metadata)
+    if(coordinated && coordinated->type1_fixed_metadata && coordinated->iso_metadata_blocks)
         staged_zero(out,coordinated->type1_fixed_metadata->first_lba*block,
                     coordinated->iso_metadata_blocks*block,progress);
     for(const auto& child:children) {
@@ -5320,7 +5339,8 @@ void edit_udf(const std::filesystem::path& image,
                 ((!coordinated->type1_fixed_shared_existing &&
                   !coordinated->type1_fragmented_payload) ||
                  (coordinated->type1_fixed_metadata &&
-                  coordinated->iso_metadata_blocks))))) &&
+                  (coordinated->iso_metadata_blocks ||
+                   coordinated->type1_fixed_metadata->reuse_existing_tree)))))) &&
              (!coordinated ||
               coordinated->type1_fixed_partitioned==bounded_partitioned_bridge) &&
              !mbr_append_alignment_blocks && !gpt_append_trailer_blocks &&
@@ -5357,7 +5377,18 @@ void edit_udf(const std::filesystem::path& image,
         const bool fixed_existing=coordinated->type1_fixed_shared_existing;
         const bool fixed_add=coordinated->type1_fixed_shared_add;
         const bool fixed=fixed_existing || fixed_add;
-        const bool fixed_tree=fixed_add && coordinated->iso_metadata_blocks!=0;
+        const bool reused_tree=coordinated->type1_fixed_metadata &&
+            coordinated->type1_fixed_metadata->reuse_existing_tree;
+        const bool fixed_tree=fixed_add && (coordinated->iso_metadata_blocks!=0 || reused_tree);
+        need(!reused_tree ||
+             (volume.has_sparing() && fixed_add &&
+              coordinated->type1_fragmented_payload && !coordinated->iso_metadata_blocks &&
+              coordinated->type1_fixed_metadata->limit_lba &&
+              coordinated->shared_directories.empty() && !coordinated->type1_fixed_recursive_delete &&
+              std::none_of(changes.begin(),changes.end(),[&](const ArchiveChange& c) {
+                  return c.directory || volume.directory_links().count(edit_path(c.path));
+              })),
+             "reused fixed ISO tree requires only regular-file changes");
         const bool fixed_mixed_sparable=volume.has_sparing() && fixed_existing &&
             fixed_tree && coordinated->type1_fragmented_payload &&
             (!coordinated->shared_additions.empty() || !coordinated->shared_directories.empty()) &&

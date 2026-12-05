@@ -3847,8 +3847,7 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert len(rr_frag_deleted)==len(rr_frag_added)
             assert read_image(bridge_image)=={'SPARE.BIN':b'I'*B}
             assert struct.unpack_from('<I',rr_frag_deleted,lvid+80)[0]==(
-                struct.unpack_from('<I',rr_frag_added,lvid+80)[0]+6-
-                (2 if root_kind=='rr-only' else 4))
+                struct.unpack_from('<I',rr_frag_added,lvid+80)[0]+6)
             for lba,size,_ in previous_sections:
                 span=(size+B-1)//B*B
                 assert rr_frag_deleted[lba*B:lba*B+span]==rr_frag_added[lba*B:lba*B+span]
@@ -3900,8 +3899,7 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     'FRAG.BIN':rr_replacement,'SPARE.BIN':b'I'*B}
                 assert struct.unpack_from('<I',rr_frag_replaced,lvid+80)[0]==(
                     struct.unpack_from('<I',rr_frag_added,lvid+80)[0]+5-
-                    (len(rr_replacement)+B-1)//B-
-                    (2 if root_kind=='rr-only' else 4))
+                    (len(rr_replacement)+B-1)//B)
                 for lba,size,_ in previous_sections:
                     span=(size+B-1)//B*B
                     assert rr_frag_replaced[lba*B:lba*B+span]==rr_frag_added[lba*B:lba*B+span]
@@ -3948,6 +3946,77 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                 run(inspector,bridge_image,'--extract',rr_replaced_out)
                 assert (rr_replaced_out/'FRAG.BIN').read_bytes()==rr_replacement
                 assert (rr_replaced_out/'rr-spare').read_bytes()==b'I'*B
+
+            # Repeated replacement without resetting the allocation map.
+            # Every edit must retain the current path tables, return all
+            # previous payload blocks to the map, and reuse old blocks
+            # in subsequent transactions instead of leaking capacity.
+            bridge_image.write_bytes(rr_frag_added)
+            rr_cycle_before=rr_frag_added
+            rr_cycle_sections=[(loc,length) for loc,length,_ in previous_sections]
+            rr_cycle_free=struct.unpack_from('<I',rr_cycle_before,lvid+80)[0]
+            rr_retired=set()
+            rr_reused=False
+            def rr_cycle_blocks(sections):
+                return {loc+i for loc,length in sections
+                        for i in range((length+B-1)//B)}
+            for rr_cycle in range(6):
+                rr_cycle_payload=bytes([97+rr_cycle])*len(rr_fragment_payload)
+                rr_fragment_source.write_bytes(rr_cycle_payload)
+                run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source)
+                rr_cycle_after=bridge_image.read_bytes()
+                assert len(rr_cycle_after)==len(rr_cycle_before)
+                assert struct.unpack_from('<I',rr_cycle_after,lvid+80)[0]==rr_cycle_free
+                assert read_image(bridge_image)=={
+                    'FRAG.BIN':rr_cycle_payload,'SPARE.BIN':b'I'*B}
+                assert rr_cycle_after[:16*B]==rr_cycle_before[:16*B]
+                assert rr_cycle_after[563*B:564*B]==rr_cycle_before[563*B:564*B]
+                assert rr_cycle_after[575*B:]==rr_cycle_before[575*B:]
+                rr_cycle_new=None
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    # Descriptor includes the complete path-table pointers
+                    # and root mapping. All must stay unchanged.
+                    assert rr_cycle_after[vd_lba*B:(vd_lba+1)*B]==rr_cycle_before[vd_lba*B:(vd_lba+1)*B]
+                    rr_cycle_root=struct.unpack_from('<I',rr_cycle_after,vd_lba*B+158)[0]
+                    rr_cycle_root_len=struct.unpack_from('<I',rr_cycle_after,vd_lba*B+166)[0]
+                    rr_cycle_id='FRAG.BIN;1'.encode('utf-16-be' if view else 'ascii')
+                    rr_cycle_pos=0;rr_cycle_view=[]
+                    while rr_cycle_pos<rr_cycle_root_len:
+                        rr_cycle_at=rr_cycle_root*B+rr_cycle_pos
+                        rr_cycle_n=rr_cycle_after[rr_cycle_at]
+                        if not rr_cycle_n:
+                            rr_cycle_pos=(rr_cycle_pos//B+1)*B
+                            continue
+                        assert rr_cycle_n>=34 and rr_cycle_pos%B+rr_cycle_n<=B
+                        rr_cycle_rec=rr_cycle_after[rr_cycle_at:rr_cycle_at+rr_cycle_n]
+                        if rr_cycle_rec[33:33+rr_cycle_rec[32]]==rr_cycle_id:
+                            rr_cycle_view.append((struct.unpack_from('<I',rr_cycle_rec,2)[0],
+                                                  struct.unpack_from('<I',rr_cycle_rec,10)[0]))
+                        rr_cycle_pos+=rr_cycle_n
+                    assert len(rr_cycle_view)>1
+                    if rr_cycle_new is not None:assert rr_cycle_new==rr_cycle_view
+                    rr_cycle_new=rr_cycle_view
+                    for endian,field in (('<',140),('>',148)):
+                        rr_cycle_table=struct.unpack_from(endian+'I',rr_cycle_before,vd_lba*B+field)[0]
+                        rr_cycle_table_len=struct.unpack_from('<I',rr_cycle_before,vd_lba*B+132)[0]
+                        rr_cycle_table_span=(rr_cycle_table_len+B-1)//B*B
+                        rr_cycle_start=rr_cycle_table*B
+                        assert rr_cycle_after[rr_cycle_start:rr_cycle_start+rr_cycle_table_span]==rr_cycle_before[rr_cycle_start:rr_cycle_start+rr_cycle_table_span]
+                rr_cycle_old_blocks=rr_cycle_blocks(rr_cycle_sections)
+                rr_cycle_new_blocks=rr_cycle_blocks(rr_cycle_new)
+                assert rr_cycle_old_blocks.isdisjoint(rr_cycle_new_blocks)
+                assert len(rr_cycle_new_blocks)==5
+                for rr_cycle_loc in rr_cycle_old_blocks:
+                    assert rr_cycle_after[rr_cycle_loc*B:(rr_cycle_loc+1)*B]==rr_cycle_before[rr_cycle_loc*B:(rr_cycle_loc+1)*B]
+                if rr_retired & rr_cycle_new_blocks:rr_reused=True
+                rr_retired.update(rr_cycle_old_blocks)
+                rr_cycle_sections=rr_cycle_new
+                rr_cycle_before=rr_cycle_after
+            assert rr_reused,"retired shared payload blocks were never reused"
+            rr_cycle_out=root/f'rr-level3-reused-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',rr_cycle_out)
+            assert (rr_cycle_out/'FRAG.BIN').read_bytes()==rr_cycle_payload
 
             if root_kind in ('mbr','gpt'):
                 # An independently addressed partition may overlap
