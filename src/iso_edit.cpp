@@ -5414,8 +5414,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             return false;
         };
-        need(!fragmented_payload && !rr_snapshots.empty(),
-             "RRIP Sparable Bridge requires bounded optical snapshots");
+        need((!fragmented_payload || !partitioned) && !rr_snapshots.empty(),
+             "RRIP fragmented addition requires a nonpartitioned bridge");
         // Shared RRIP authoring: a bounded batch of new files in a
         // completely mirrored namespace. Existing parent directories
         // must have identical paths in each literal optical view.
@@ -6046,6 +6046,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return rr_visible.count({item.path,item.directory})!=0;
             });
         if(root_add) {
+            need(!fragmented_payload || (!mixed_existing && !root_mkdir),
+                 "RRIP fragmented retry supports only new regular files");
             need(changes.size()<=block/34 && udf.items().size()<=4096 &&
                  udf_named.size()==udf.items().size() &&
                  !image.rr_bridge_has_hardlinks &&
@@ -6173,17 +6175,17 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             plan.type1_fixed_shared_add=true;
             plan.type1_fixed_shared_existing=mixed_existing;
             plan.type1_fixed_recursive_delete=rr_mixed_tree_removal;
-            // The existing Sparable mixed-edit contract requires a
-            // reserved tree. This RRIP writer still validates contiguous
-            // data and refuses fragmented allocation before commit.
-            plan.type1_fragmented_payload=mixed_existing;
+            // Mixed edits reserve a tree. The bounded fragmented retry
+            // additionally plans Level-3 records for new regular files.
+            // Existing-file replacements still require contiguous data.
+            plan.type1_fragmented_payload=mixed_existing || fragmented_payload;
             plan.shared_deletions=removed_keys;
             for(const auto& [key,length]:replacement_sizes) {
                 (void)length;plan.shared_replacements.insert(key);
             }
             plan.type1_fixed_partitioned=partitioned;
             FixedIsoMetadataReservation directory_reservation;
-            if(root_mkdir || mixed_existing) {
+            if(root_mkdir || mixed_existing || fragmented_payload) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
                     image.primary_volume_blocks;
@@ -6208,6 +6210,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 addition.node.logical=leaf;
                 addition.node.directory=change.directory;
                 addition.node.size=length;
+                if(fragmented_payload && !change.directory)
+                    plan_fragmented_shared_sections(addition.node);
                 if(change.directory) {
                     need(leaf==upper(leaf),"shared RRIP directory needs identical optical names");
                     addition.node.new_size={block,block};
@@ -6252,6 +6256,19 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 return record(addition.node,addition.ids[view],view,nullptr,nullptr,false,
                               view?nullptr:&empty_rr);
             };
+            const auto append_addition_records=[&](std::vector<Bytes>& records,
+                    const RootAddition& addition,unsigned view) {
+                const auto& node=addition.node;
+                if(!node.regenerate_sections) {
+                    records.push_back(make_record(addition,view));
+                    return;
+                }
+                need(!node.directory && !node.sections.empty(),
+                     "RRIP Level-3 addition lacks planned sections");
+                for(std::size_t i=0;i<node.sections.size();++i)
+                    records.push_back(record(node,addition.ids[view],view,nullptr,
+                        &node.sections[i],i+1<node.sections.size(),view?nullptr:&empty_rr));
+            };
             const auto literal_joliet=image.joliet?
                 index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
             // Size and serialize additions with identical bounded sector packing.
@@ -6265,7 +6282,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 for(const auto& [key,addition]:additions) {
                     (void)key;
                     if(addition.parent==patch.parent)
-                        records.push_back(make_record(addition,patch.view));
+                        append_addition_records(records,addition,patch.view);
                 }
                 need(patch.record_offsets.size()==patch.records.size(),
                      "RRIP existing directory record offset plan is incomplete");
@@ -6281,13 +6298,28 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     }
                     return data;
                 }
-                std::sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
+                // Equal identifiers are legal only inside a generated
+                // Level-3 chain. Stable sorting retains logical run order.
+                std::stable_sort(records.begin()+2,records.end(),[](const Bytes& a,const Bytes& b) {
                     return iso_identifier_less(directory_identifier(a),directory_identifier(b));
                 });
-                for(std::size_t i=3;i<records.size();++i)
-                    need(iso_identifier_less(directory_identifier(records[i-1]),
-                                             directory_identifier(records[i])),
-                         "RRIP directory batch produced duplicate identifiers");
+                for(std::size_t i=2;i<records.size();++i) {
+                    const auto& current=records[i];
+                    const auto more=(current[25]&0x80u)!=0;
+                    if(i+1==records.size()) {
+                        need(!more,"RRIP Level-3 chain is unterminated");
+                        continue;
+                    }
+                    const auto id=directory_identifier(current);
+                    const auto next_id=directory_identifier(records[i+1]);
+                    if(more)
+                        need(fragmented_payload && id==next_id &&
+                             !(current[25]&2u) && !(records[i+1][25]&2u),
+                             "RRIP Level-3 chain has inconsistent identifiers");
+                    else
+                        need(iso_identifier_less(id,next_id),
+                             "RRIP directory batch produced duplicate identifiers");
+                }
                 Bytes data;
                 for(const auto& entry:records) {
                     need(entry.size()>=34 && entry.size()<=255,
@@ -6300,8 +6332,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                          "RRIP additions exceed bounded directory capacity");
                     data.insert(data.end(),entry.begin(),entry.end());
                 }
-                data.resize(std::max(patch.original.size(),
-                    (data.size()+block-1)/block*block),0);
+                // The actual run count can be lower than the sizing
+                // placeholders. Keep any reserved directory extent fixed.
+                data.resize(std::max({patch.original.size(),patch.relocated_size,
+                    (data.size()+block-1)/block*block}),0);
                 return data;
             };
             auto plan_root=[&](const Node& root,unsigned view,const std::string& parent) {
@@ -6451,7 +6485,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 if(patch.relocated_size)
                     need(grown_directories.emplace(patch.parent,patch.view).second,
                          "RRIP duplicate directory growth plan");
-            const bool rebuild_tables=root_mkdir || mixed_existing || !grown_directories.empty();
+            const bool rebuild_tables=root_mkdir || mixed_existing || fragmented_payload ||
+                !grown_directories.empty();
             if(!grown_directories.empty()) {
                 directory_reservation.limit_lba=image.joliet?
                     std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
@@ -6890,8 +6925,27 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 lacks staged UDF directory");
                         continue;
                     }
-                    const auto data=staged_mapping(key,addition.node.size);
-                    addition.node.lba=static_cast<std::uint32_t>(data.offset/block);
+                    if(addition.node.regenerate_sections) {
+                        const auto added=std::find_if(final_udf.items().begin(),final_udf.items().end(),
+                            [&](const Item& item){return item.path==key;});
+                        need(added!=final_udf.items().end() && !added->directory,
+                             "RRIP Level-3 addition lacks staged UDF data");
+                        assign_fragmented_shared_sections(addition.node,*added,limit/block);
+                        for(const auto& section:addition.node.sections) {
+                            const auto start=std::uint64_t(section.lba)*block;
+                            const auto rounded=(std::uint64_t(section.length)+block-1)/block*block;
+                            for(const auto& [at,bytes]:immutable)
+                                need(!intersect(start,rounded,at,bytes),
+                                     "RRIP Level-3 addition intersects original optical data");
+                            for(const auto& [at,bytes]:new_payloads)
+                                need(!intersect(start,rounded,at,bytes),
+                                     "RRIP Level-3 batch payloads overlap");
+                            new_payloads.emplace_back(start,rounded);
+                        }
+                    } else {
+                        const auto data=staged_mapping(key,addition.node.size);
+                        addition.node.lba=static_cast<std::uint32_t>(data.offset/block);
+                    }
                 }
                 std::map<std::string,Extent> replacement_data;
                 for(const auto& [key,length]:replacement_sizes)
@@ -7189,10 +7243,12 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                         const auto start=std::uint64_t(addition.node.lba)*block;
                         need(found!=by_name.end() &&
                              !found->second->directory && found->second->size==length &&
-                             found->second->extents.size()==1 &&
-                             !found->second->extents.front().sparse &&
-                             found->second->extents.front().offset==start &&
-                             found->second->extents.front().length==length,
+                             (addition.node.regenerate_sections?
+                                iso_item_matches_sections(*found->second,addition.node):
+                                (found->second->extents.size()==1 &&
+                                 !found->second->extents.front().sparse &&
+                                 found->second->extents.front().offset==start &&
+                                 found->second->extents.front().length==length)),
                              "RRIP root addition has incorrect new optical mapping");
                         by_name.erase(found);
                     }
@@ -7200,9 +7256,28 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
             };
             image.file.close();
-            edit_udf(path,changes,progress,true,validate,immutable,&plan,partitioned);
+            try {
+                edit_udf(path,changes,progress,true,validate,immutable,&plan,partitioned);
+            } catch(const EditSharedFragmentationRequired&) {
+                // This signal is emitted before any staging file exists.
+                // Retry once with a bounded Level-3 reservation; never
+                // retry cancellation or verification failures.
+                need(!fragmented_payload && !partitioned && !mixed_existing && !root_mkdir,
+                     "RRIP fragmented retry requires new regular files in a nonpartitioned bridge");
+                edit_tick(progress);
+                Image retry(path,true);
+                const Disc retry_udf(path);
+                need(retry_udf.format()=="UDF" && retry_udf.udf_has_sparable_partition() &&
+                     retry.size==image.size && !retry.hybrid_system_area &&
+                     retry.descriptors==image.descriptors &&
+                     retry.boot_regions==image.boot_regions &&
+                     retry.boot_entries==image.boot_entries,
+                     "RRIP bridge changed before fragmented retry");
+                edit_iso_sparable_bridge(path,retry,retry_udf,changes,progress,true);
+            }
             return;
         }
+        need(!fragmented_payload,"RRIP fragmented retry lost its mirrored addition plan");
         const bool shared_payload=std::any_of(changes.begin(),changes.end(),
             [&](const ArchiveChange& c){return conflicts(upper(edit_path(c.path)));});
         EditProtectedRanges writable_payloads;

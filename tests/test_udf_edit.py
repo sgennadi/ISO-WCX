@@ -3758,6 +3758,75 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             assert (added_out/'NEW.BIN').read_bytes()==root_payload
             assert (added_out/'rr-spare').read_bytes()==b'I'*B
 
+            # Fragmentation is forced by free runs smaller than the
+            # five-sector payload. A separate four-sector run can hold
+            # both endian path tables in both optical views.
+            rr_fragmented=bytearray(rr_root)
+            rr_fragment_free=set_free(rr_fragmented,[(64,4),(72,3),(80,3),(88,3)])
+            rr_fragment_payload=b''.join(bytes([65+i])*B for i in range(4))+b'RRIP END'
+            rr_fragment_source=root/'rr-fragment-source.bin'
+            rr_fragment_source.write_bytes(rr_fragment_payload)
+            bridge_image.write_bytes(rr_fragmented)
+            if root_kind in ('mbr','gpt'):
+                run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source,success=False)
+                assert bridge_image.read_bytes()==rr_fragmented
+            else:
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           'add','FRAG.BIN',rr_fragment_source,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==rr_fragmented
+                run(editor,bridge_image,'add','FRAG.BIN',rr_fragment_source)
+                rr_frag_added=bridge_image.read_bytes()
+                assert len(rr_frag_added)==len(rr_fragmented)
+                assert read_image(bridge_image)=={
+                    'FRAG.BIN':rr_fragment_payload,'SPARE.BIN':b'I'*B}
+                # Independently read both on-disc record chains, including
+                # both-endian extent fields and the final partial sector.
+                previous_sections=None
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    root_lba=struct.unpack_from('<I',rr_frag_added,vd_lba*B+158)[0]
+                    root_bytes=struct.unpack_from('<I',rr_frag_added,vd_lba*B+166)[0]
+                    start=root_lba*B
+                    ident='FRAG.BIN;1'.encode('utf-16-be' if view else 'ascii')
+                    sections=[]
+                    pos=0
+                    while pos<root_bytes:
+                        at=start+pos
+                        n=rr_frag_added[at]
+                        if not n:
+                            pos=(pos//B+1)*B
+                            continue
+                        assert n>=34 and pos%B+n<=B
+                        if rr_frag_added[at+33:at+33+rr_frag_added[at+32]]==ident:
+                            lba=struct.unpack_from('<I',rr_frag_added,at+2)[0]
+                            size=struct.unpack_from('<I',rr_frag_added,at+10)[0]
+                            assert struct.unpack_from('>I',rr_frag_added,at+6)[0]==lba
+                            assert struct.unpack_from('>I',rr_frag_added,at+14)[0]==size
+                            sections.append((lba,size,bool(rr_frag_added[at+25]&128)))
+                        pos+=n
+                    assert len(sections)>1
+                    assert all(more and size%B==0 for _,size,more in sections[:-1])
+                    assert not sections[-1][2]
+                    assert any(a[0]*B+a[1]!=b[0]*B for a,b in zip(sections,sections[1:]))
+                    assert b''.join(rr_frag_added[lba*B:lba*B+size]
+                                    for lba,size,_ in sections)==rr_fragment_payload
+                    if previous_sections is not None:assert sections==previous_sections
+                    previous_sections=sections
+                assert struct.unpack_from('<I',rr_frag_added,lvid+80)[0]==(
+                    len(rr_fragment_free)-6-(2 if root_kind=='rr-only' else 4))
+                assert rr_frag_added[560*B:562*B]==rr_fragmented[560*B:562*B]
+                assert rr_frag_added[563*B:564*B]==rr_fragmented[563*B:564*B]
+                assert rr_frag_added[575*B:]==rr_fragmented[575*B:]
+                rr_frag_out=root/f'rr-fragmented-add-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',rr_frag_out)
+                assert (rr_frag_out/'FRAG.BIN').read_bytes()==rr_fragment_payload
+                assert (rr_frag_out/'rr-spare').read_bytes()==b'I'*B
+                # Existing Level-3 RRIP input remains outside this writer
+                # profile until its replacement/deletion planner is ready.
+                run(editor,bridge_image,'delete','FRAG.BIN',success=False)
+                assert bridge_image.read_bytes()==rr_frag_added
+
             # One transaction creates multiple shared records. Input
             # order is intentionally opposite to identifier order.
             first=root/'rr-root-first.bin'
