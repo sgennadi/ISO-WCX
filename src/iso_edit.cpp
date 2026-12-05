@@ -250,7 +250,7 @@ public:
     std::uint32_t supplementary_volume_blocks=0;
     std::size_t items=0;
     explicit Image(const std::filesystem::path& p,bool allow_udf_bridge=false,
-                   bool strict_hybrid_rr=false)
+                   bool strict_hybrid_rr=false,bool allow_hybrid_rr_level3=false)
         :file(p,std::ios::binary),size(std::filesystem::file_size(p)),
          hybrid_rr_strict(strict_hybrid_rr) {
         need(file.good()&&size>=18*block&&size%block==0&&size/block<0xffffffffu,"unsupported ISO size/layout");
@@ -530,10 +530,15 @@ public:
         if(hybrid_rr_strict)
             need(hybrid_system_area && !udf_bridge && rr_rebuild,
                  "hybrid remaster requires recognized Rock Ridge RRIP metadata");
-        // Do not permit multi-extent hybrid Rock Ridge/SUSP metadata
-        // to enter the plain ISO/Joliet rebuild or single-extent patcher.
-        need(!(hybrid_system_area && has_multi_extent && iso_system_use),
-             "multi-extent hybrid SUSP metadata requires a specialized writer");
+        // Permit hybrid RRIP Level-3 only for the explicitly authorized
+        // Sparable UDF writer (and its independent staged readback).
+        // Do not admit other hybrid SUSP profiles into a legacy writer.
+        if(hybrid_system_area && has_multi_extent && iso_system_use) {
+            need(allow_hybrid_rr_level3 && allow_udf_bridge && udf_bridge &&
+                 !strict_hybrid_rr && rr_bridge_preservable && susp_skip &&
+                 *susp_skip==0 && Disc(p).udf_has_sparable_partition(),
+                 "multi-extent hybrid SUSP metadata requires a validated Sparable bridge");
+        }
         // Some genuine bootable ISO/UDF bridges set El Torito's 512-byte
         // sector count to zero or to just one boot sector. When the ISO9660
         // namespace independently describes the full boot image extent,
@@ -2142,7 +2147,8 @@ void protect_iso_udf_stage(const std::filesystem::path& original,
     need(std::filesystem::file_size(original)==before.size &&
          stage_size>=before.size,
          "ISO/UDF image size changed during UDF edit");
-    Image after(staged,true);
+    Image after(staged,true,false,before.udf_bridge && before.iso_system_use &&
+                                      before.has_multi_extent);
     auto expected_regions=before.hybrid_protected_regions;
     if(gpt_growth) {
         for(auto& [at,length]:expected_regions) {
@@ -5353,8 +5359,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
     auto changes=requested_changes;
     const bool rr_private=image.iso_system_use;
     need(image.boot_regions_bounded &&
-         (!rr_private || ((!image.has_multi_extent || !image.hybrid_system_area) &&
-                          image.rr_bridge_preservable && image.susp_skip &&
+         (!rr_private || (image.rr_bridge_preservable && image.susp_skip &&
                           *image.susp_skip==0)),
          "UDF Sparable Bridge requires bounded plain ISO/Joliet or recognized independent RRIP");
     const bool partitioned=image.hybrid_system_area;
@@ -5414,8 +5419,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             }
             return false;
         };
-        need((!fragmented_payload || !partitioned) && !rr_snapshots.empty(),
-             "RRIP fragmented addition requires a nonpartitioned bridge");
+        need(!rr_snapshots.empty(),"RRIP edit requires independent optical snapshots");
         // Shared RRIP authoring: a bounded batch of new files in a
         // completely mirrored namespace. Existing parent directories
         // must have identical paths in each literal optical view.
@@ -5478,7 +5482,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
         // patcher or directory-removal path may interpret a section chain.
         const bool level3_existing=image.has_multi_extent;
         if(level3_existing)
-            need(!partitioned && !fragmented_payload && !changes.empty() &&
+            need(!fragmented_payload && !changes.empty() &&
                  std::all_of(changes.begin(),changes.end(),[&](const ArchiveChange& change) {
                      const auto key=edit_path(change.path);
                      const auto found=udf_named.find(upper(key));
@@ -7287,7 +7291,7 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 out.flush();
                 need(bool(out),"cannot flush staged RRIP root sectors");
                 out.close();
-                Image checked(staged,true);
+                Image checked(staged,true,false,true);
                 need(checked.udf_bridge && checked.iso_system_use &&
                      checked.rr_bridge_preservable && checked.boot_regions_bounded &&
                      checked.descriptors==expected_descriptors &&
@@ -7400,13 +7404,18 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 // This signal is emitted before any staging file exists.
                 // Retry once with a bounded Level-3 reservation; never
                 // retry cancellation or verification failures.
-                need(!fragmented_payload && !partitioned && !mixed_existing && !root_mkdir,
-                     "RRIP fragmented retry requires new regular files in a nonpartitioned bridge");
+                need(!fragmented_payload && !mixed_existing && !root_mkdir,
+                     "RRIP fragmented retry requires new regular files in a fixed bridge");
                 edit_tick(progress);
                 Image retry(path,true);
                 const Disc retry_udf(path);
                 need(retry_udf.format()=="UDF" && retry_udf.udf_has_sparable_partition() &&
-                     retry.size==image.size && !retry.hybrid_system_area &&
+                     retry.size==image.size &&
+                     retry.hybrid_system_area==partitioned &&
+                     retry.gpt_hybrid==image.gpt_hybrid &&
+                     retry.gpt_first_usable==image.gpt_first_usable &&
+                     retry.gpt_last_usable==image.gpt_last_usable &&
+                     retry.hybrid_protected_regions==image.hybrid_protected_regions &&
                      retry.descriptors==image.descriptors &&
                      retry.boot_regions==image.boot_regions &&
                      retry.boot_entries==image.boot_entries,
@@ -8394,7 +8403,7 @@ static void verify_iso_rebuild(
     }
 }
 void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
-    edit_tick(progress);Image image(path,true);
+    edit_tick(progress);Image image(path,true,false,true);
     // Duplicate WCX entries can otherwise shadow each other in the rebuilt
     // ISO tree. Detect them before selecting either the ISO or UDF writer.
     // No source or staging bytes have been touched at this point.
