@@ -1,6 +1,6 @@
 # ISO-WCX
 
-**ISO-WCX v0.21.1 Stable Core + guarded ISO/WIM editing, modern Configure and VS2026 C++26 draft** — a native Total Commander WCX
+**ISO-WCX v0.21.2 — transactional ISO/UDF and WIM, signed updates and VS2026 C++26 draft** — a native Total Commander WCX
 plugin for optical ISO/UDF, WIM/ESD/SWM and virtual HDD images.
 Core browsing/extraction and packaging are verified in Windows x86/x64 and
 Linux CI. **Advanced readers and write modes explicitly marked experimental
@@ -9,7 +9,9 @@ remain limited; this is not full NTFS/ext4/UDF compatibility.**
 ## Install into Total Commander
 
 1. Open the [latest Stable release](https://github.com/sgennadi/ISO-WCX/releases/latest).
-2. Download **ISO-WCX-v0.21.1.zip** and open it in Total Commander.
+2. Download the combined ZIP from the published release and open it in Total Commander.
+   The v0.21.2 package is named **ISO-WCX-v0.21.2.zip**; a source branch or CI
+   candidate is not a published release.
 3. Let `pluginst.inf` install `ISO-WCX.wcx` (32-bit) and `ISO-WCX.wcx64` (64-bit).
 4. Restart Total Commander and open a supported image with Ctrl+PgDn.
 
@@ -28,12 +30,14 @@ manually in TC's Packer settings and then run Configure.
 
 For installation see [INSTALL_EN.txt](INSTALL_EN.txt) and
 [INSTALL_RU.txt](INSTALL_RU.txt); [PREVIEW.md](PREVIEW.md) describes
-experimental support. See [v0.21.1 release notes](RELEASE_NOTES.md).
+experimental support. See [v0.21.2 release notes](RELEASE_NOTES.md).
 
 ## Development Preview: current ISO/UDF editing
 
-The published Stable v0.21.1 ZIP is unchanged. The following describes
-**unreleased development code**, not capabilities of that historical ZIP.
+The published v0.21.1 ZIP is immutable. The following describes the
+v0.21.2 source and its restricted development write profiles, not capabilities
+of that historical ZIP. A candidate is eligible for publication only after
+all release gates pass.
 The native editor now covers additional validated profiles:
 
 | Image profile | Development write scope |

@@ -1,6 +1,6 @@
-# ISO-WCX v0.21.1 Stable Core + guarded ISO/WIM/UDF editing and Preview notes
+# ISO-WCX v0.21.2 Core and guarded ISO/WIM/UDF Preview notes
 
-Modern Total Commander WCX plugin with a Stable installation channel and explicitly restricted ISO/WIM/UDF editing. The codebase is clean-room and does not republish the legacy ISO.WCX 1.7.6 sources. Built with CMake and Visual Studio 2026, MSVC C++26 draft (Windows Win32/x64).
+Modern Total Commander WCX plugin with a Stable installation channel and explicitly restricted ISO/WIM/UDF editing. The repository does not authorize redistribution of the legacy ISO.WCX 1.7.6 sources; see PROVENANCE.md. Built with CMake and Visual Studio 2026, MSVC C++26 draft (Windows Win32/x64).
 
 The UDF Type-1 transactional writer was introduced in v0.17.0 and remains **experimental** in v0.21.1, with strict format preconditions and atomic rollback. Stable Core refers to verified package installation and bounded core capabilities, not universal filesystem writing.
 
@@ -13,7 +13,7 @@ Actual real-machine WinPE bootability after edits is not certified.
 
 For the full format-by-format safety matrix and next steps for bootable ISO/UDF images, see [native ISO editing strategy](docs/iso-edit-strategy.md).
 
-## Current development branch (unreleased)
+## v0.21.2 source and development profiles
 
 The experimental optical editor has advanced beyond the historical release
 notes below. See the [current ISO/UDF Bridge matrix](docs/udf-bridge-edit.md)

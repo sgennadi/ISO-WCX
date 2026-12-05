@@ -1,187 +1,69 @@
-STABLE v0.21.1 - NEW FEATURES
------------------------------
-Historical published Stable baseline. If this file is inside a Preview
-ZIP, the actual version is the one in pluginst.inf and the WCX version
-resource. Preview does not mean a newly published Stable release.
+ISO-WCX v0.21.2 - Total Commander WCX installation
+==================================================
 
-Development updater: if a trusted release public key is provisioned,
-the built-in downloader requires the ECDSA P-256 signature of SHA256SUMS.txt
-and the matching ZIP SHA-256 digest. Without that key it opens only the
-official release page for manual download. A verification failure never
-falls back to an unsigned installer. The older v0.21.1 description below
-is historical; it must not be interpreted as the new signing policy.
+This source version describes the intended Stable package. A Preview/RC
+package identifies its actual version and build in pluginst.inf and the
+WCX VERSIONINFO resource. A CI build is not a published Stable release.
 
-Development ISO/UDF write modes cover additional validated Type-1, VAT,
-Sparable, hybrid MBR/GPT and RRIP/Joliet profiles, including bounded
-F5/F7/Delete and Level-3 files. Unsupported layouts still refuse writes.
-See the current repository docs/udf-bridge-edit.md and
-docs/host-validation.md. Test on disposable copies of actual media.
-The remaining format limitations below describe the earlier baseline.
-Configure ISO-WCX provides a Stable / Preview (RC) update channel picker,
-shows both latest versions, and opens the selected installation source.
-Stable uses the verified SHA-256 ZIP; Preview opens a successful GitHub
-Actions artifact page for manual combined x86/x64 ZIP installation.
-Check & Fix WCX Associations previews a repair and requires explicit
-confirmation. Close all Total Commander windows: a native offline worker
-backs up wincmd.ini and adds missing ISO (159), normalizes owned
-WIM/UDF/ISO (159) and read-only ESD/SWM (192). Other WCX handlers stay
-unchanged; legacy ISO takeover has a separate opt-in.
-Stable downloads use SHA-256 and a separate Open installer / Later prompt.
-Real Windows/WinPE bootability after ISO edits is not yet certified;
-test only on a disposable image copy.
+Installation
+------------
+1. Open https://github.com/sgennadi/ISO-WCX/releases/latest .
+2. When v0.21.2 is published, the combined archive is ISO-WCX-v0.21.2.zip.
+   Until then use the published Stable ZIP or an explicitly chosen RC.
+3. Verify SHA256SUMS.txt and SHA256SUMS.txt.sig against an independently
+   trusted release public key, where signed release assets are available.
+4. Open the combined ZIP in Total Commander and confirm pluginst.inf.
+   Both ISO-WCX.wcx (32-bit) and ISO-WCX.wcx64 (64-bit) are included.
+5. Restart Total Commander. Open supported images with Ctrl+PgDn.
 
-ISO-WCX v0.21.1 Stable: guarded ISO/WIM F5, modern Configure, VS2026 C++26 - Total Commander WCX plugin
-================================================================
+No setup EXE, CMD, PowerShell runtime, external parser DLL, virtual drive,
+or mounting service is required. An optional development diagnostic or
+repair script is not an installation dependency.
 
-Installation (no additional tools)
-----------------------------------
-1. Open https://github.com/sgennadi/ISO-WCX/releases/latest and download
-   ISO-WCX-v0.21.1.zip from the published Stable release.
-2. Open ISO-WCX-v0.21.1.zip in Total Commander. Confirm the plugin
-   installation requested by pluginst.inf.
-3. Verify the plugin directory contains ISO-WCX.wcx and ISO-WCX.wcx64.
-   These are the 32-bit and 64-bit versions of the same WCX plugin.
-4. Restart Total Commander and open an ISO, VHD or VHDX with Ctrl+PgDn.
+F5 and associations
+-------------------
+If F5 does not reach the plugin, use Files > Pack > Configure...
+> Check & Fix WCX Associations. Review the proposed changes, confirm,
+and close all Total Commander windows. The offline repair backs up
+wincmd.ini, preserves other WCX handlers and requires separate consent
+for a legacy ISO takeover. Restart TC. For ISO/WIM/UDF the expected
+writable capability mask is 159; ESD/SWM remain read-only (192).
+If an obsolete missing ...\ISO\iso.wcx prevents the plugin from loading,
+manually correct only that broken mapping in Packer settings.
 
-No setup EXE, repair CMD, PowerShell script, external parser DLL, virtual
-disk mount, driver, or standalone disk extraction program is necessary.
-The WCX binaries include ISO/UDF, supported virtual-disk readers and
-native ISZ/DAA optical compressed-stream decoding.
+Configure > Export diagnostics reports local anonymized callback counters
+and operation categories. Reproduce F5 in the same loaded TC process.
+Export Image Structure saves a metadata-only tree report; review filenames
+and paths before sharing. No image contents are needed in a public issue.
 
-Export Image Structure (Stable v0.21.0)
----------------------------------------------------
-In Total Commander choose Files > Pack, select an ISO-WCX extension,
-click Configure... > Export Image Structure..., choose the source image,
-then choose where to save the UTF-8 report (*.txt). The native report
-includes the detected filesystem, read-only directory tree and sizes,
-attributes, extents, and, for raw ISO/UDF, PVD/Joliet/UDF/El Torito
-metadata plus a nonzero system-area warning. Image data is never
-copied or modified. No disc_inspect.exe or other utility is required.
-The report is saved transactionally and can be shared for diagnosis.
-**Stable v0.21.0 includes this button.** Stable v0.20.0 does not.
+Update settings
+---------------
+Stable and Preview/RC channels are selectable. Manual Check now remains
+available; automatic checks can be disabled in Settings.
+A provisioned build verifies the ECDSA P-256 signature of the exact
+SHA256SUMS.txt bytes and then the ZIP SHA-256. Without a trusted key,
+the updater only opens the official GitHub release page. Invalid or missing
+signatures never authorize an unsigned installer. Open installer / Later
+is a separate choice; installation still requires TC confirmation and restart.
+Preview artifacts are opened manually through GitHub Actions.
 
-Updater (introduced in v0.19.0, expanded in v0.21.1)
-------------------------------------------------------------
-In Files > Pack select an ISO-WCX extension and click Configure...
-to reach Update Settings. Manual Check now always works.
-Automatic checks happen at most once daily in the background;
-enable "Do not check for updates automatically" to opt out.
-The setting is stored per user under HKCU\\Software\\ISO-WCX\\Updates.
-When a newer Stable release is found, the updater can download the
-official ZIP and SHA256SUMS.txt over HTTPS, verify SHA256 with Windows
-BCrypt and offer to open the checked ZIP in Total Commander.
-It does not replace the loaded WCX DLL; confirm installation and
-restart TC. The prior v0.18.0 Stable release did not contain this
-updater. After upgrading, reinstall the WCX association if TC has
-cached the older plugin capability flags and Configure... is absent.
+Editing and compatibility
+-------------------------
+- ISO/UDF: F5 add/replace, F7 create directories and Delete in supported
+  guarded profiles. Includes bounded physical Type-1, VAT, Sparable,
+  hybrid MBR/GPT, RRIP/Joliet and Level-3 cases. Not a general remasterer.
+- WIM: supported standard unsplit indexes, add/replace/delete files and
+  directories and remove an index except the last. Native Windows WIMGAPI,
+  suitable privileges and NTFS staging are required. ESD/SWM read-only.
+  Large WIM operations may take time; cancellation and cleanup are guarded.
+- Virtual disks: supported bounded FAT write profiles; advanced NTFS/ext
+  and other unsupported layouts are read-only. Do not assume every format
+  handled for browsing can be edited.
+- Unsupported or inconsistent image structures are refused. Keep sufficient
+  free space for staged copies. Test disposable images, independent file
+  readback and BIOS/UEFI/Secure Boot where applicable. Individual WIM file
+  extraction does not restore all alternate streams or reparse points.
 
-Stable v0.20.0 includes bounded Preview FAT12/16/32 editing for fully
-allocated fixed VHDX with 512-byte logical sectors. Every write is staged
-with CRC32C paired-header and BAT verification and complete independent
-logical readback before the physical clone replaces the source. Dynamic,
-sparse, differencing, dirty-log and 4K-sector VHDX remain read-only.
-Max size: x64 1 GiB logical / 2 GiB physical; Win32 512 MiB each.
-See PREVIEW.md and docs/vhdx-native.md for strict limitations.
-
-Preview floppy support: IMA/IMG/VFD/FLP raw images with no partition map
-open directly into the FAT12/16/32 root. BIF images open as FAT when valid;
-otherwise their original bytes appear as boot-image.bin (read-only).
-Stable v0.20.0 includes Preview FAT12/FAT16/FAT32 file and folder
-editing for exact-size raw superfloppies and validated FAT `partitionN/`
-inside RAW/IMG or fixed VHD. Demand-paged staged writes support source
-images up to 64 GiB on x64 (512 MiB Win32). Unicode VFAT creation/replacement/deletion (UTF-8/UTF-16),
-checked 8.3 aliases and staged atomic commits are built in. FAT16 fixed
-roots and FAT32 FSInfo + mirrored FATs + backup boot sectors are checked.
-MBR/GPT FAT volumes can be modified only using the exact path prefix
-`partition1/`, `partition2/`, etc. No batch may span two partitions.
-Introduced in v0.19.0 Preview, **clean dynamic base VHD v1** can also
-be edited at selected FAT12/16/32 partitionN/ paths. It stages a complete
-logical disk, checks FAT changes, updates only modified sectors in an
-atomic physical VHD clone and independently verifies all logical bytes.
-Maximum logical size: 1 GiB (x64) / 512 MiB (Win32). Reserve sufficient
-scratch disk space for several copies. Differencing/snapshot VHD, unsupported dynamic/partial/4K-sector VHDX,
-oversized or damaged FAT, and opaque BIF remain read-only. This writer
-is included as an experimental feature in Stable v0.19.0. The original image and unrelated partitions are never
-modified in place; verify adequate free disk space for a full staged clone. Original Stable v0.18.0 had FAT12 writes only. WinImage IMZ is browse/extract-only:
-one ZIP stored/deflated floppy image is decompressed in memory with CRC32
-validation and a strict 32 MiB image-size limit, without external tools.
-
-The integrated HDD reader supports MBR/GPT partitions containing FAT12/16/32,
-exFAT and experimental subsets of ext2/3/4 and NTFS in raw IMG/RAW, fixed
-VHD and clean base fixed/dynamic VHDX. Files appear under partition1/, etc.
-Modern ext4 optional features and complex NTFS layouts (attribute lists,
-compressed/encrypted files, journal recovery) are not supported. Other unsupported virtual
-HDD filesystems remain read-only.
-
-Fixing an old broken ISO.WCX association
-----------------------------------------
-If Total Commander says "File iso.wcx not found!" pointing to an old
-...\plugins\wcx\ISO\iso.wcx, it is using the OLD plugin entry.
-
-1. Open Configuration > Options > Packer > Configure packer extension WCXs.
-2. Select extension iso and delete ONLY the obsolete mapping to the missing
-   ...\ISO\iso.wcx. Do not delete a working unrelated association.
-3. Use New type... and choose the installed ISO-WCX\ISO-WCX.wcx.
-4. Keep ISO-WCX.wcx64 beside ISO-WCX.wcx for 64-bit Total Commander.
-5. Restart Total Commander and retry Ctrl+PgDn.
-
-A DLL cannot change a missing DLL's association before Total Commander
-has loaded it. This is a one-time settings correction, not an
-additional required program. The leading "192," sometimes shown in
-wincmd.ini is a Total Commander WCX capability mask, NOT part of the
-file path. Do not type it in the file selection dialog.
-
-Check other extensions only if they point to that same obsolete plugin.
-The installer also registers `.udf`; a UDF-only `.iso` is detected by content.
-The installed plugin also handles cue, ccd, nrg, mds v1, cso, zso,
-limited single-file isz/daa, partitioned img, raw, vhd and vhdx.
-
-This is the Stable Core build. Advanced image readers and editing modes
-remain experimental, with strict limitations. Most formats are read-only. Plain ISO9660/Joliet,
-standard unsplit WIM and restricted UDF Type-1 support editing; ISO/UDF Bridge
-supports only byte-only equal-length existing-file replacement.
-Supported compressed optical subsets:
-single-file ISZ v1 (zero/raw/zlib/bzip2) and DAA 1.00 (raw DEFLATE).
-CHD v5 supports compressed optical 2048-byte ISO/UDF and experimental
-multi-track CD Mode 1/Mode 2 Form 1 using statically linked libchdr.
-MAME four-frame track padding is handled; audio-only and mixed-disc CHDs
-expose standard CDDA/trackNN.wav audio at 44.1-kHz stereo/16-bit PCM.
-Tracks over the RIFF 4-GiB limit use RF64. CHD remains unassociated by
-default because CHD parent chains, exotic CD modes, and other CHD classes
-are not fully supported.
-Preview: MDS v2/MDF and single-file MDX with encrypted metadata,
-unencrypted plain/compressed data tracks, and validated ISO/UDF extraction.
-Password-encrypted AES-LRW tracks are deliberately rejected. The preview
-installer associates .mdx; external helper executables are not needed.
-Not supported: encrypted/multipart ISZ or DAA, DAA 1.10,
-CHD parent chains, CD-Text/CD+G, dynamic/differencing VHD,
-differencing/dirty VHDX, advanced unsupported ext4 features, NTFS compressed/
-encrypted files, attribute-list continuations and journal replay.
-
-Source: https://github.com/sgennadi/ISO-WCX
-
-WIM / ESD
----------
-Open WIM, compatible ESD or any member of a complete split SWM set with
-Ctrl+PgDn. Browse image1/, image2/, etc. and extract with F5.
-Unsplit, non-solid standard WIM supports file/directory edits inside an
-existing image index and deletion of an index except the last one.
-WIM editing needs NTFS staging and elevated Windows backup/restore/security
-privileges. ESD and SWM writes are not supported. Plain ISO9660/Joliet
-images support restricted, transactional file/folder edits, including
-experimental ISO Long(221) identifiers and Joliet Long(110) UTF-16 units.
-Long names can be incompatible with other readers. BIOS/EFI El Torito
-sectors are retained and modifications overlapping them are rejected.
-ISO/UDF Bridge has limited, byte-only replacement of existing equal-size
-files when both filesystems point at one identical physical extent. Bootable
-Bridge images, add/delete, resize and UDF metadata edits are refused.
-**UDF-only Type-1** (validated nonhybrid single 2048-byte physical
-partition): atomic batches of new regular files and nested directories,
-bounded replacement/resize, logical FID deletion, multi-ShortAD allocation
-including files beyond 4 GiB, safe exclusive-ownership file-block reclaim
-and deleted FID slot reuse. Verified bitmap/LVID and staged readback are
-required. VAT/Metadata/Sparable partitions, AED chain creation, ISO/UDF
-Bridge rebuilding, symlinks/hard links, hybrid system-area and Rock Ridge
-rewrites remain unsupported. Important media should be edited as copies. System wimgapi.dll runs inside the WCX;
-no additional DLL, EXE, mount or driver is required. NTFS alternate
-streams and reparse points are not restored by individual-file extraction.
+Details: PREVIEW.md, THIRD_PARTY_NOTICES.txt and LICENSE.
+Source and exact format limitations:
+https://github.com/sgennadi/ISO-WCX

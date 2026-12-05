@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.21.2 — candidate — transactional ISO/UDF, WIM cleanup and authenticated updates
+
+- Expand guarded native ISO/UDF transactions for validated physical Type-1,
+  sequential VAT, Sparable, fixed MBR/GPT Bridge and RRIP/Joliet profiles.
+- Support bounded Level-3 fragmented shared files, F5/F7 additions, mixed
+  replacement and recursive deletion; protect boot/partition metadata and
+  verify ownership before reclaiming blocks.
+- Improve WIM cleanup diagnostics, lock detection, cancellation and large
+  image progress; retain WIMGAPI Apply/Capture for supported unsplit WIM.
+- Require a provisioned ECDSA P-256 key and exact signed SHA256SUMS.txt
+  before offering downloaded Stable ZIP installation. Without a key, use
+  the official manual-download page. RC installation remains manual.
+- Separate the tested candidate build from protected, offline-signed
+  publication. Preserve earlier release tags and assets unchanged.
+- Verify both WCX architectures, exact ZIP contents, INF and license;
+  derive next-patch Preview version from the CMake project.
+- Extended independent optical/UDF, C++20/C++26, sanitizer and CodeQL
+  regression coverage. Actual host/boot acceptance and production signing
+  remain distinct release gates, not implied by a source version bump.
+
 ## v0.21.1 — 2026-11-13 — guarded ISO/WIM F5, native repair and modern updater
 
 - Guard ISO9660/Joliet F5/Delete writes with preserved boot metadata

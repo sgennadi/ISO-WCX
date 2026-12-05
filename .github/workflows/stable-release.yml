@@ -1,4 +1,4 @@
-name: ISO-WCX Stable v0.21.1
+name: ISO-WCX Stable v0.21.2
 
 on:
   push:
@@ -38,12 +38,12 @@ concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
   # Publication is a separate, manually approved signed-release workflow.
-  group: iso-wcx-v0.21.1-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: iso-wcx-v0.21.2-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ISO_WCX_RELEASE_TAG: v0.21.1
-  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.1.zip
+  ISO_WCX_RELEASE_TAG: v0.21.2
+  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.2.zip
 
 jobs:
   diagnostics:
@@ -361,11 +361,11 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
-          python3 tests/test_release_metadata.py 0.21.1
-          grep -Fxq 'version=0.21.1' pluginst.inf
+          python3 tests/test_release_metadata.py 0.21.2
+          grep -Fxq 'version=0.21.2' pluginst.inf
           grep -Fq 'defaultextension=iso,udf,' pluginst.inf
           grep -Fq 'flp,bif,imz' pluginst.inf
-          grep -Fq 'VERSION 0.21.1' CMakeLists.txt
+          grep -Fq 'VERSION 0.21.2' CMakeLists.txt
           test -s binaries/ISO-WCX.wcx
           test -s binaries/ISO-WCX.wcx64
           if find binaries -maxdepth 1 -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.so*' -o -iname '*.dylib' \) | grep -q .; then
@@ -393,9 +393,9 @@ jobs:
       - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
-          name: ISO-WCX-Installable-v0.21.1-Stable
+          name: ISO-WCX-Installable-v0.21.2-Stable
           path: |
-            ISO-WCX-v0.21.1.zip
+            ISO-WCX-v0.21.2.zip
             SHA256SUMS.txt
             RELEASE_CANDIDATE.json
           if-no-files-found: error

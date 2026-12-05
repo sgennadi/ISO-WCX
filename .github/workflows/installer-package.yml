@@ -5,11 +5,17 @@ on:
     paths:
       - 'tests/test_installer_zip.py'
       - 'tools/preview-package-version.py'
+      - 'tests/test_release_metadata.py'
+      - 'CMakeLists.txt'
+      - 'RELEASE_NOTES.md'
       - '.github/workflows/installer-package.yml'
   pull_request:
     paths:
       - 'tests/test_installer_zip.py'
       - 'tools/preview-package-version.py'
+      - 'tests/test_release_metadata.py'
+      - 'CMakeLists.txt'
+      - 'RELEASE_NOTES.md'
       - '.github/workflows/installer-package.yml'
       - '.github/workflows/stable-release.yml'
       - '.github/workflows/wcx-preview.yml'
@@ -29,3 +35,8 @@ jobs:
         run: python3 tests/test_installer_zip.py --selftest
       - name: Verify RC identity derivation
         run: python3 tools/preview-package-version.py --selftest
+      - name: Verify Stable candidate version metadata
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version=//p' pluginst.inf | tr -d '\r')"
+          python3 tests/test_release_metadata.py "$version"
