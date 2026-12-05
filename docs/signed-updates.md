@@ -34,3 +34,25 @@ updater must describe SHA-256 as an unsigned integrity check only.
 
 Do not publish a Stable release claiming signed updates until the full
 contract is implemented and validated on supported Windows versions.
+
+## Offline signer (Python 3.11+)
+
+The maintainer can sign a tested release candidate offline using Python
+and the independently installed `cryptography` package. This tool is
+not bundled with the plugin. Obtain the expected public-key coordinates
+from the independently provisioned release key; never trust the release
+assets to supply that pin. The ZIP and SHA256SUMS.txt must already exist
+in a trusted staging directory.
+
+```sh
+python3 tools/sign-release.py sign --directory DIST --tag vX.Y.Z --public-key-hex PINNED_XY_HEX --private-key /secure/release-key.pem --encrypted-key
+python3 tools/sign-release.py verify --directory DIST --tag vX.Y.Z --public-key-hex PINNED_XY_HEX
+python3 tests/test_sign_release.py tools/sign-release.py
+```
+
+The signer checks the exact version-specific archive filename and streamed
+SHA-256 digest before creating the raw 64-byte signature. It refuses existing
+signature files. Private key material is not printed or uploaded. The tests
+use ephemeral keys only. Keep the real key outside Git, CI artifacts and logs.
+The offline tool does not provision a production key or authorize release
+publication; that protected release gate remains a separate deployment task.
