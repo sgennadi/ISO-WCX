@@ -1676,3 +1676,19 @@ profile does not relocate the root, directories with descendants,
 or directories in mixed mkdir batches. Regression coverage includes
 existing file preservation, growth beyond one sector, readback,
 allocation accounting, optional Joliet, MBR/GPT and cancellation.
+
+### Fixed-reservation growth of a flat RRIP root
+
+The leaf relocation profile also supports a root containing regular
+files but no subdirectories. Each optical view may relocate to a
+larger extent independently. Its embedded volume descriptor root
+record must be canonical and agree with the old directory geometry.
+Only the 16 bytes holding its both-endian LBA and data length are
+additionally authorized, along with the existing path-table fields.
+Both root dot records and both path-table copies point at the
+replacement extent. Original root sectors, continuation data,
+old path tables, unrelated descriptor fields, boot and partition
+regions remain protected. Regression coverage verifies exact field
+changes, root SUSP preservation, allocation counts, file readback,
+and cancellation. Root directories with descendants and mixed
+mkdir/relocation batches still require a separate writer.

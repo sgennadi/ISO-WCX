@@ -5727,16 +5727,15 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 }
                 patch.planned_size=existing_directory_data(patch,true).size();
                 if(patch.relocating()) {
-                    // Initially relocate only a nonroot leaf in a
-                    // file-only batch targeting that one directory.
-                    // No surviving descendant dot-dot can point to
-                    // the obsolete extent in this restricted profile.
-                    need(!root_mkdir && !parent.empty() &&
+                    // Relocate one leaf (including a flat root) in a
+                    // file-only batch. A surviving descendant must not
+                    // retain a dot-dot reference to the obsolete extent.
+                    need(!root_mkdir &&
                          std::none_of(root.children.begin(),root.children.end(),
                              [](const auto& child){return child->directory;}) &&
                          std::all_of(additions.begin(),additions.end(),
                              [&](const auto& item){return item.second.parent==parent;}),
-                         "RRIP directory growth requires a single existing nonroot leaf");
+                         "RRIP directory growth requires a single existing leaf");
                 } else {
                     plan.metadata_writes.emplace_back(patch.at,span);
                 }
@@ -5767,8 +5766,8 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                 plan.type1_fixed_metadata=&directory_reservation;
             }
             // Preserve the original directory topology unless a planned
-            // nonroot leaf requires a fresh extent. Old path tables and
-            // obsolete directory extents remain protected.
+            // leaf requires a fresh extent. Old path tables and obsolete
+            // directory extents remain protected.
             const auto be32=[](const Bytes& b,std::size_t at) {
                 return (std::uint32_t(b[at])<<24)|(std::uint32_t(b[at+1])<<16)|
                        (std::uint32_t(b[at+2])<<8)|b[at+3];
@@ -5995,6 +5994,22 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     const auto& leaf=get_patch(key,view);
                     validate_directory_reference(leaf.records[0],*target);
                     validate_directory_reference(leaf.records[1],*parent);
+                    if(key.empty()) {
+                        // A root has no incoming parent entry. Validate
+                        // its embedded 34-byte volume descriptor record
+                        // and authorize only its two both-endian fields.
+                        const auto vd=std::find_if(image.descriptors.begin(),image.descriptors.end(),
+                            [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
+                        need(vd!=image.descriptors.end() && vd->second.size()>=190 &&
+                             vd->second[156]==34 && vd->second[188]==1 &&
+                             vd->second[189]==0,
+                             "RRIP root relocation requires a canonical descriptor root record");
+                        validate_directory_reference(
+                            Bytes(vd->second.begin()+156,vd->second.begin()+190),*target);
+                        plan.metadata_writes.emplace_back(
+                            std::uint64_t(vd->first)*block+158,16);
+                        continue;
+                    }
                     auto& incoming=get_patch(ancestor,view);
                     const auto it=std::find(incoming.records.begin()+2,incoming.records.end(),
                                             target->record);
@@ -6203,6 +6218,10 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                                 both(rec,10,static_cast<std::uint32_t>(patch.planned_size));
                             };
                             change_reference(patch.records[0]);
+                            if(patch.parent.empty()) {
+                                change_reference(patch.records[1]);
+                                continue;
+                            }
                             const auto ancestor=parent_path(patch.parent);
                             const auto parent=std::find_if(roots.begin(),roots.end(),
                                 [&](const RootPatch& p){return p.parent==ancestor && p.view==view;});
@@ -6267,6 +6286,24 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                              "shared RRIP F7 descriptor changed during UDF staging");
                         out.clear();out.seekp(static_cast<std::streamoff>(at));
                         write(out,Bytes(vd->second.begin()+132,vd->second.begin()+156));
+                        const auto moved_root=std::find_if(roots.begin(),roots.end(),
+                            [&](const RootPatch& patch) {
+                                return patch.view==view && patch.parent.empty() && patch.relocating();
+                            });
+                        if(moved_root!=roots.end()) {
+                            validate_directory_reference(
+                                Bytes(old.begin()+156,old.begin()+190),*moved_root->node);
+                            both(vd->second,158,moved_root->new_lba);
+                            both(vd->second,166,static_cast<std::uint32_t>(moved_root->planned_size));
+                            const auto field=std::uint64_t(vd->first)*block+158;
+                            Bytes actual(16);
+                            out.clear();out.seekg(static_cast<std::streamoff>(field));
+                            out.read(reinterpret_cast<char*>(actual.data()),16);
+                            need(bool(out) && std::equal(actual.begin(),actual.end(),old.begin()+158),
+                                 "RRIP descriptor root fields changed during UDF staging");
+                            out.clear();out.seekp(static_cast<std::streamoff>(field));
+                            write(out,Bytes(vd->second.begin()+158,vd->second.begin()+174));
+                        }
                         base=std::uint64_t(table_lba)+2u*table_blocks;
                     }
                     need(base-first==plan.iso_metadata_blocks,
@@ -6309,10 +6346,16 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
                     for(const auto& patch:roots) {
                         if(!patch.relocating())continue;
                         const auto& index=patch.view?supplementary:primary;
-                        const auto found=index.find(upper(patch.parent));
-                        need(found!=index.end() && found->second->directory &&
-                             found->second->lba==patch.new_lba &&
-                             found->second->size==patch.planned_size &&
+                        const Node* actual=nullptr;
+                        if(patch.parent.empty())
+                            actual=patch.view?checked.rr_bridge_joliet_root.get():checked.root.get();
+                        else {
+                            const auto found=index.find(upper(patch.parent));
+                            if(found!=index.end())actual=found->second;
+                        }
+                        need(actual && actual->directory &&
+                             actual->lba==patch.new_lba &&
+                             actual->size==patch.planned_size &&
                              checked.read(patch.at,patch.original.size())==patch.original,
                              "RRIP relocated directory mapping or obsolete extent differs");
                     }

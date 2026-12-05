@@ -4351,6 +4351,72 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
             for name in wide_names:
                 assert (grow_out/'GROW'/name).read_bytes()==first.read_bytes()
 
+            # A flat root may relocate independently in both optical
+            # views. Keep original root sectors, old tables and all
+            # descriptor bytes outside the explicitly authorized fields.
+            flat_root=bytearray(mkdir_root)
+            flat_free=set_free(flat_root,[(18,14),(48,120)])
+            bridge_image.write_bytes(flat_root)
+            flat_args=[]
+            for name in reversed(wide_names):
+                flat_args+=['add',name,first]
+            result=run(editor,bridge_image,'batchcancelstagedfixed',
+                       *flat_args,success=False)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert bridge_image.read_bytes()==flat_root
+            run(editor,bridge_image,'batch',*flat_args)
+            flat_grown=bridge_image.read_bytes()
+            assert len(flat_grown)==len(flat_root)
+            flat_expected={'SPARE.BIN':b'I'*B}
+            flat_expected.update({name:first.read_bytes() for name in wide_names})
+            assert read_image(bridge_image)==flat_expected
+            flat_metadata=0
+            for view,vd_lba,old_root in ((0,16,20),(1,18,341)):
+                if view and root_kind=='rr-only':continue
+                vd=flat_grown[vd_lba*B:(vd_lba+1)*B]
+                original_vd=flat_root[vd_lba*B:(vd_lba+1)*B]
+                assert vd[:132]==original_vd[:132]
+                assert vd[156:158]==original_vd[156:158]
+                assert vd[174:]==original_vd[174:]
+                lba=struct.unpack_from('<I',vd,158)[0]
+                size=struct.unpack_from('<I',vd,166)[0]
+                assert lba!=old_root and size>=2*B and size%B==0
+                assert struct.unpack_from('>I',vd,162)[0]==lba
+                assert struct.unpack_from('>I',vd,170)[0]==size
+                assert flat_grown[old_root*B:(old_root+1)*B]==flat_root[old_root*B:(old_root+1)*B]
+                at=lba*B
+                for offset in (at,at+flat_grown[at]):
+                    assert struct.unpack_from('<I',flat_grown,offset+2)[0]==lba
+                    assert struct.unpack_from('<I',flat_grown,offset+10)[0]==size
+                    assert struct.unpack_from('>I',flat_grown,offset+6)[0]==lba
+                    assert struct.unpack_from('>I',flat_grown,offset+14)[0]==size
+                # The root's SUSP SP and ER must survive verbatim.
+                old_at=old_root*B
+                assert flat_grown[at+34:at+flat_grown[at]]==flat_root[old_at+34:old_at+flat_root[old_at]]
+                assert struct.unpack_from('<I',vd,132)[0]==10
+                assert struct.unpack_from('>I',vd,136)[0]==10
+                for big,field in ((False,140),(True,148)):
+                    fmt='>' if big else '<'
+                    old_table=struct.unpack_from(fmt+'I',original_vd,field)[0]
+                    new_table=struct.unpack_from(fmt+'I',vd,field)[0]
+                    assert new_table!=old_table
+                    assert flat_grown[old_table*B:(old_table+1)*B]==flat_root[old_table*B:(old_table+1)*B]
+                    table=flat_grown[new_table*B:(new_table+1)*B]
+                    assert table[:2]==b'\x01\x00'
+                    assert struct.unpack_from(fmt+'IH',table,2)==(lba,1)
+                    assert table[8:]==bytes(B-8)
+                flat_metadata+=size//B+2
+            assert struct.unpack_from('<I',flat_grown,lvid+80)[0]==(
+                len(flat_free)-flat_metadata-2*len(wide_names))
+            assert flat_grown[560*B:562*B]==flat_root[560*B:562*B]
+            assert flat_grown[563*B:564*B]==flat_root[563*B:564*B]
+            assert flat_grown[575*B:]==flat_root[575*B:]
+            flat_out=root/f'rr-shared-flat-root-growth-{root_kind}-{table_allocator}'
+            run(inspector,bridge_image,'--extract',flat_out)
+            assert (flat_out/'rr-spare').read_bytes()==b'I'*B
+            for name in wide_names:
+                assert (flat_out/name).read_bytes()==first.read_bytes()
+
             # Long sibling identifiers require multi-sector path tables
             # in both views. The Joliet copies are larger and start at
             # their own independently reserved contiguous LBAs.
