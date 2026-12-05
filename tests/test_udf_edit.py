@@ -4487,6 +4487,122 @@ def test_sparable_identity_writer(editor,inspector,root,image,replacement):
                     assert (out/'NEW_DIR'/'EXTRA'/'FILE.BIN').read_bytes()==first.read_bytes()
                     assert (out/'ROOT_EXTRA').is_dir()
 
+            # Recursive shared RRIP deletion: remove a nonempty nested
+            # subtree, then its surviving parent, preserving every old
+            # unlinked optical directory, payload and path table sector.
+            delete_base=bytearray(mkdir_root)
+            set_free(delete_base,[(18,14),(48,150)])
+            bridge_image.write_bytes(delete_base)
+            run(editor,bridge_image,'batch',
+                'mkdir','TREE','mkdir','TREE/INNER','mkdir','TREE/INNER/DEEP',
+                'mkdir','TREE/KEEP_SUB','mkdir','KEEP',
+                'add','TREE/INNER/FILE.BIN',first,
+                'add','TREE/INNER/DEEP/OTHER.BIN',second,
+                'add','TREE/FILE.BIN',first,'add','KEEP/NEW.BIN',second)
+            recursive_expected={'TREE/':None,'TREE/INNER/':None,
+                'TREE/INNER/DEEP/':None,'TREE/KEEP_SUB/':None,'KEEP/':None,
+                'TREE/INNER/FILE.BIN':first.read_bytes(),
+                'TREE/INNER/DEEP/OTHER.BIN':second.read_bytes(),
+                'TREE/FILE.BIN':first.read_bytes(),
+                'KEEP/NEW.BIN':second.read_bytes(),'SPARE.BIN':b'I'*B}
+            assert read_image(bridge_image)==recursive_expected
+            for selection in ('TREE/INNER','TREE'):
+                delete_before=bridge_image.read_bytes()
+                # Do not permit create or replace in a recursive deletion
+                # transaction. Even a valid unrelated path must roll back.
+                run(editor,bridge_image,'batch','delete',selection,
+                    'add','KEEP/NO.BIN',first,success=False)
+                assert bridge_image.read_bytes()==delete_before
+                # The repeated explicit descendant selection is folded
+                # into the exact recursive set, never reclaimed twice.
+                args=['delete',selection,
+                      'delete',selection+'/FILE.BIN']
+                result=run(editor,bridge_image,'batchcancelstagedfixed',
+                           *args,success=False)
+                assert result.returncode==3,(result.stdout,result.stderr)
+                assert bridge_image.read_bytes()==delete_before
+                run(editor,bridge_image,'batch',*args)
+                delete_after=bridge_image.read_bytes()
+                assert len(delete_after)==len(delete_before)
+                recursive_expected={k:v for k,v in recursive_expected.items()
+                                    if not k.startswith(selection+'/')}
+                assert read_image(bridge_image)==recursive_expected
+                for view,vd_lba in ((0,16),(1,18)):
+                    if view and root_kind=='rr-only':continue
+                    fmt_name='utf-16-be' if view else 'ascii'
+                    def removal_table(raw,big_endian):
+                        fmt='>' if big_endian else '<'
+                        size=struct.unpack_from('<I',raw,vd_lba*B+132)[0]
+                        assert struct.unpack_from('>I',raw,vd_lba*B+136)[0]==size
+                        lba=struct.unpack_from(fmt+'I',raw,vd_lba*B+
+                                               (148 if big_endian else 140))[0]
+                        table=raw[lba*B:lba*B+size]
+                        entries=[]
+                        p=0
+                        while p<len(table):
+                            n=table[p]
+                            assert n and p+8+n+(n%2)<=len(table)
+                            loc,parent=struct.unpack_from(fmt+'IH',table,p+2)
+                            ident=table[p+8:p+8+n]
+                            if not entries:
+                                assert ident==b'\x00' and parent==1
+                                key=''
+                            else:
+                                assert 1<=parent<=len(entries)
+                                base=entries[parent-1][0]
+                                leaf=ident.decode(fmt_name)
+                                key=base+'/'+leaf if base else leaf
+                            entries.append((key,loc))
+                            p+=8+n+(n%2)
+                        return lba,size,entries
+                    old_table,old_size,old_entries=removal_table(delete_before,False)
+                    new_table,new_size,new_entries=removal_table(delete_after,False)
+                    expected_entries=[(k,lba) for k,lba in old_entries
+                        if k!=selection and not k.startswith(selection+'/')]
+                    assert new_entries==expected_entries
+                    assert new_size<old_size
+                    for big_endian in (False,True):
+                        old_table,old_size,entries=removal_table(delete_before,big_endian)
+                        new_table,new_size,actual=removal_table(delete_after,big_endian)
+                        assert entries==old_entries and actual==new_entries
+                        assert new_table!=old_table
+                        blocks=(old_size+B-1)//B
+                        assert delete_after[old_table*B:(old_table+blocks)*B]==delete_before[old_table*B:(old_table+blocks)*B]
+                    old_dirs=dict(old_entries)
+                    new_dirs=dict(new_entries)
+                    for key,lba in old_entries:
+                        if key in new_dirs:continue
+                        length=struct.unpack_from('<I',delete_before,lba*B+10)[0]
+                        # UDF releases its own descriptors and file
+                        # blocks, but original optical bytes remain.
+                        assert delete_after[lba*B:lba*B+length]==delete_before[lba*B:lba*B+length]
+                        for rec in directory_records(delete_before,lba)[2:]:
+                            if rec[25]&2:continue
+                            start=struct.unpack_from('<I',rec,2)[0]*B
+                            size=struct.unpack_from('<I',rec,10)[0]
+                            span=(size+B-1)//B*B
+                            assert delete_after[start:start+span]==delete_before[start:start+span]
+                    parent=selection.rpartition('/')[0]
+                    parent_lba=new_dirs[parent]
+                    parent_records=directory_records(delete_after,parent_lba)
+                    name=selection.rpartition('/')[2].encode(fmt_name)
+                    assert all(r[33:33+r[32]]!=name for r in parent_records[2:])
+                    if not view and parent=='TREE':
+                        assert px_count(parent_records[0])==3
+                        incoming=[r for r in directory_records(delete_after,new_dirs[''])[2:]
+                                  if r[33:33+r[32]]==b'TREE']
+                        assert len(incoming)==1 and px_count(incoming[0])==3
+                        kept=directory_records(delete_after,new_dirs['TREE/KEEP_SUB'])
+                        assert px_count(kept[1])==3
+                assert delete_after[560*B:562*B]==delete_before[560*B:562*B]
+                assert delete_after[563*B:564*B]==delete_before[563*B:564*B]
+                assert delete_after[575*B:]==delete_before[575*B:]
+                out=root/f'rr-delete-tree-{selection.replace("/","-")}-{root_kind}-{table_allocator}'
+                run(inspector,bridge_image,'--extract',out)
+                assert not (out/selection).exists()
+                assert (out/'KEEP'/'NEW.BIN').read_bytes()==second.read_bytes()
+                assert (out/'rr-spare').read_bytes()==b'I'*B
+
             # Newly authored directories can span multiple sectors.
             # Long names exercise both RRIP and literal Joliet packing.
             # Each record must stay within its own logical sector.

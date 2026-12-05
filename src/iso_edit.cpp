@@ -5456,6 +5456,478 @@ void edit_iso_sparable_bridge(const std::filesystem::path& path,Image& image,
             rr_visible.emplace(item.path,item.directory);
         std::map<std::string,const Item*> udf_named;
         for(const auto& item:udf.items())udf_named.emplace(upper(item.path),&item);
+        // Recursive shared RRIP deletion is intentionally delete-only.
+        // Verify each optical view independently before expanding a
+        // directory selection into exact UDF targets.
+        const bool rr_directory_removal=std::any_of(changes.begin(),changes.end(),
+            [&](const ArchiveChange& change) {
+                const auto found=udf_named.find(upper(edit_path(change.path)));
+                return change.remove && found!=udf_named.end() &&
+                       found->second->directory && conflicts(found->first);
+            });
+        if(rr_directory_removal) {
+            need(!image.rr_bridge_has_hardlinks &&
+                 (!image.joliet || image.rr_bridge_joliet_root) &&
+                 udf.items().size()<=4096 && udf_named.size()==udf.items().size() &&
+                 udf.items().size()==optical.size(),
+                 "RRIP recursive deletion requires a bounded mirrored namespace");
+            std::set<std::string> selected,deleted;
+            for(const auto& change:changes) {
+                edit_tick(progress);
+                const auto key=edit_path(change.path);
+                const auto found=udf_named.find(upper(key));
+                need(change.remove && found!=udf_named.end() &&
+                     found->second->path==key &&
+                     (!change.directory || found->second->directory) &&
+                     selected.insert(key).second,
+                     "RRIP recursive deletion requires distinct existing delete targets");
+                deleted.insert(key);
+                if(found->second->directory) {
+                    const auto prefix=upper(key)+"/";
+                    for(auto it=udf_named.lower_bound(prefix);
+                        it!=udf_named.end() && it->first.starts_with(prefix);++it) {
+                        need(it->second->path.starts_with(key+"/"),
+                             "RRIP recursive deletion has ambiguous descendant names");
+                        deleted.insert(it->second->path);
+                    }
+                }
+            }
+            const auto supplementary=image.joliet?
+                index_iso_tree(*image.rr_bridge_joliet_root):IsoNodeIndex{};
+            const unsigned views=image.joliet?2u:1u;
+            std::array<std::set<const Node*>,2> removed_nodes;
+            std::vector<std::set<std::string>> removed_names(rr_snapshots.size());
+            for(std::size_t i=0;i<rr_snapshots.size();++i) {
+                const auto& snapshot=rr_snapshots[i];
+                const auto& nodes=snapshot.primary?optical:supplementary;
+                std::set<std::string> seen;
+                std::set<const Node*> seen_nodes;
+                for(const auto& item:snapshot.view.items) {
+                    edit_tick(progress);
+                    if(synthetic_boot(item))continue;
+                    const Item* matched=nullptr;
+                    for(const auto& candidate:udf.items()) {
+                        if((item.directory && candidate.directory && item.path==candidate.path) ||
+                           (same_extent(item,candidate) &&
+                            parent_path(item.path)==parent_path(candidate.path))) {
+                            need(!matched,"RRIP deletion has ambiguous optical allocation");
+                            matched=&candidate;
+                        }
+                    }
+                    need(matched && seen.insert(matched->path).second &&
+                         (snapshot.view.format!="Rock Ridge" || item.path==matched->path),
+                         "RRIP deletion requires matching directory paths and file mappings");
+                    const bool remove=deleted.count(matched->path)!=0;
+                    if(remove)removed_names[i].insert(item.path);
+                    if(snapshot.ignore_rr) {
+                        const auto node=nodes.find(upper(item.path));
+                        need(node!=nodes.end() && seen_nodes.insert(node->second).second &&
+                             node->second->directory==item.directory &&
+                             (item.directory || iso_item_matches_sections(item,*node->second)),
+                             "RRIP deletion lacks a unique literal directory record");
+                        if(remove)removed_nodes[snapshot.primary?0:1].insert(node->second);
+                    }
+                }
+                need(seen.size()==udf.items().size() &&
+                     removed_names[i].size()==deleted.size() &&
+                     (!snapshot.ignore_rr || seen_nodes.size()==nodes.size()),
+                     "RRIP deletion has incomplete optical namespace coverage");
+            }
+            for(unsigned view=0;view<views;++view)
+                need(removed_nodes[view].size()==deleted.size(),
+                     "RRIP deletion has incomplete literal tree coverage");
+            // The UDF allocator independently verifies ownership. Also
+            // disallow a removed file that overlaps any optical directory,
+            // boot resource, auxiliary metadata or another file's sectors.
+            std::vector<std::pair<std::uint64_t,std::uint64_t>> payloads;
+            for(const auto& item:udf.items()) {
+                if(item.directory)continue;
+                need(item.extents.size()==1 && !item.extents.front().sparse &&
+                     item.size && item.size<=0xffffffffull &&
+                     item.extents.front().length==item.size,
+                     "RRIP recursive deletion requires single-record external files");
+                const auto at=item.extents.front().offset;
+                const auto span=(item.size+block-1)/block*block;
+                need(at>=257ull*block && at%block==0 && at<=image.size &&
+                     span<=image.size-at,"RRIP deletion payload outside optical volume");
+                payloads.emplace_back(at,span);
+                if(!deleted.count(item.path))continue;
+                const auto disjoint=[&](std::uint64_t start,std::uint64_t length) {
+                    need(!intersect(at,span,start,length),
+                         "RRIP deletion payload aliases protected optical metadata");
+                };
+                for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
+                                        &image.iso_auxiliary_regions,&image.hybrid_protected_regions,
+                                        &image.joliet_directory_regions})
+                    for(const auto& [start,length]:*ranges)disjoint(start,length);
+                each_extent(*image.root,disjoint);
+                for(const auto& [key,node]:optical) {
+                    (void)key;
+                    if(node->directory)each_extent(*node,disjoint);
+                }
+            }
+            std::sort(payloads.begin(),payloads.end());
+            for(std::size_t i=1;i<payloads.size();++i)
+                need(payloads[i-1].first+payloads[i-1].second<=payloads[i].first,
+                     "RRIP deletion has overlapping file allocations");
+            CoordinatedIsoUpdate plan;
+            plan.type1_fixed_shared_existing=true;
+            plan.type1_fixed_shared_add=true;
+            plan.type1_fragmented_payload=true;
+            plan.type1_fixed_partitioned=partitioned;
+            FixedIsoMetadataReservation reservation;
+            reservation.limit_lba=image.joliet?
+                std::min(image.primary_volume_blocks,image.supplementary_volume_blocks):
+                image.primary_volume_blocks;
+            plan.type1_fixed_metadata=&reservation;
+            changes.clear();
+            for(const auto& key:deleted) {
+                const auto* item=udf_named.at(upper(key));
+                changes.push_back({key,{},true,item->directory});
+                plan.shared_deletions.insert(key);
+            }
+            // Keep old directories and path tables intact; patch only
+            // surviving directories with removed children or new PX counts.
+            struct DeletePatch {
+                Bytes original;
+                std::vector<Bytes> records;
+                std::vector<std::size_t> offsets;
+                std::set<std::size_t> removed;
+            };
+            std::map<const Node*,DeletePatch> patches;
+            const auto be32=[](const Bytes& b,std::size_t at) {
+                return (std::uint32_t(b[at])<<24)|(std::uint32_t(b[at+1])<<16)|
+                       (std::uint32_t(b[at+2])<<8)|b[at+3];
+            };
+            const auto mapping_matches=[&](const Bytes& entry,const Node& node) {
+                return entry.size()>=34 && (entry[25]&2u) &&
+                       le(entry,2)==node.lba && be32(entry,6)==node.lba &&
+                       le(entry,10)==node.size && be32(entry,14)==node.size;
+            };
+            const auto get_patch=[&](const Node& node)->DeletePatch& {
+                const auto found=patches.find(&node);
+                if(found!=patches.end())return found->second;
+                need(node.directory && node.size && node.size%block==0 &&
+                     node.size<=16u*block,
+                     "RRIP deletion needs bounded sector-aligned surviving directories");
+                const auto at=std::uint64_t(node.lba)*block;
+                unsigned owners=0;
+                const auto owner=[&](const Node& other) {
+                    each_extent(other,[&](auto start,auto length) {
+                        if(!intersect(at,node.size,start,length))return;
+                        need(&other==&node && start==at && length==node.size,
+                             "RRIP deletion directory overlaps another optical extent");
+                        ++owners;
+                    });
+                };
+                owner(*image.root);
+                for(const auto& [key,other]:optical){(void)key;owner(*other);}
+                if(image.joliet) {
+                    owner(*image.rr_bridge_joliet_root);
+                    for(const auto& [key,other]:supplementary){(void)key;owner(*other);}
+                }
+                need(owners==1,"RRIP deletion directory ownership is ambiguous");
+                for(const auto* ranges:{&image.boot_regions,&image.udf_metadata_regions,
+                                        &image.iso_auxiliary_regions,&image.hybrid_protected_regions})
+                    for(const auto& [start,length]:*ranges)
+                        need(!intersect(at,node.size,start,length),
+                             "RRIP deletion directory overlaps protected metadata");
+                DeletePatch patch;
+                patch.original=image.read(at,static_cast<std::size_t>(node.size));
+                for(std::size_t sector=0;sector<patch.original.size();sector+=block) {
+                    edit_tick(progress);
+                    const auto end=sector+block;
+                    auto pos=sector;
+                    while(pos<end && patch.original[pos]) {
+                        const auto n=std::size_t(patch.original[pos]);
+                        need(n>=34 && n<=end-pos,
+                             "RRIP deletion has invalid directory record");
+                        patch.offsets.push_back(pos);
+                        patch.records.emplace_back(patch.original.begin()+static_cast<std::ptrdiff_t>(pos),
+                            patch.original.begin()+static_cast<std::ptrdiff_t>(pos+n));
+                        pos+=n;
+                    }
+                    need(std::all_of(patch.original.begin()+static_cast<std::ptrdiff_t>(pos),
+                                     patch.original.begin()+static_cast<std::ptrdiff_t>(end),
+                                     [](auto value){return value==0;}),
+                         "RRIP deletion directory has nonzero sector padding");
+                }
+                need(patch.records.size()==node.children.size()+2 &&
+                     directory_identifier(patch.records[0])==Bytes{0} &&
+                     directory_identifier(patch.records[1])==Bytes{1} &&
+                     mapping_matches(patch.records[0],node) &&
+                     mapping_matches(patch.records[1],node.parent?*node.parent:node),
+                     "RRIP deletion directory has inconsistent dot records");
+                for(std::size_t i=2;i<patch.records.size();++i)
+                    need(patch.records[i]==node.children[i-2]->record &&
+                         std::uint64_t(node.children[i-2]->record_at)==at+patch.offsets[i],
+                         "RRIP deletion directory does not match literal tree");
+                plan.metadata_writes.emplace_back(at,node.size);
+                return patches.emplace(&node,std::move(patch)).first->second;
+            };
+            const auto incoming=[&](const Node& node,DeletePatch& patch) {
+                need(node.parent && node.record_at>=std::uint64_t(node.parent->lba)*block,
+                     "RRIP deletion lacks incoming record location");
+                const auto at=node.record_at-std::uint64_t(node.parent->lba)*block;
+                const auto found=std::find(patch.offsets.begin()+2,patch.offsets.end(),at);
+                need(found!=patch.offsets.end(),"RRIP deletion lost incoming record");
+                const auto index=static_cast<std::size_t>(found-patch.offsets.begin());
+                need(node.record.size()==patch.records[index].size() &&
+                     std::equal(node.record.begin(),node.record.end(),
+                                patch.original.begin()+static_cast<std::ptrdiff_t>(at)),
+                     "RRIP deletion incoming record differs from original");
+                return index;
+            };
+            const auto update_px=[&](Bytes& r,std::uint32_t before,std::uint32_t after) {
+                bool seen=false;
+                const auto id=std::size_t(r[32]);
+                for(auto at=33+id+(id%2==0?1u:0u);at<r.size() && r[at];) {
+                    need(r.size()-at>=4,"RRIP deletion has truncated SUSP entry");
+                    const auto n=std::size_t(r[at+2]);
+                    need(n>=4 && n<=r.size()-at,"RRIP deletion has invalid SUSP entry");
+                    need(!(r[at]=='C' && r[at+1]=='E'),
+                         "RRIP deletion PX continuation requires a specialized writer");
+                    if(r[at]=='P' && r[at+1]=='X') {
+                        need(!seen && (n==36 || n==44) &&
+                             (le(r,at+4)&0170000u)==0040000u &&
+                             le(r,at+12)==before && be32(r,at+16)==before,
+                             "RRIP deletion PX link count differs from tree");
+                        both(r,at+12,after);seen=true;
+                    }
+                    if(r[at]=='S' && r[at+1]=='T')break;
+                    at+=n;
+                }
+            };
+            std::array<Bytes,2> little,big;
+            std::array<std::uint64_t,2> table_blocks{};
+            const auto table_data=[&](unsigned view,bool big_endian,bool exclude) {
+                struct Entry {const Node* node;std::uint32_t parent;};
+                const auto* root=view?image.rr_bridge_joliet_root.get():image.root.get();
+                std::vector<Entry> order{{root,1}};
+                for(std::size_t i=0;i<order.size();++i) {
+                    std::vector<const Node*> children;
+                    for(const auto& child:order[i].node->children)
+                        if(child->directory && (!exclude || !removed_nodes[view].count(child.get())))
+                            children.push_back(child.get());
+                    std::sort(children.begin(),children.end(),[](const Node* a,const Node* b) {
+                        return iso_identifier_less(a->identifier,b->identifier);
+                    });
+                    for(std::size_t k=1;k<children.size();++k)
+                        need(iso_identifier_less(children[k-1]->identifier,children[k]->identifier),
+                             "RRIP deletion has ambiguous directory identifiers");
+                    for(const auto* child:children)
+                        order.push_back({child,static_cast<std::uint32_t>(i+1)});
+                    need(order.size()<=65535,"RRIP deletion path table entry budget exceeded");
+                }
+                Bytes result;
+                for(const auto& entry:order) {
+                    const auto id=entry.node==root?Bytes{0}:entry.node->identifier;
+                    need(!id.empty() && id.size()<=255,"RRIP deletion has invalid path identifier");
+                    const auto at=result.size();
+                    const auto n=8+id.size()+id.size()%2;
+                    need(at<=32u*block && n<=32u*block-at,
+                         "RRIP deletion path table byte budget exceeded");
+                    result.resize(at+n,0);
+                    result[at]=static_cast<unsigned char>(id.size());
+                    put(result,at+2,entry.node->lba,4,big_endian);
+                    put(result,at+6,entry.parent,2,big_endian);
+                    std::copy(id.begin(),id.end(),result.begin()+static_cast<std::ptrdiff_t>(at+8));
+                }
+                return result;
+            };
+            auto expected_descriptors=image.descriptors;
+            for(unsigned view=0;view<views;++view) {
+                const auto& removed=removed_nodes[view];
+                std::map<const Node*,std::size_t> lost_subdirs;
+                for(const auto* node:removed) {
+                    edit_tick(progress);
+                    need(node->parent,"RRIP deletion cannot remove the optical root");
+                    if(removed.count(node->parent))continue;
+                    auto& patch=get_patch(*node->parent);
+                    need(patch.removed.insert(incoming(*node,patch)).second,
+                         "RRIP deletion selected duplicate directory record");
+                    if(!view && node->directory)++lost_subdirs[node->parent];
+                }
+                for(const auto& [parent,lost]:lost_subdirs) {
+                    const auto count=rr_subdirs(*parent);
+                    need(lost<=count && count<=65533,"RRIP deletion link count is invalid");
+                    const auto before=static_cast<std::uint32_t>(2+count);
+                    const auto after=static_cast<std::uint32_t>(before-lost);
+                    auto& patch=get_patch(*parent);
+                    update_px(patch.records[0],before,after);
+                    if(!parent->parent)update_px(patch.records[1],before,after);
+                    else {
+                        auto& up=get_patch(*parent->parent);
+                        update_px(up.records[incoming(*parent,up)],before,after);
+                    }
+                    for(const auto& child:parent->children)
+                        if(child->directory && !removed.count(child.get()))
+                            update_px(get_patch(*child).records[1],before,after);
+                }
+                const auto vd=std::find_if(expected_descriptors.begin(),expected_descriptors.end(),
+                    [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
+                need(vd!=expected_descriptors.end(),"RRIP deletion lacks volume descriptor");
+                const auto& v=vd->second;
+                const auto original_le=table_data(view,false,false);
+                const auto original_be=table_data(view,true,false);
+                need(le(v,132)==original_le.size() && be32(v,136)==original_be.size(),
+                     "RRIP deletion original path table size differs from tree");
+                for(const auto offset:{140u,144u,148u,152u}) {
+                    const bool big_endian=offset>=148;
+                    const auto lba=big_endian?be32(v,offset):le(v,offset);
+                    need(lba || offset==144u || offset==152u,
+                         "RRIP deletion lacks mandatory path table");
+                    if(lba) {
+                        const auto& original=big_endian?original_be:original_le;
+                        need(lba<le(v,80) && original.size()<=std::uint64_t(le(v,80)-lba)*block &&
+                             image.read(std::uint64_t(lba)*block,original.size())==original,
+                             "RRIP deletion original path table differs from tree");
+                    }
+                }
+                little[view]=table_data(view,false,true);
+                big[view]=table_data(view,true,true);
+                need(little[view].size()==big[view].size(),
+                     "RRIP deletion new path table size mismatch");
+                table_blocks[view]=(little[view].size()+block-1)/block;
+                plan.iso_metadata_blocks+=2*table_blocks[view];
+                plan.metadata_writes.emplace_back(std::uint64_t(vd->first)*block+132,24);
+            }
+            std::map<std::uint64_t,Bytes> expected_sectors;
+            for(const auto& [node,patch]:patches) {
+                Bytes data(patch.original.size(),0);
+                std::size_t pos=0,sector=0;
+                for(std::size_t i=0;i<patch.records.size();++i) {
+                    const auto start=patch.offsets[i]/block*block;
+                    if(i==0 || start!=sector){sector=start;pos=start;}
+                    if(patch.removed.count(i))continue;
+                    const auto& rec=patch.records[i];
+                    need(pos<=sector+block && rec.size()<=sector+block-pos,
+                         "RRIP deletion record exceeds original sector");
+                    std::copy(rec.begin(),rec.end(),data.begin()+static_cast<std::ptrdiff_t>(pos));
+                    pos+=rec.size();
+                }
+                need(expected_sectors.emplace(std::uint64_t(node->lba)*block,std::move(data)).second,
+                     "RRIP deletion has repeated directory write");
+            }
+            std::sort(plan.metadata_writes.begin(),plan.metadata_writes.end());
+            std::uint64_t end=0;
+            for(const auto& [at,length]:plan.metadata_writes) {
+                need(at>=end && at<=image.size && length<=image.size-at,
+                     "RRIP deletion metadata writes overlap");
+                end=at+length;
+            }
+            OpticalEditGuard guard(image.size);
+            for(const auto& [at,length]:immutable)guard.protect(at,length);
+            const EditStageValidator validate=[&](const std::filesystem::path& staged) {
+                protect_iso_udf_stage(path,staged,image,progress);
+                guard.verify(path,staged,progress);
+                const Disc final_udf(staged);
+                need(final_udf.format()=="UDF" && final_udf.udf_has_sparable_partition() &&
+                     final_udf.items().size()+deleted.size()==udf.items().size(),
+                     "RRIP deletion staged UDF namespace differs");
+                for(const auto& item:final_udf.items())
+                    need(!deleted.count(item.path) && udf_named.count(upper(item.path)) &&
+                         udf_named.at(upper(item.path))->path==item.path,
+                         "RRIP deletion staged UDF contains unexpected path");
+                const auto first=reservation.first_lba;
+                need(first>=257 && first<=reservation.limit_lba &&
+                     plan.iso_metadata_blocks<=reservation.limit_lba-first,
+                     "RRIP deletion path reservation exceeds optical volume");
+                for(const auto& [at,length]:immutable)
+                    need(!intersect(first*block,plan.iso_metadata_blocks*block,at,length),
+                         "RRIP deletion reservation overlaps protected data");
+                std::fstream out(staged,std::ios::binary|std::ios::in|std::ios::out);
+                need(bool(out),"cannot open staged RRIP deletion");
+                auto replace=[&](std::uint64_t at,const Bytes& old,const Bytes& data) {
+                    edit_tick(progress);
+                    need(old.size()==data.size(),"RRIP deletion write length mismatch");
+                    Bytes actual(old.size());
+                    out.clear();out.seekg(static_cast<std::streamoff>(at));
+                    out.read(reinterpret_cast<char*>(actual.data()),static_cast<std::streamsize>(actual.size()));
+                    need(bool(out) && actual==old,"RRIP deletion original bytes changed");
+                    out.clear();out.seekp(static_cast<std::streamoff>(at));write(out,data);
+                };
+                for(const auto& [node,patch]:patches) {
+                    const auto at=std::uint64_t(node->lba)*block;
+                    replace(at,patch.original,expected_sectors.at(at));
+                }
+                auto next=first;
+                for(unsigned view=0;view<views;++view) {
+                    const auto size=static_cast<std::uint32_t>(little[view].size());
+                    const auto lba=static_cast<std::uint32_t>(next);
+                    const auto big_lba=static_cast<std::uint32_t>(next+table_blocks[view]);
+                    for(unsigned order=0;order<2;++order) {
+                        auto data=order?big[view]:little[view];
+                        data.resize(static_cast<std::size_t>(table_blocks[view]*block),0);
+                        const auto at=std::uint64_t(order?big_lba:lba)*block;
+                        replace(at,Bytes(data.size(),0),data);
+                        need(expected_sectors.emplace(at,std::move(data)).second,
+                             "RRIP deletion repeated path table write");
+                    }
+                    auto vd=std::find_if(expected_descriptors.begin(),expected_descriptors.end(),
+                        [&](const auto& d){return (d.second[0]==2?1u:0u)==view;});
+                    const auto old=vd->second;
+                    both(vd->second,132,size);
+                    put(vd->second,140,lba);put(vd->second,144,0);
+                    put(vd->second,148,big_lba,4,true);put(vd->second,152,0);
+                    replace(std::uint64_t(vd->first)*block+132,
+                            Bytes(old.begin()+132,old.begin()+156),
+                            Bytes(vd->second.begin()+132,vd->second.begin()+156));
+                    next+=2*table_blocks[view];
+                }
+                need(next-first==plan.iso_metadata_blocks,
+                     "RRIP deletion path reservation mismatch");
+                out.flush();need(bool(out),"cannot flush staged RRIP deletion");out.close();
+                Image checked(staged,true);
+                need(checked.udf_bridge && checked.iso_system_use && checked.rr_bridge_preservable &&
+                     checked.boot_regions_bounded && checked.descriptors==expected_descriptors &&
+                     checked.boot_regions==image.boot_regions && checked.boot_entries==image.boot_entries &&
+                     checked.boot_lbas==image.boot_lbas &&
+                     checked.boot_descriptor_lbas==image.boot_descriptor_lbas,
+                     "RRIP deletion changed optical envelope");
+                verify_fixed_partition_envelope(path,staged,image,checked,progress);
+                for(const auto& [at,data]:expected_sectors)
+                    need(checked.read(at,data.size())==data,
+                         "RRIP deletion staged bytes differ from plan");
+                OpticalEditGuard final_guard(image.size);
+                for(const auto& [at,length]:immutable) {
+                    auto pos=at;
+                    const auto limit=at+length;
+                    for(const auto& [field,bytes]:plan.metadata_writes) {
+                        if(field+bytes<=pos)continue;
+                        if(field>=limit)break;
+                        if(field>pos)final_guard.protect(pos,field-pos);
+                        pos=std::max(pos,field+bytes);
+                        if(pos>=limit)break;
+                    }
+                    if(pos<limit)final_guard.protect(pos,limit-pos);
+                }
+                final_guard.verify(path,staged,progress);
+                for(std::size_t i=0;i<rr_snapshots.size();++i) {
+                    const auto& snapshot=rr_snapshots[i];
+                    const auto actual=inspect_iso_namespace(staged,snapshot.primary,snapshot.ignore_rr);
+                    std::vector<const Item*> survivors;
+                    for(const auto& item:snapshot.view.items)
+                        if(!removed_names[i].count(item.path))survivors.push_back(&item);
+                    need(actual.format==snapshot.view.format && actual.items.size()==survivors.size() &&
+                         std::equal(actual.items.begin(),actual.items.end(),survivors.begin(),
+                            [](const Item& a,const Item* b) {
+                                return a.path==b->path && a.directory==b->directory &&
+                                    a.size==b->size && a.attributes==b->attributes &&
+                                    a.dos_time==b->dos_time && a.inline_data==b->inline_data &&
+                                    a.extents.size()==b->extents.size() &&
+                                    std::equal(a.extents.begin(),a.extents.end(),b->extents.begin(),
+                                        [](const Extent& x,const Extent& y) {
+                                            return x.offset==y.offset && x.length==y.length &&
+                                                   x.sparse==y.sparse;
+                                        });
+                            }),"RRIP deletion changed an unrelated optical item");
+                }
+            };
+            image.file.close();
+            edit_udf(path,changes,progress,true,validate,immutable,&plan,partitioned);
+            return;
+        }
         // Explicit mkdir entries can establish parents for other
         // additions, regardless of their order in the incoming batch.
         std::set<std::string> planned_directories;
