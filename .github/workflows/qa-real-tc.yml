@@ -73,7 +73,7 @@ jobs:
       - name: Install UI automation helpers for QA only
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 Pillow==11.3.0
           if ($LASTEXITCODE -ne 0) { throw 'QA dependency install failed' }
           python -m py_compile qa/real_tc_host.py
           if ($LASTEXITCODE -ne 0) { throw 'QA script syntax failed' }
