@@ -60,17 +60,47 @@ def all_text(w):
     return " | ".join(filter(None, map(text_of, controls(w))))
 
 
+def is_button(c):
+    return ("button" in c.class_name().lower() or
+            c.friendly_class_name().lower() == "button")
+
+
 def button(w, labels):
     labels = {x.lower() for x in labels}
     for c in controls(w):
         if text_of(c).replace("&", "").strip().lower() in labels:
-            if c.is_enabled() and c.is_visible() and (
-                "button" in c.class_name().lower() or
-                c.friendly_class_name().lower() == "button"
-            ):
+            if c.is_enabled() and c.is_visible() and is_button(c):
                 c.click()
                 return True
     return False
+
+
+def accept_evaluation_prompt(w):
+    """Click only the number visibly requested by the normal trial dialog."""
+    if w.class_name().upper() != "TNASTYNAGSCREEN":
+        return False
+    visible = [c for c in controls(w) if c.is_visible()]
+    # TC 11.58 can expose the requested number as a numeric label, with
+    # the three choices as &1/&2/&3 buttons (no explanatory text in Win32).
+    numbers = {text_of(c) for c in visible
+               if not is_button(c) and text_of(c) in {"1", "2", "3"}}
+    if len(numbers) != 1:
+        try:
+            uia = UIA.window(handle=w.handle).wrapper_object()
+            numbers = {text_of(c) for c in controls(uia)
+                       if c.is_visible() and not is_button(c)
+                       and text_of(c) in {"1", "2", "3"}}
+        except Exception:
+            pass
+    if len(numbers) != 1:
+        raise RuntimeError("Cannot uniquely read normal evaluation prompt: " +
+                           all_text(w))
+    number = next(iter(numbers))
+    if not button(w, {number}):
+        raise RuntimeError("Requested evaluation button unavailable")
+    print("Normal evaluation prompt accepted, displayed choice:", number,
+          flush=True)
+    return True
 
 
 def send(hwnd, message, wp=0, lp=0):
@@ -150,24 +180,12 @@ class Host:
             for w in windows:
                 if w is main:
                     continue
-                # Complete the normal evaluation startup dialog exactly as
-                # prompted. Do not modify the executable, license or trial.
-                prompt = all_text(w)
-                if "button" not in prompt.lower():
-                    try:
-                        prompt += " | " + all_text(
-                            UIA.window(handle=w.handle).wrapper_object())
-                    except Exception:
-                        pass
-                m = re.search(r"press\s+button\s*(?:nr\.?|no\.?)?\s*([123])",
-                              prompt, re.I)
-                if m:
-                    if not button(w, {m[1]}):
-                        raise RuntimeError("Trial prompt button unavailable")
-                    print("Normal evaluation prompt accepted", flush=True)
+                # Handle the official shareware startup normally, without
+                # modifying binaries, trial state or registration data.
+                if accept_evaluation_prompt(w):
                     return False
                 if main and w.handle != main.handle and w.is_enabled():
-                    raise RuntimeError("Unexpected startup dialog: " + prompt)
+                    raise RuntimeError("Unexpected startup dialog: " + all_text(w))
             if main and main.is_enabled():
                 self.main = main
                 return True
