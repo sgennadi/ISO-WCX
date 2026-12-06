@@ -1304,7 +1304,20 @@ Bytes directory_data(Node& n,unsigned view) {
 }
 void write(std::fstream& out,const Bytes& b){out.write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size()));if(!out)throw std::runtime_error("ISO output write failed");}
 void copy_bytes(std::istream& in,std::fstream& out,std::uint64_t size,const EditProgress& progress) {
-    Bytes b(1024*1024);while(size){edit_tick(progress);auto count=std::min<std::uint64_t>(size,b.size());in.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(count));need(bool(in),"source shortened during ISO edit");out.write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(count));if(!out)throw std::runtime_error("ISO output write failed");size-=count;}
+    // Keep tiny payload allocations tiny, but amortize stream and progress
+    // overhead when staging multi-gigabyte images on non-cloning volumes.
+    constexpr std::uint64_t max_buffer=4u*1024u*1024u;
+    Bytes b(static_cast<std::size_t>(std::min(size,max_buffer)));
+    while(size) {
+        edit_tick(progress);
+        const auto count=static_cast<std::streamsize>(
+            std::min<std::uint64_t>(size,b.size()));
+        in.read(reinterpret_cast<char*>(b.data()),count);
+        need(in.gcount()==count && bool(in),"source shortened during ISO edit");
+        out.write(reinterpret_cast<const char*>(b.data()),count);
+        if(!out)throw std::runtime_error("ISO output write failed");
+        size-=static_cast<std::uint64_t>(count);
+    }
 }
 
 // Prepare a private transaction stage with the exact original image bytes.
@@ -8457,7 +8470,9 @@ static void verify_iso_rebuild(
             std::ifstream output(staged,std::ios::binary);
             need(bool(input) && bool(output),
                  "cannot open ISO file for independent F5 verification");
-            std::vector<char> source_chunk(64u*1024u),stage_chunk(64u*1024u);
+            const auto verify_buffer=static_cast<std::size_t>(
+                std::max<std::uint64_t>(1,std::min<std::uint64_t>(expected,4u*1024u*1024u)));
+            std::vector<char> source_chunk(verify_buffer),stage_chunk(verify_buffer);
             std::uint64_t checked=0;
             for(const auto& section:entry->sections) {
                 const auto at=std::uint64_t(section.lba)*block;
