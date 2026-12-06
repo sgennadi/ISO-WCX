@@ -12,6 +12,7 @@
 #include <msxml6.h>
 #include <aclapi.h>
 #include <vector>
+#include <memory>
 #include <map>
 #include <mutex>
 #include <set>
@@ -899,11 +900,12 @@ enum wimlib_progress_status direct_progress(enum wimlib_progress_msg message,
     return cb.cancelled.load()?WIMLIB_PROGRESS_STATUS_ABORT:WIMLIB_PROGRESS_STATUS_CONTINUE;
 }
 bool try_direct_wim(const std::filesystem::path& original,EditTransaction& tx,
-        unsigned index,const ArchiveChange& change,unsigned images,unsigned boot,
+        unsigned index,const std::vector<ArchiveChange>& changes,unsigned images,unsigned boot,
         Callback& cb) {
-    // Deliberately narrow first RC: one ordinary file, existing directory
-    // ancestors, no index deletion, no directory creation or recursive edits.
-    if(change.directory)return false;
+    // Bounded batch of ordinary files in one index. Every target and its
+    // existing ancestors must pass preflight BEFORE any staged write.
+    // Directory creation, recursive edits and index changes stay native.
+    if(changes.empty() || changes.size()>256)return false;
     static std::mutex global;
     std::unique_lock lock(global,std::try_to_lock);
     if(!lock.owns_lock())return false;
@@ -913,24 +915,34 @@ bool try_direct_wim(const std::filesystem::path& original,EditTransaction& tx,
     if(!dll_guard.pinned_dll())return false;
     DirectApi a(dll);
     if(!a.ready)return false;
-    const auto source=change.remove?std::filesystem::path{}:
-        std::filesystem::absolute(change.source);
-    DirectFile source_guard(source);
-    if(!change.remove) {
-        if(!source_guard.ordinary())return false;
-        // A source with named streams or reparse ancestors uses the
-        // established native capture path rather than this narrow preview.
-        no_reparse(source.root_path(),source.relative_path());
-        WIN32_FIND_STREAM_DATA stream{};
-        const HANDLE find=FindFirstStreamW(source.c_str(),FindStreamInfoStandard,&stream,0);
-        if(find==INVALID_HANDLE_VALUE)return false;
-        const bool only_default=std::wstring_view(stream.cStreamName)==L"::$DATA";
-        const BOOL more=FindNextStreamW(find,&stream);
-        const DWORD error=GetLastError();FindClose(find);
-        if(!only_default||more||error!=ERROR_HANDLE_EOF)return false;
+    std::vector<std::unique_ptr<DirectFile>> source_guards;
+    std::vector<std::wstring> locals,targets;
+    source_guards.reserve(changes.size());
+    locals.reserve(changes.size());
+    targets.reserve(changes.size());
+    for(const auto& change:changes) {
+        cb.tick();
+        if(change.directory)return false;
+        const auto source=change.remove?std::filesystem::path{}:
+            std::filesystem::absolute(change.source);
+        if(!change.remove) {
+            auto guard=std::make_unique<DirectFile>(source);
+            if(!guard->ordinary())return false;
+            no_reparse(source.root_path(),source.relative_path());
+            WIN32_FIND_STREAM_DATA stream{};
+            const HANDLE find=FindFirstStreamW(source.c_str(),FindStreamInfoStandard,&stream,0);
+            if(find==INVALID_HANDLE_VALUE)return false;
+            const bool only_default=std::wstring_view(stream.cStreamName)==L"::$DATA";
+            const BOOL more=FindNextStreamW(find,&stream);
+            const DWORD error=GetLastError();FindClose(find);
+            if(!only_default||more||error!=ERROR_HANDLE_EOF)return false;
+            source_guards.push_back(std::move(guard));
+        }
+        auto target=L"\\"+relative_path(change.path).wstring();
+        std::replace(target.begin(),target.end(),L'/',L'\\');
+        targets.push_back(std::move(target));
+        locals.push_back(source.wstring());
     }
-    auto target=L"\\"+relative_path(change.path).wstring();
-    std::replace(target.begin(),target.end(),L'/',L'\\');
     struct wimlib_wim_info before{};
     {
         DirectWim w(a,original,WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT);
@@ -939,7 +951,10 @@ bool try_direct_wim(const std::filesystem::path& original,EditTransaction& tx,
            before.total_parts!=1||before.pipable||before.metadata_only||
            before.resource_only||before.is_marked_readonly||before.write_in_progress)
             return false;
-        if(!direct_target(w,static_cast<int>(index),target,change.remove))return false;
+        for(std::size_t i=0;i<changes.size();++i) {
+            cb.tick();
+            if(!direct_target(w,static_cast<int>(index),targets[i],changes[i].remove))return false;
+        }
     }
     tx.assert_source_unchanged();
     // After this point all errors/cancellation roll back; NEVER retry with
@@ -955,20 +970,22 @@ bool try_direct_wim(const std::filesystem::path& original,EditTransaction& tx,
     {
         DirectWim w(a,tx.output,WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT|WIMLIB_OPEN_FLAG_WRITE_ACCESS);
         a.progress(w.p,&direct_progress,&cb);
-        struct wimlib_update_command cmd{};
-        auto local=source.wstring();
-        if(change.remove) {
-            cmd.op=WIMLIB_UPDATE_OP_DELETE;
-            cmd.delete_.wim_path=target.data();
-        }else {
-            cmd.op=WIMLIB_UPDATE_OP_ADD;
-            cmd.add.fs_source_path=local.data();
-            cmd.add.wim_target_path=target.data();
-            cmd.add.add_flags=WIMLIB_ADD_FLAG_STRICT_ACLS|
-                WIMLIB_ADD_FLAG_NORPFIX|WIMLIB_ADD_FLAG_NO_UNSUPPORTED_EXCLUDE;
+        std::vector<struct wimlib_update_command> commands(changes.size());
+        for(std::size_t i=0;i<changes.size();++i) {
+            auto& cmd=commands[i];
+            if(changes[i].remove) {
+                cmd.op=WIMLIB_UPDATE_OP_DELETE;
+                cmd.delete_.wim_path=targets[i].data();
+            }else {
+                cmd.op=WIMLIB_UPDATE_OP_ADD;
+                cmd.add.fs_source_path=locals[i].data();
+                cmd.add.wim_target_path=targets[i].data();
+                cmd.add.add_flags=WIMLIB_ADD_FLAG_STRICT_ACLS|
+                    WIMLIB_ADD_FLAG_NORPFIX|WIMLIB_ADD_FLAG_NO_UNSUPPORTED_EXCLUDE;
+            }
         }
         cb.begin_stage(L"Fast WIM: update metadata",56,5);
-        direct_check(a.update(w.p,static_cast<int>(index),&cmd,1,
+        direct_check(a.update(w.p,static_cast<int>(index),commands.data(),commands.size(),
                      WIMLIB_UPDATE_FLAG_SEND_PROGRESS),"direct WIM update");
         cb.tick();
         cb.begin_stage(L"Fast WIM: append resources",61,21);
@@ -1139,9 +1156,9 @@ void edit_wim(const std::filesystem::path& path,const std::vector<ArchiveChange>
     report(L"Open WIM indexes",5);
     bool direct=false;
 #ifdef ISO_WCX_EXPERIMENTAL_WIMLIB
-    if(deleted.empty() && edits.size()==1 && edits.begin()->second.size()==1)
+    if(deleted.empty() && edits.size()==1)
         direct=try_direct_wim(path,tx,edits.begin()->first,
-                              edits.begin()->second.front(),images,boot,callback);
+                              edits.begin()->second,images,boot,callback);
 #endif
     if(!direct) {
         Handle source(create(path.c_str(),GENERIC_READ,OPEN_EXISTING,2,0,nullptr),close);
