@@ -36,8 +36,7 @@ class LargeHost(Host):
             title = text_of(w).casefold()
             cls = w.class_name().upper()
             if (self.archive.suffix.lower() == ".wim" and
-                    title.startswith("iso-wcx v0.21.3") and
-                    title.endswith(" | opening wim") and
+                    title == f"ISO-WCX v{os.environ['TC_QA_VERSION']} | Opening WIM".casefold() and
                     (cls == "#32770" or cls.startswith("ISO_WCX_WIMPROGRESS_"))):
                 if not self.seen_open:
                     self.seen_open = True
@@ -63,6 +62,7 @@ class LargeHost(Host):
             return next((e for e in self.events()
                          if e.get("event") == "complete" and
                          e.get("action") == "open" and
+                         e.get("format") == "wim" and
                          e.get("code") == 0 and
                          e.get("build") == os.environ["TC_QA_VERSION"]), None)
         event = long_wait("real host WCX OpenArchive dispatch", opened, 240)
@@ -116,7 +116,8 @@ def wim_case(exe, base, plugin):
         h.act(command, operation, dialog, name)
         fresh = h.events()[prior:]
         complete = [e for e in fresh if e.get("event")=="complete" and
-                    e.get("action")==operation and e.get("code")==0]
+                    e.get("action")==operation and e.get("code")==0 and
+                    e.get("format")=="wim" and e.get("build")==os.environ["TC_QA_VERSION"]]
         assert len(complete)==1, "ambiguous completion"
         stages={e.get("stage") for e in fresh if e.get("event")=="stage" and
                 e.get("op_id")==complete[0]["op_id"]}
@@ -178,6 +179,8 @@ def wim_case(exe, base, plugin):
 
 if __name__ == "__main__":
     exe, root, plugin = (Path(p).resolve() for p in sys.argv[1:4])
+    if not os.environ.get("TC_QA_VERSION", "").startswith("0.21.3 RC1 B"):
+        raise SystemExit("BLOCKED: exact RC build identity required")
     root.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(root).free < 40*GIB:
         raise SystemExit("BLOCKED: at least 40 GiB free workspace required")
