@@ -142,7 +142,9 @@ class Host:
         ini = root / "wincmd.ini"
         ini.write_text(
             "[Configuration]\nUseIniInProgramDir=7\nLanguageIni=\n"
-            "FirstTime=0\nSavepanels=0\nSavepath=0\n"
+            # Documented TC first-packing hint, unrelated to WCX registration.
+            "FirstTime=0\nFirstTimeZIP=0\nFirstTimeUnpack=0\n"
+            "Savepanels=0\nSavepath=0\n"
             "[PackerPlugins]\n"
             f"iso=159,{plugin / 'ISO-WCX.wcx'}\n"
             f"wim=159,{plugin / 'ISO-WCX.wcx'}\n",
