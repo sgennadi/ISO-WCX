@@ -58,7 +58,7 @@ def main(exe,dll,root,*,wcx=False):
     shutil.rmtree(one)
     shutil.rmtree(two)
     payload=root/"payload.txt"
-    def verify(expected_payload):
+    def verify(expected_payload, expected_second=None):
         with tempfile.TemporaryDirectory(dir=root) as d:
             for idx in (1,2):
                 dest=Path(d)/str(idx)
@@ -72,6 +72,11 @@ def main(exe,dll,root,*,wcx=False):
                     assert not edit.exists()
                 else:
                     assert edit.read_bytes()==expected_payload
+                second=dest/"EDIT2.TXT"
+                if idx==1 or expected_second is None:
+                    assert not second.exists()
+                else:
+                    assert second.read_bytes()==expected_second
                 if idx==2:
                     assert (dest/"BIG.BIN").stat().st_size==SIZE
                     assert digest(dest/"BIG.BIN")==expected
@@ -104,6 +109,20 @@ def main(exe,dll,root,*,wcx=False):
         assert not list(root.glob(".iso-wcx-edit-*")),"stage left behind"
         print("PASS independent",action,flush=True)
     if wcx:
+        for action,first,second in (
+            ("batch-add",b"batch-first",b"batch-second"),
+            ("batch-replace",b"replace-first",b"replace-second"),
+            ("batch-delete",None,None),
+        ):
+            if first is not None:
+                payload.write_bytes(first)
+                (root/"payload2.txt").write_bytes(second)
+            started=time.monotonic()
+            subprocess.run([str(exe),str(root),str(dll),action],check=True,timeout=1200)
+            print("MEASURE",action,round(time.monotonic()-started,3),flush=True)
+            verify(first,second)
+            assert not list(root.glob(".iso-wcx-edit-*"))
+            print("PASS independent",action,flush=True)
         # Test fallback in a separate tiny fixture. Do not expose the real
         # library to modifications: temporarily rename the private QA copy.
         small=root/"fallback"
