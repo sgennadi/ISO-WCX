@@ -1,6 +1,7 @@
 """Exercise transactional ISO writes, independent readback and refused layouts."""
 import ctypes
 import ctypes.util
+import os
 import pathlib
 import struct
 import subprocess
@@ -214,6 +215,43 @@ def main(binary, reader=None):
             r=subprocess.run(args,capture_output=True,text=True)
             assert (r.returncode==0)==ok,(r.stdout,r.stderr,op,name)
             if not ok:assert image.read_bytes()==before,'original changed on failure'
+        # Same-length plain ISO9660/Joliet patch must not grow the
+        # archive or rewrite any directory, descriptor or padding byte.
+        for joliet in (False,True):
+            original=fixture(joliet=joliet)
+            image.write_bytes(original)
+            source.write_bytes(b'RENEW')
+            target='café.txt' if joliet else 'HELLO.TXT'
+            run('add',target)
+            expected=bytearray(original)
+            expected[21*B:21*B+5]=b'RENEW'
+            assert image.read_bytes()==expected,'same-size patch rewrote metadata'
+            assert read_image(image)['HELLO.TXT']==b'RENEW'
+            if joliet:
+                assert read_image(image,True)[target]==b'RENEW'
+            # Cancel only once the same-length staged archive actually
+            # differs from the original. Rollback must preserve all bytes.
+            source.write_bytes(b'ABORT')
+            result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                                   'add',target,str(source)],
+                                  capture_output=True,text=True,timeout=90)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert image.read_bytes()==expected
+            assert not list(root.glob('.iso-wcx-edit-*'))
+            # Explicit rebuild mode gives the same visible content and
+            # remains available for conservative fallback.
+            image.write_bytes(original)
+            env=os.environ.copy()
+            env['ISO_WCX_ISO_FORCE_REBUILD']='1'
+            source.write_bytes(b'RENEW')
+            result=subprocess.run([binary,str(image),'add',target,str(source)],
+                                  env=env,capture_output=True,text=True,timeout=90)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert len(image.read_bytes())>len(original)
+            assert read_image(image)['HELLO.TXT']==b'RENEW'
+            if joliet:
+                assert read_image(image,True)[target]==b'RENEW'
+        source.write_bytes(b'new content'*1000)
         # Native multi-change API must reject duplicate/case-colliding
         # operations and a delete+create under the deleted parent BEFORE
         # allocating a workspace. A multi-file F5 must preserve every byte.
