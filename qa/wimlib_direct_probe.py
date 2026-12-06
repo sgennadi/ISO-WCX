@@ -1,0 +1,109 @@
+"""Independent DISM validation and elapsed time for the direct DLL probe."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+GIB=1024**3
+MIB=1024**2
+SIZE=5*GIB+65536
+
+def digest(path):
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        while block:=f.read(4*MIB):
+            h.update(block)
+    return h.hexdigest()
+
+def dism(*args):
+    subprocess.run(["dism.exe","/English",*map(str,args)],check=True,timeout=900)
+
+def main(exe,dll,root):
+    root.mkdir(parents=True,exist_ok=False)
+    assert shutil.disk_usage(root).free>=40*GIB
+    one,two=(root/"one",root/"two")
+    for p in (one,two):
+        p.mkdir()
+    (one/"HELLO.TXT").write_bytes(b"index1 untouched")
+    (two/"HELLO.TXT").write_bytes(b"index2 untouched")
+    big=two/"BIG.BIN"
+    block=bytes(4*MIB)
+    with big.open("wb") as f:
+        for offset in range(0,SIZE,len(block)):
+            marker=f"QA:{offset:016X}".encode()
+            f.write((marker+block[len(marker):])[:min(len(block),SIZE-offset)])
+    expected=digest(big)
+    many=two/"MANY"
+    many.mkdir()
+    for n in range(12000):
+        (many/f"{n:05}.txt").write_bytes(f"{n:08}".encode())
+    (two/"ADS.TXT").write_bytes(b"main")
+    (two/"ADS.TXT:qa").write_bytes(b"named stream")
+    os.link(two/"ADS.TXT",two/"HARDLINK.TXT")
+    (two/"READONLY.TXT").write_bytes(b"readonly")
+    os.chmod(two/"READONLY.TXT",0o444)
+    image=root/"fixture.wim"
+    dism("/Capture-Image",f"/ImageFile:{image}",f"/CaptureDir:{one}",
+         "/Name:One","/Compress:none","/CheckIntegrity")
+    dism("/Append-Image",f"/ImageFile:{image}",f"/CaptureDir:{two}",
+         "/Name:Two","/CheckIntegrity")
+    assert image.stat().st_size>=SIZE
+    print("WIM bytes",image.stat().st_size,flush=True)
+    os.chmod(two/"READONLY.TXT",0o666)
+    shutil.rmtree(one)
+    shutil.rmtree(two)
+    payload=root/"payload.txt"
+    def verify(expected_payload):
+        with tempfile.TemporaryDirectory(dir=root) as d:
+            for idx in (1,2):
+                dest=Path(d)/str(idx)
+                dest.mkdir()
+                dism("/Apply-Image",f"/ImageFile:{image}",f"/Index:{idx}",
+                     f"/ApplyDir:{dest}","/CheckIntegrity")
+                assert (dest/"HELLO.TXT").read_bytes()==(
+                    b"index1 untouched" if idx==1 else b"index2 untouched")
+                edit=dest/"EDIT.TXT"
+                if idx==1 or expected_payload is None:
+                    assert not edit.exists()
+                else:
+                    assert edit.read_bytes()==expected_payload
+                if idx==2:
+                    assert (dest/"BIG.BIN").stat().st_size==SIZE
+                    assert digest(dest/"BIG.BIN")==expected
+                    assert len(list((dest/"MANY").iterdir()))==12000
+                    for n in range(12000):
+                        assert (dest/"MANY"/f"{n:05}.txt").read_bytes()==f"{n:08}".encode()
+                    assert (dest/"ADS.TXT").read_bytes()==b"main"
+                    assert (dest/"ADS.TXT:qa").read_bytes()==b"named stream"
+                    assert (dest/"ADS.TXT").samefile(dest/"HARDLINK.TXT")
+                    assert (dest/"READONLY.TXT").stat().st_file_attributes & 1
+                    os.chmod(dest/"READONLY.TXT",0o666)
+                else:
+                    assert not (dest/"BIG.BIN").exists()
+                shutil.rmtree(dest)
+    # Prove the independent fixture's metadata before comparing the writer.
+    verify(None)
+    for action,data in (("add",b"direct-add"),("replace",b"direct-replace"),
+                        ("cancel",b"cancelled"),("delete",None)):
+        if data is not None:
+            payload.write_bytes(data)
+        before=digest(image) if action=="cancel" else None
+        started=time.monotonic()
+        subprocess.run([str(exe),str(root),str(dll),action],check=True,timeout=1200)
+        print("MEASURE",action,round(time.monotonic()-started,3),flush=True)
+        if action=="cancel":
+            assert digest(image)==before,"cancellation changed WIM bytes"
+            verify(b"direct-replace")
+        else:
+            verify(data)
+        assert not list(root.glob(".iso-wcx-edit-*")),"stage left behind"
+        print("PASS independent",action,flush=True)
+    print("PASS direct DLL edit/replace/delete/cancel and native DISM readback",flush=True)
+
+if __name__=="__main__":
+    main(*(Path(p).resolve() for p in sys.argv[1:4]))
