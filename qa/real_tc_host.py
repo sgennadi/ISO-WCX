@@ -310,49 +310,93 @@ class Host:
               "active panel:", self.query(1000), flush=True)
         self.cmd(command)
         touched = set()
+        expected_format = self.archive.suffix.lstrip(".").lower()
+        expected_target = expected_format + ":" + str(self.archive)
+        if expected_format == "wim":
+            expected_target += "/image2"
+
+        def normalize_target(s):
+            return s.replace("/", "\\").strip().casefold()
+
+        def confirm(w, labels):
+            # Post the standard button click asynchronously: synchronous
+            # clicks can block in a nested overwrite/packing message loop.
+            labels = {s.lower() for s in labels}
+            candidates = [c for c in controls(w)
+                          if c.is_visible() and c.is_enabled() and is_button(c)
+                          and text_of(c).replace("&", "").strip().lower() in labels]
+            if len(candidates) != 1:
+                raise RuntimeError("Missing or ambiguous confirmation: " +
+                                   w.class_name() + ": " + all_text(w))
+            c = candidates[0]
+            print("Host dialog:", w.class_name(), repr(text_of(w)),
+                  "click", repr(text_of(c)), flush=True)
+            w.set_focus()
+            post(c.handle, 0x00F5)  # BM_CLICK on the actual TC button
+
         def done():
             fresh = self.events()[prior:]
             for e in fresh:
                 if e.get("event") == "complete" and e.get("action") == operation:
+                    if e.get("format") != expected_format or e.get("build") != "0.21.2":
+                        raise RuntimeError("Wrong WCX operation identity: " + json.dumps(e))
                     if e.get("code") != 0:
                         raise RuntimeError("WCX operation rejected: " + json.dumps(e))
+                    if expected_format == "wim" and e.get("image_index") != 2:
+                        raise RuntimeError("Wrong WIM target index: " + json.dumps(e))
                     print("HOST PASS", command, json.dumps(e), flush=True)
                     return True
-            for w in self.windows():
+            windows = self.windows()
+            # A handle can be reused by the next modal dialog; only remember
+            # still-visible dialogs, keyed by handle and actual window class.
+            live = {(w.handle, w.class_name().upper()) for w in windows}
+            touched.intersection_update(live)
+            for w in windows:
                 if (w.handle == self.main.handle or not w.is_enabled()
                         or self.transient_hint(w)):
                     continue
+                cls = w.class_name().upper()
                 title = text_of(w).lower()
-                details = all_text(w)
-                if w.handle in touched:
+                key = (w.handle, cls)
+                if key in touched:
                     continue
-                if expected_dialog == "folder" and re.search(r"folder|directory|mkdir", title):
+                if cls == "TDLG2FILEACTIONMIN":
+                    # TC's non-confirmation operation progress window.
+                    continue
+                details = all_text(w)
+                if expected_dialog == "copy" and cls == "TDLGZIP" and title == "pack files":
+                    # Verify the exact selected archive and sub-index in the
+                    # official pack dialog before allowing a write.
+                    targets = [text_of(c) for c in controls(w)
+                               if c.is_visible() and text_of(c).lower().startswith(
+                                   expected_format + ":")]
+                    if not any(normalize_target(t) == normalize_target(expected_target)
+                               for t in targets):
+                        raise RuntimeError("Wrong pack destination: " + repr(targets))
+                    confirm(w, {"OK"})
+                elif expected_dialog == "copy" and cls == "TOVERWRITEFORM":
+                    # Only the single-file overwrite button, never all/skip.
+                    confirm(w, {"Overwrite"})
+                elif expected_dialog == "folder" and re.search(r"folder|directory|mkdir", title):
                     edits = [c for c in controls(w)
                              if "edit" in c.class_name().lower() and c.is_visible()]
                     if len(edits) != 1:
                         raise RuntimeError("Unknown folder dialog: " + details)
                     edits[0].set_edit_text(name)
-                    if not button(w, {"OK"}):
-                        raise RuntimeError("No folder confirmation: " + details)
-                    touched.add(w.handle)
+                    confirm(w, {"OK"})
                 elif expected_dialog == "copy" and re.search(r"copy|pack|compress", title):
-                    if not button(w, {"OK", "Copy", "Pack"}):
-                        raise RuntimeError("Unknown copy dialog: " + details)
-                    touched.add(w.handle)
+                    confirm(w, {"OK", "Copy", "Pack"})
                 elif expected_dialog == "copy" and re.search(r"overwrite|replace|confirm", title):
-                    if not button(w, {"Overwrite", "Replace", "Yes", "Overwrite all"}):
-                        raise RuntimeError("Unknown replace dialog: " + details)
-                    touched.add(w.handle)
+                    confirm(w, {"Overwrite", "Replace", "Yes"})
                 elif expected_dialog == "delete" and re.search(r"delete|confirm", title):
-                    if not button(w, {"OK", "Yes", "Delete"}):
-                        raise RuntimeError("Unknown delete dialog: " + details)
-                    touched.add(w.handle)
+                    confirm(w, {"OK", "Yes", "Delete"})
                 elif re.search(r"progress|packing|processing|copying|deleting", title):
                     continue
                 elif "wim" in title and not re.search(r"error|fail", title):
                     continue
                 else:
-                    raise RuntimeError("Unexpected operation dialog: " + w.class_name() + ": " + details)
+                    raise RuntimeError("Unexpected operation dialog: " + cls + ": " + details)
+                touched.add(key)
             return False
         wait_for(f"actual {command} dispatch and WCX completion", done, 120)
         wait_for("TC returned to main window", lambda: self.main.is_enabled(), 30)
