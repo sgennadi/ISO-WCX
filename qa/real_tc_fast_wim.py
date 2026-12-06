@@ -87,7 +87,6 @@ def dism(*args):
                    check=True, timeout=900)
 
 def wim_case(exe, base, plugin):
-    base.mkdir()
     src, one, two = (base / n for n in ("src", "one", "two"))
     for p in (src, one, two):
         p.mkdir()
@@ -112,6 +111,7 @@ def wim_case(exe, base, plugin):
     h = LargeHost(exe, base / "host", plugin, src, image)
 
     def fast_operation(command, operation, dialog, name=None):
+        h.seen_edit = False
         prior = len(h.events())
         h.act(command, operation, dialog, name)
         fresh = h.events()[prior:]
@@ -122,6 +122,8 @@ def wim_case(exe, base, plugin):
                 e.get("op_id")==complete[0]["op_id"]}
         assert {"wim_direct_copy","wim_direct_update","wim_direct_append"} <= stages, stages
         assert not stages.intersection({"apply","capture","export"}), stages
+        if complete[0]["elapsed_ms"] >= 2000 and not h.seen_edit:
+            raise RuntimeError("Slow edit without observed progress: " + operation)
         print("PASS real TC direct engine", operation, complete[0]["elapsed_ms"], "ms", sorted(stages), flush=True)
 
     def verify(present):
@@ -179,10 +181,11 @@ if __name__ == "__main__":
     root.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(root).free < 40*GIB:
         raise SystemExit("BLOCKED: at least 40 GiB free workspace required")
+    case = root / "WIM"
+    case.mkdir(exist_ok=False)
     try:
-        wim_case(exe, root/"WIM", plugin)
+        wim_case(exe, case, plugin)
     finally:
-        case=root/"WIM"
         if case.is_dir():
             for item in case.iterdir():
                 if item.name!="host":
