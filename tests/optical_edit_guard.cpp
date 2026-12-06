@@ -134,6 +134,41 @@ int main() {
         std::cerr<<"OPTICAL_ASAN_PHASE: stage truncation\n"<<std::flush;
         require(refused,"truncated stage accepted");
 
+        // Multi-buffer comparison: last byte of one chunk, first byte of
+        // the next, and a short tail must all be verified. Mutations in an
+        // unprotected gap remain legal; no adjacent ranges may hide them.
+        {
+            const auto large_original=folder/"large-original.iso";
+            const auto large_stage=folder/"large-stage.iso";
+            constexpr std::size_t chunk=4u*1024u*1024u;
+            const std::string large(2*chunk+19,'L');
+            put(large_original,large);
+            auto changed=large;
+            changed[7]='X';
+            put(large_stage,changed);
+            iso_wcx::OpticalEditGuard wide(large.size());
+            wide.protect(8,chunk-8);
+            wide.protect(chunk,large.size()-chunk);
+            unsigned calls=0;
+            wide.verify(large_original,large_stage,[&]{++calls;return true;});
+            require(calls>=2,"large guard missed a cancellation checkpoint");
+            for(const auto offset:{chunk-1,chunk,large.size()-1}) {
+                changed=large;
+                changed[offset]='X';
+                put(large_stage,changed);
+                bool rejected=false;
+                try{wide.verify(large_original,large_stage);}
+                catch(const iso_wcx::EditUnsupported&){rejected=true;}
+                require(rejected,"large protected span mutation accepted");
+            }
+            put(large_stage,large);
+            calls=0;
+            bool stopped=false;
+            try{wide.verify(large_original,large_stage,[&]{return ++calls<2;});}
+            catch(const iso_wcx::EditCancelled&){stopped=true;}
+            require(stopped,"large guard ignored mid-stream cancellation");
+        }
+
         require(fs::file_size(original)==bytes.size(),
                 "original fixture was damaged");
         probe_exclusive(original,"before-cleanup");
