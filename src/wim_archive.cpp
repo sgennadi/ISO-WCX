@@ -32,6 +32,7 @@ static_assert(sizeof(WimFindData)==(sizeof(void*)==4 ? 656u : 672u),
 
 
 #include <algorithm>
+#include <optional>
 #include <cctype>
 #include <cwctype>
 #include <limits>
@@ -120,7 +121,7 @@ bool end_of_find(DWORD code) noexcept {
 struct WimSourceIdentity {
     DWORD volume{}, index_high{}, index_low{};
     std::uint64_t size{};
-    LONGLONG change_time{};
+    LONGLONG change_time{},write_time{};
     bool operator==(const WimSourceIdentity&) const = default;
 };
 WimSourceIdentity snapshot_wim_source(const std::filesystem::path& source) {
@@ -139,7 +140,7 @@ WimSourceIdentity snapshot_wim_source(const std::filesystem::path& source) {
             "WIM source changed to a directory or reparse point");
     return {info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
         (std::uint64_t(info.nFileSizeHigh)<<32)|
-        std::uint64_t(info.nFileSizeLow),basic.ChangeTime.QuadPart};
+        std::uint64_t(info.nFileSizeLow),basic.ChangeTime.QuadPart,basic.LastWriteTime.QuadPart};
 }
 } // namespace
 
@@ -218,7 +219,7 @@ struct WimArchive::Impl {
 
 WimArchive::WimArchive(const std::filesystem::path& image,
                        std::uint32_t selected_index,
-                       ArchiveOpenProgress open_progress)
+                       ArchiveOpenProgress open_progress,bool use_panel_cache)
     : api_(std::make_unique<Impl>()) {
     using Phase = ArchiveOpenStatus::Phase;
     const auto report=[&](Phase phase,DWORD index,DWORD total) {
@@ -232,6 +233,52 @@ WimArchive::WimArchive(const std::filesystem::path& image,
             "WIM input must be a regular non-symlink file");
     const auto parts = resolve_wim_parts(image);
     api_->source_parts=parts;
+    // Cache only ordinary single-part WIM/ESD on a local NTFS volume.
+    // Remote/unknown filesystems and SWM sets continue to scan natively.
+    // One bounded snapshot per process avoids unbounded resident memory.
+    struct Listing {
+        std::filesystem::path path;
+        WimSourceIdentity identity;
+        std::vector<Item> entries;
+        std::vector<Location> locations;
+        std::string format;
+        std::wstring temp;
+        DWORD count{};
+    };
+    static std::mutex listing_mutex;
+    static std::shared_ptr<const Listing> listing;
+    bool cacheable=false;
+    if(use_panel_cache && !selected_index && parts.size()==1) {
+        wchar_t volume[MAX_PATH]{},fsname[MAX_PATH]{};
+        cacheable=GetVolumePathNameW(parts.front().c_str(),volume,MAX_PATH) &&
+            GetDriveTypeW(volume)==DRIVE_FIXED &&
+            GetVolumeInformationW(volume,nullptr,0,nullptr,nullptr,nullptr,fsname,MAX_PATH) &&
+            _wcsicmp(fsname,L"NTFS")==0;
+    }
+    // Capture identity BEFORE enumeration, not just after it. A listing
+    // observed across an external modification must never be published.
+    for(const auto& part:parts)api_->source_identities.push_back(snapshot_wim_source(part));
+    if(cacheable) {
+        std::shared_ptr<const Listing> hit;
+        {
+            std::lock_guard lock(listing_mutex);
+            if(listing && listing->path==parts.front()) {
+                if(listing->identity==api_->source_identities.front())hit=listing;
+                else listing.reset();
+            }
+        }
+        if(hit) {
+            entries_=hit->entries;
+            locations_=hit->locations;
+            format_=hit->format;
+            api_->temporary_directory=hit->temp;
+            api_->images.resize(hit->count,nullptr);
+            require(snapshot_wim_source(parts.front())==hit->identity,
+                    "WIM changed during cached listing; reopen the archive");
+            report(Phase::complete,hit->count,hit->count);
+            return;
+        }
+    }
     report(Phase::opening,0,0);
     const auto input = parts.front().wstring();
     require(!input.empty(), "invalid WIM archive path");
@@ -373,11 +420,37 @@ WimArchive::WimArchive(const std::filesystem::path& image,
         report(Phase::enumerating,index,count);
     }
     report(Phase::complete,count,count);
-    for(const auto& part:api_->source_parts)
-        api_->source_identities.push_back(snapshot_wim_source(part));
+    for(std::size_t i=0;i<parts.size();++i)
+        require(snapshot_wim_source(parts[i])==api_->source_identities[i],
+                "WIM changed during metadata enumeration; reopen the archive");
     // Do not retain WIMGAPI handles after OpenArchive/metadata listing.
     // Idle Total Commander panels must not prevent F5 from replacing WIM.
     api_->close_idle_handles();
+    // Budget covers vector objects plus the variable UTF-8 and UTF-16
+    // strings; WIM entries have no payload or extent allocations here.
+    // Cache allocation failure must not fail an otherwise valid open.
+    if(cacheable) {
+        constexpr std::uint64_t budget=64u*1024u*1024u;
+        std::uint64_t bytes=0;
+        for(std::size_t i=0;i<entries_.size() && bytes<=budget;++i) {
+            bytes+=sizeof(Item)+sizeof(Location)+entries_[i].path.size()+
+                locations_[i].image_path.size()*sizeof(wchar_t)+64;
+        }
+        if(bytes<=budget) {
+            try {
+                auto snapshot=std::make_shared<Listing>();
+                snapshot->path=parts.front();
+                snapshot->identity=api_->source_identities.front();
+                snapshot->entries=entries_;
+                snapshot->locations=locations_;
+                snapshot->format=format_;
+                snapshot->temp=api_->temporary_directory;
+                snapshot->count=count;
+                std::lock_guard lock(listing_mutex);
+                listing=std::move(snapshot);
+            }catch(const std::bad_alloc&) { /* cache is optional */ }
+        }
+    }
 }
 
 WimArchive::~WimArchive() = default;
