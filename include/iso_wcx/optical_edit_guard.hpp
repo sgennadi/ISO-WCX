@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <utility>
@@ -75,7 +76,16 @@ private:
             // two 1 MiB std::array buffers caused STATUS_STACK_OVERFLOW in CI.
             // Dynamic buffers are independent of TC's stack size and keep
             // cancellation checks at each bounded read.
-            constexpr std::size_t buffer_size=256u*1024u;
+            // Small metadata-only verifications need only their actual
+            // extent size. Large protected prefixes use 4 MiB reads to
+            // reduce stream operations and UI cancellation callback traffic.
+            // No gaps are authorized or skipped: the merged spans remain
+            // the exact byte-for-byte verification contract.
+            constexpr std::uint64_t max_buffer=4u*1024u*1024u;
+            std::uint64_t longest=0;
+            for(const auto& range:merged)longest=std::max(longest,range.second);
+            const auto buffer_size=static_cast<std::size_t>(
+                std::min(max_buffer,longest));
             std::vector<char> original_bytes(buffer_size);
             std::vector<char> staged_bytes(buffer_size);
             for(const auto& [begin,length]:merged) {
@@ -92,9 +102,8 @@ private:
                     source.read(original_bytes.data(),amount);
                     copy.read(staged_bytes.data(),amount);
                     if(!source||!copy ||
-                       !std::equal(original_bytes.begin(),
-                                   original_bytes.begin()+amount,
-                                   staged_bytes.begin()))
+                       std::memcmp(original_bytes.data(),staged_bytes.data(),
+                                   static_cast<std::size_t>(amount))!=0)
                         throw EditUnsupported(
                             "staged writer changed protected ISO/El Torito data");
                     remaining-=static_cast<std::uint64_t>(amount);
