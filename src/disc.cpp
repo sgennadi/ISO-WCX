@@ -1240,8 +1240,9 @@ Disc::Disc(std::filesystem::path image,
     if(extension == L".wim" || extension == L".esd" || extension == L".swm") {
 #ifdef _WIN32
         // WIMGAPI is a Windows system component, not an external helper.
+        const bool panel_open=static_cast<bool>(open_progress);
         auto archive = std::make_shared<WimArchive>(
-            image_,0,std::move(open_progress));
+            image_,0,std::move(open_progress),panel_open);
         entries_ = archive->items();
         format_ = archive->format();
         wim_archive_ = std::move(archive);
