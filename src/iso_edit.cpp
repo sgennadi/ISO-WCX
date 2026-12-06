@@ -1694,11 +1694,12 @@ void protect_hybrid_target(const Node& node,const Image& image) {
 // A non-UDF ISO with a real MBR cannot use the append/rebuild path without
 // risking a desynchronized partition/boot map. Only equal-length edits to
 // already named, non-shared ISO file extents are allowed here.
-void edit_iso_hybrid_equal_length(
+bool edit_iso_equal_length(
     const std::filesystem::path& path,Image& image,
     const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
-    need(image.hybrid_system_area && !image.udf_bridge,
-         "hybrid replacement requires a non-UDF partitioned ISO image");
+    const bool hybrid=image.hybrid_system_area;
+    need(!image.udf_bridge && (hybrid || !image.iso_system_use),
+         "equal-length replacement requires a validated non-UDF ISO image");
     need(image.boot_regions_bounded,
          "hybrid ISO has unbounded El Torito boot resources");
     need(!changes.empty(),"hybrid ISO has no replacement files");
@@ -1713,12 +1714,16 @@ void edit_iso_hybrid_equal_length(
     need(!image.iso_system_use || rock_ridge,
          "hybrid ISO has unrecognized SUSP metadata; only recognized "
          "Rock Ridge supports verified same-size replacement");
+    std::vector<BridgePatch> patches;
+    // Unsupported plain ISO layouts retain the established append writer.
+    // Hybrid layouts must preserve their existing strict refusal behavior.
+    // This catch covers preflight ONLY, never an attempted stage or commit.
+    try {
     std::vector<const Node*> nodes{image.root.get()};
     for(std::size_t i=0;i<nodes.size();++i) {
         for(const auto& child:nodes[i]->children)nodes.push_back(child.get());
         need(nodes.size()<=200000,"hybrid ISO has too many directory entries");
     }
-    std::vector<BridgePatch> patches;
     for(const auto& change:changes) {
         edit_tick(progress);
         need(!change.remove && !change.directory,
@@ -1769,7 +1774,8 @@ void edit_iso_hybrid_equal_length(
         }
         need(node && !node->directory && node->size>0 &&
              node->sections.size()==1 &&
-             node->sections.front().length==node->size,
+             node->sections.front().length==node->size &&
+             node->sections.front().lba==node->lba,
              "hybrid payload patch requires one nonempty physical extent");
         need(std::filesystem::is_regular_file(
                  std::filesystem::symlink_status(change.source)),
@@ -1781,6 +1787,9 @@ void edit_iso_hybrid_equal_length(
         const auto volume=std::uint64_t(image.declared_volume_blocks)*block;
         need(offset>=16ull*block && offset<=volume && bytes<=volume-offset,
              "hybrid ISO target lies outside the declared volume");
+        if(!hybrid)
+            need(offset>=std::uint64_t(image.terminator_lba+1)*block,
+                 "plain ISO payload overlaps volume descriptor area");
         protect_boot(*node,image.boot_lbas);
         for(const auto& [start,length]:image.hybrid_protected_regions)
             need(!intersect(offset,bytes,start,length),
@@ -1792,6 +1801,9 @@ void edit_iso_hybrid_equal_length(
             need((offset==start && bytes==length) ||
                  !intersect(offset,bytes,start,length),
                  "hybrid replacement overlaps an independent Joliet extent");
+        for(const auto& [start,length]:image.joliet_directory_regions)
+            need(!intersect(offset,bytes,start,length),
+                 "replacement overlaps a Joliet directory");
         for(const auto& [start,length]:image.boot_regions)
             need(!intersect(offset,bytes,start,length),
                  "hybrid replacement overlaps an El Torito resource");
@@ -1848,6 +1860,10 @@ void edit_iso_hybrid_equal_length(
                  "hybrid batch contains overlapping replacements");
         patches.push_back({key,change.source,offset,bytes});
     }
+    } catch(const EditUnsupported&) {
+        if(hybrid)throw;
+        return false;
+    }
     std::sort(patches.begin(),patches.end(),
         [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
     EditTransaction tx(path);
@@ -1875,7 +1891,7 @@ void edit_iso_hybrid_equal_length(
     out.close();image.file.close();
     {
         Image verified(tx.output,true);
-        need(verified.hybrid_system_area && !verified.udf_bridge &&
+        need(verified.hybrid_system_area==hybrid && !verified.udf_bridge &&
              verified.gpt_hybrid==image.gpt_hybrid &&
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
              verified.size==image.size &&
@@ -1941,6 +1957,7 @@ void edit_iso_hybrid_equal_length(
     }
     }
     tx.commit(progress);
+    return true;
 }
 
 void edit_iso_udf_bridge_equal_length(
@@ -8519,7 +8536,7 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
                 });
         }
         if(same_size) {
-            edit_iso_hybrid_equal_length(path,image,changes,progress);
+            (void)edit_iso_equal_length(path,image,changes,progress);
             return;
         }
         if(image.iso_system_use) {
@@ -8577,6 +8594,25 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
         else
             edit_iso_udf_bridge_metadata(path,image,changes,progress);
         return;
+    }
+    // Preserve the complete ISO9660/Joliet metadata for ordinary, same-size
+    // replacements whenever the physical ownership proof permits a patch.
+    // Cases with an unbounded boot image, RRIP metadata, shared extents or
+    // a changed file size retain the established rebuild path.
+    if(!image.hybrid_system_area && !image.iso_system_use &&
+       image.boot_regions_bounded && !changes.empty() &&
+       !image_stage_clone_disabled("ISO_WCX_ISO_FORCE_REBUILD")) {
+        const auto index=index_iso_tree(*image.root);
+        const bool eligible=std::all_of(changes.begin(),changes.end(),
+            [&](const ArchiveChange& c) {
+                if(c.remove || c.directory || !std::filesystem::is_regular_file(
+                       std::filesystem::symlink_status(c.source)))return false;
+                const auto found=index.find(upper(edit_path(c.path)));
+                return found!=index.end() && !found->second->directory &&
+                       found->second->size>0 && found->second->sections.size()==1 &&
+                       found->second->size==std::filesystem::file_size(c.source);
+            });
+        if(eligible && edit_iso_equal_length(path,image,changes,progress))return;
     }
     // Non-emulated catalog entries may refer to a short BIOS load whose
     // full image is not ISO-visible. An append-only ISO rebuild preserves
