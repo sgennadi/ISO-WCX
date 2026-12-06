@@ -377,18 +377,29 @@ class Host:
                 elif expected_dialog == "copy" and cls == "TOVERWRITEFORM":
                     # Only the single-file overwrite button, never all/skip.
                     confirm(w, {"Overwrite"})
-                elif expected_dialog == "folder" and re.search(r"folder|directory|mkdir", title):
+                elif expected_dialog == "folder" and (
+                        cls == "TCOMBOINPUT" or re.search(r"folder|directory|mkdir", title)):
+                    # TC 11.58 displays its F7 input in a TComboInput dialog
+                    # with title "Total Commander", not "Create directory".
+                    # Its editable child can be nested inside a combo box.
                     edits = [c for c in controls(w)
-                             if "edit" in c.class_name().lower() and c.is_visible()]
+                             if "edit" in c.class_name().lower()
+                             and c.is_visible() and c.is_enabled()]
                     if len(edits) != 1:
-                        raise RuntimeError("Unknown folder dialog: " + details)
+                        raise RuntimeError("Unknown folder dialog: " + details +
+                                           " classes=" + repr([(c.class_name(), text_of(c)) for c in controls(w) if c.is_visible()]))
                     edits[0].set_edit_text(name)
+                    if text_of(edits[0]) != name:
+                        raise RuntimeError("F7 folder name did not round-trip")
                     confirm(w, {"OK"})
                 elif expected_dialog == "copy" and re.search(r"copy|pack|compress", title):
                     confirm(w, {"OK", "Copy", "Pack"})
                 elif expected_dialog == "copy" and re.search(r"overwrite|replace|confirm", title):
                     confirm(w, {"Overwrite", "Replace", "Yes"})
-                elif expected_dialog == "delete" and re.search(r"delete|confirm", title):
+                elif expected_dialog == "delete" and (
+                        re.search(r"delete|confirm", title) or
+                        (title == "total commander" and
+                         re.search(r"\bdelete\b", details, re.I))):
                     confirm(w, {"OK", "Yes", "Delete"})
                 elif re.search(r"progress|packing|processing|copying|deleting", title):
                     continue
