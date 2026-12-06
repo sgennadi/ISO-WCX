@@ -172,31 +172,54 @@ class Host:
             except Exception as error:
                 print("Window capture:", error, flush=True)
 
+    @staticmethod
+    def transient_hint(w):
+        return w.class_name().lower() in {
+            "hintwindow", "thintwindow", "ttooltip", "tooltips_class32"
+        }
+
     def startup(self):
+        quiet_since = None
+
         def ready():
+            nonlocal quiet_since
             windows = self.windows()
             main = next((w for w in windows
                          if w.class_name().upper() == "TTOTAL_CMD"), None)
             for w in windows:
-                if w is main:
+                if (main and w.handle == main.handle) or self.transient_hint(w):
                     continue
-                # Handle the official shareware startup normally, without
-                # modifying binaries, trial state or registration data.
+                quiet_since = None
+                # Handle only the known first-run dialogs on the disposable
+                # INI; do not modify the executable or license state.
                 if accept_evaluation_prompt(w):
                     return False
-                # A fresh isolated INI can also prompt for the default icon
-                # library. Accept the displayed default, only in this exact
-                # known first-run dialog; never dismiss arbitrary dialogs.
-                if w.class_name().upper() == "TICONLIBCHANGEDLG" and text_of(w).lower() == "icon library":
+                cls = w.class_name().upper()
+                title = text_of(w).lower()
+                if cls == "TICONLIBCHANGEDLG" and title == "icon library":
                     if not button(w, {"OK"}):
                         raise RuntimeError("Icon library confirmation unavailable")
                     print("Default icon library accepted", flush=True)
                     return False
-                if main and w.handle != main.handle and w.is_enabled():
-                    raise RuntimeError("Unexpected startup dialog: " + all_text(w))
+                if cls == "TDLGCONFIGALL" and title == "configuration":
+                    if not button(w, {"OK"}):
+                        raise RuntimeError("Initial configuration confirmation unavailable")
+                    print("Default first-run configuration accepted", flush=True)
+                    return False
+                if main and w.is_enabled():
+                    raise RuntimeError("Unexpected startup dialog: " +
+                                       cls + ": " + all_text(w))
             if main and main.is_enabled():
-                self.main = main
-                return True
+                now = time.monotonic()
+                if quiet_since is None:
+                    quiet_since = now
+                # A briefly enabled main window between the initial icon
+                # and configuration dialogs is not completed startup.
+                if now - quiet_since >= 3.0:
+                    self.main = main
+                    return True
+            else:
+                quiet_since = None
             return False
 
         wait_for("interactive Total Commander startup", ready, 60)
@@ -281,6 +304,8 @@ class Host:
 
     def act(self, command, operation, expected_dialog, name=None):
         prior = len(self.events())
+        print("Host command:", command, self.commands[command],
+              "active panel:", self.query(1000), flush=True)
         self.cmd(command)
         touched = set()
         def done():
@@ -292,7 +317,8 @@ class Host:
                     print("HOST PASS", command, json.dumps(e), flush=True)
                     return True
             for w in self.windows():
-                if w.handle == self.main.handle or not w.is_enabled():
+                if (w.handle == self.main.handle or not w.is_enabled()
+                        or self.transient_hint(w)):
                     continue
                 title = text_of(w).lower()
                 details = all_text(w)
@@ -324,7 +350,7 @@ class Host:
                 elif "wim" in title and not re.search(r"error|fail", title):
                     continue
                 else:
-                    raise RuntimeError("Unexpected operation dialog: " + details)
+                    raise RuntimeError("Unexpected operation dialog: " + w.class_name() + ": " + details)
             return False
         wait_for(f"actual {command} dispatch and WCX completion", done, 120)
         wait_for("TC returned to main window", lambda: self.main.is_enabled(), 30)
