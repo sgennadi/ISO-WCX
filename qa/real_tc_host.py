@@ -184,6 +184,14 @@ class Host:
                 # modifying binaries, trial state or registration data.
                 if accept_evaluation_prompt(w):
                     return False
+                # A fresh isolated INI can also prompt for the default icon
+                # library. Accept the displayed default, only in this exact
+                # known first-run dialog; never dismiss arbitrary dialogs.
+                if w.class_name().upper() == "TICONLIBCHANGEDLG" and text_of(w).lower() == "icon library":
+                    if not button(w, {"OK"}):
+                        raise RuntimeError("Icon library confirmation unavailable")
+                    print("Default icon library accepted", flush=True)
+                    return False
                 if main and w.handle != main.handle and w.is_enabled():
                     raise RuntimeError("Unexpected startup dialog: " + all_text(w))
             if main and main.is_enabled():
