@@ -1,5 +1,7 @@
 """Actual TC 11.58 WIM Fast Engine acceptance (experimental RC, disposable images only)."""
 import os
+import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,6 +30,7 @@ class LargeHost(Host):
     def __init__(self, *args):
         self.seen_open = False
         self.seen_edit = False
+        self.operation_label = 'startup'
         super().__init__(*args)
 
     def windows(self):
@@ -45,7 +48,7 @@ class LargeHost(Host):
                 continue
             if cls == "TDLG2FILEACTIONMIN" and not self.seen_edit:
                 self.seen_edit = True
-                self.evidence(w, "edit")
+                self.evidence(w, self.operation_label)
             result.append(w)
         return result
 
@@ -86,7 +89,7 @@ def dism(*args):
     subprocess.run(["dism.exe", "/English", *map(str, args)],
                    check=True, timeout=900)
 
-def wim_case(exe, base, plugin):
+def wim_case(exe, base, plugin, baseline=None):
     src, one, two = (base / n for n in ("src", "one", "two"))
     for p in (src, one, two):
         p.mkdir()
@@ -108,9 +111,15 @@ def wim_case(exe, base, plugin):
     shutil.rmtree(two)
     payload = src / "EDIT.TXT"
     payload.write_bytes(b"Large WIM index2 edit")
-    h = LargeHost(exe, base / "host", plugin, src, image)
+    pristine = base / "pristine.wim"
+    if baseline is not None:
+        shutil.copyfile(image, pristine)
+    results = {}
+    h = None
+    fast = True
 
-    def fast_operation(command, operation, dialog, name=None):
+    def fast_operation(label, command, operation, dialog, name=None):
+        h.operation_label = label
         h.seen_edit = False
         prior = len(h.events())
         h.act(command, operation, dialog, name)
@@ -121,11 +130,16 @@ def wim_case(exe, base, plugin):
         assert len(complete)==1, "ambiguous completion"
         stages={e.get("stage") for e in fresh if e.get("event")=="stage" and
                 e.get("op_id")==complete[0]["op_id"]}
-        assert {"wim_direct_copy","wim_direct_update","wim_direct_append"} <= stages, stages
-        assert not stages.intersection({"apply","capture","export"}), stages
+        direct = {"wim_direct_copy","wim_direct_update","wim_direct_append"}
+        if fast:
+            assert direct <= stages, stages
+            assert not stages.intersection({"apply","capture","export"}), stages
+        else:
+            assert not stages.intersection(direct), stages
         if complete[0]["elapsed_ms"] >= 2000 and not h.seen_edit:
             raise RuntimeError("Slow edit without observed progress: " + operation)
-        print("PASS real TC direct engine", operation, complete[0]["elapsed_ms"], "ms", sorted(stages), flush=True)
+        results[label] = {"elapsed_ms": complete[0]["elapsed_ms"], "stages": sorted(stages), "progress_observed": h.seen_edit}
+        print("PASS real TC", "fast" if fast else "stable", label, results[label], flush=True)
 
     def verify(present):
         with tempfile.TemporaryDirectory(prefix="readback-", dir=base) as d:
@@ -155,43 +169,76 @@ def wim_case(exe, base, plugin):
                     assert not (dest / "MANY").exists()
                 shutil.rmtree(dest)
 
+    def exercise(mode, directory, version):
+        nonlocal h, fast, results
+        fast = mode == "fast"
+        results = {}
+        os.environ["TC_QA_VERSION"] = version
+        payload.write_bytes(b"Large WIM index2 edit")
+        h = LargeHost(exe, base / ("host-" + mode), directory, src, image)
+        try:
+            h.startup()
+            h.choose_image2()
+            h.select_file(1, payload.name)
+            fast_operation("add", "cm_Copy", "pack", "copy")
+            verify(True)
+            payload.write_bytes(b"Large WIM index2 replacement")
+            h.select_file(1, payload.name)
+            fast_operation("replace", "cm_Copy", "pack", "copy")
+            verify(True)
+            h.select_file(2, payload.name)
+            fast_operation("delete", "cm_Delete", "delete", payload.name)
+            verify(False)
+            assert not list(base.glob(".iso-wcx-edit-*"))
+            h.save_evidence()
+            return dict(results)
+        except Exception:
+            h.save_evidence()
+            raise
+        finally:
+            h.stop()
+
+    rc_version = os.environ["TC_QA_VERSION"]
+    report = {"fast_version": rc_version, "fixture_bytes": image.stat().st_size}
     try:
-        h.startup()
-        h.choose_image2()
-        h.select_file(1, payload.name)
-        fast_operation("cm_Copy", "pack", "copy")
-        verify(True)
-        payload.write_bytes(b"Large WIM index2 replacement")
-        h.select_file(1, payload.name)
-        fast_operation("cm_Copy", "pack", "copy")
-        verify(True)
-        h.select_file(2, payload.name)
-        fast_operation("cm_Delete", "delete", "delete", payload.name)
-        verify(False)
-        assert not list(base.glob(".iso-wcx-edit-*"))
-        print("PASS: actual TC >5 GiB WIM add/replace/delete, independent DISM readback of both indexes and SHA256, 12000 retained entries. Open progress observed:", h.seen_open, "edit progress observed:", h.seen_edit, flush=True)
-        h.save_evidence()
-    except Exception:
-        h.save_evidence()
-        raise
+        if baseline is not None:
+            report["baseline_version"] = "0.21.2"
+            report["baseline"] = exercise("stable", baseline, "0.21.2")
+            shutil.copyfile(pristine, image)
+        report["fast"] = exercise("fast", plugin, rc_version)
+        if baseline is not None:
+            report["speedup"] = {
+                k: round(report["baseline"][k]["elapsed_ms"] / v["elapsed_ms"], 3)
+                if v["elapsed_ms"] else None for k, v in report["fast"].items()
+            }
+        report["sample_count_per_operation"] = 1
+        report["limitations"] = "Sequential single-sample timings; OS cache/order effects are not controlled."
+        print("PASS: actual TC >5 GiB WIM and DISM readback of both indexes", flush=True)
+        print(json.dumps(report, indent=2), flush=True)
+        (base / "benchmark.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     finally:
-        h.stop()
+        os.environ["TC_QA_VERSION"] = rc_version
 
 if __name__ == "__main__":
+    if len(sys.argv) not in (4, 5):
+        raise SystemExit("Usage: real_tc_fast_wim.py TOTALCMD_EXE WORKSPACE FAST_PLUGIN_DIR [STABLE_PLUGIN_DIR]")
     exe, root, plugin = (Path(p).resolve() for p in sys.argv[1:4])
-    if not os.environ.get("TC_QA_VERSION", "").startswith("0.21.3 RC1 B"):
+    baseline = Path(sys.argv[4]).resolve() if len(sys.argv) == 5 else None
+    if not re.fullmatch(r"0\.21\.3 RC1 B[1-9][0-9]{0,4}", os.environ.get("TC_QA_VERSION", "")):
         raise SystemExit("BLOCKED: exact RC build identity required")
+    if baseline == plugin:
+        raise SystemExit("BLOCKED: separate Stable and Fast plugin directories required")
     root.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(root).free < 40*GIB:
-        raise SystemExit("BLOCKED: at least 40 GiB free workspace required")
+    if shutil.disk_usage(root).free < (65 if baseline is not None else 40)*GIB:
+        raise SystemExit("BLOCKED: insufficient free workspace (40 GiB Fast only / 65 GiB comparison)")
     case = root / "WIM"
     case.mkdir(exist_ok=False)
     try:
-        wim_case(exe, case, plugin)
+        wim_case(exe, case, plugin, baseline)
     finally:
         if case.is_dir():
             for item in case.iterdir():
-                if item.name!="host":
+                if item.name not in {"host-fast", "host-stable", "benchmark.json"}:
                     if item.is_dir():
                         shutil.rmtree(item)
                     else:
