@@ -2,6 +2,7 @@
 #include "iso_wcx/udf_edit_inspection.hpp"
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/edit_transaction.hpp"
+#include "iso_wcx/image_stage_clone.hpp"
 #include "iso_wcx/optical_edit_guard.hpp"
 #include <algorithm>
 #include <array>
@@ -2010,88 +2011,8 @@ void copy_image_sparse(std::ifstream& in,std::fstream& out,std::uint64_t n,
 bool try_clone_udf_stage(const std::filesystem::path& original,
                          const std::filesystem::path& staged,
                          std::uint64_t size) {
-    #ifdef _WIN32
-    char* force_sparse=nullptr;
-    std::size_t force_sparse_length=0;
-    const errno_t env_status=_dupenv_s(&force_sparse,&force_sparse_length,"ISO_WCX_UDF_FORCE_SPARSE_STAGE");
-    const bool forced=(env_status==0 && force_sparse!=nullptr);
-    std::free(force_sparse);
-    if(forced)return false;
-#else
-    if(std::getenv("ISO_WCX_UDF_FORCE_SPARSE_STAGE")!=nullptr)return false;
-#endif
-#ifdef __linux__
-    const int source=::open(original.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if(source<0)return false;
-    const int dest=::open(staged.c_str(),
-                          O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
-    if(dest<0) {
-        ::close(source);
-        return false;
-    }
-    struct stat st{};
-    const bool source_ok=::fstat(source,&st)==0 && S_ISREG(st.st_mode) &&
-                         st.st_size>=0 &&
-                         static_cast<std::uint64_t>(st.st_size)==size;
-    const bool cloned=source_ok && ::ioctl(dest,FICLONE,source)==0;
-    const bool closed_dest=::close(dest)==0;
-    ::close(source);
-    if(cloned && closed_dest &&
-       std::filesystem::file_size(staged)==size)return true;
-    std::error_code ec;
-    std::filesystem::remove(staged,ec);
-    need(!ec,"cannot discard incomplete UDF reflink stage");
-    return false;
-#elif defined(_WIN32)
-    // ReFS and supported NTFS block cloning require aligned offsets and
-    // lengths. 2-KiB-only tail images fall back to ordinary sparse copy.
-    constexpr std::uint64_t alignment=64u*1024u;
-    constexpr std::uint64_t chunk=64u*1024u*1024u;
-    if(size==0 || size%alignment!=0 ||
-       size>static_cast<std::uint64_t>(
-           std::numeric_limits<LONGLONG>::max()))return false;
-    const HANDLE source=CreateFileW(
-        original.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
-        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(source==INVALID_HANDLE_VALUE)return false;
-    const HANDLE dest=CreateFileW(
-        staged.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
-        CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(dest==INVALID_HANDLE_VALUE) {
-        CloseHandle(source);
-        return false;
-    }
-    LARGE_INTEGER end{};
-    end.QuadPart=static_cast<LONGLONG>(size);
-    bool cloned=SetFilePointerEx(dest,end,nullptr,FILE_BEGIN)!=0 &&
-                SetEndOfFile(dest)!=0;
-    for(std::uint64_t offset=0;cloned && offset<size;) {
-        const auto length=std::min<std::uint64_t>(size-offset,chunk);
-        DUPLICATE_EXTENTS_DATA data{};
-        data.FileHandle=source;
-        data.SourceFileOffset.QuadPart=static_cast<LONGLONG>(offset);
-        data.TargetFileOffset.QuadPart=static_cast<LONGLONG>(offset);
-        data.ByteCount.QuadPart=static_cast<LONGLONG>(length);
-        DWORD returned=0;
-        cloned=DeviceIoControl(dest,FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                               &data,sizeof(data),nullptr,0,
-                               &returned,nullptr)!=0;
-        offset+=length;
-    }
-    const bool closed_dest=CloseHandle(dest)!=0;
-    CloseHandle(source);
-    if(cloned && closed_dest &&
-       std::filesystem::file_size(staged)==size)return true;
-    std::error_code ec;
-    std::filesystem::remove(staged,ec);
-    need(!ec,"cannot discard incomplete UDF block-clone stage");
-    return false;
-#else
-    (void)original;
-    (void)staged;
-    (void)size;
-    return false;
-#endif
+    if(image_stage_clone_disabled("ISO_WCX_UDF_FORCE_SPARSE_STAGE"))return false;
+    return try_clone_image_stage(original,staged,size);
 }
 
 // Prepare a distinct sibling stage. The existing EditTransaction still
