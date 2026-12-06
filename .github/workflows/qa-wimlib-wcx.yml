@@ -9,6 +9,11 @@ on:
       - 'qa/wimlib_direct_probe.py'
       - 'qa/real_tc_fast_wim.py'
       - 'qa/real_tc_host.py'
+      - 'qa/package_fast_wim.py'
+      - 'pluginst-preview.inf.in'
+      - 'tests/test_rc_version.ps1'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.txt'
       - '.github/workflows/qa-wimlib-wcx.yml'
   workflow_dispatch:
 permissions:
@@ -40,7 +45,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check real-host acceptance scripts
-        run: python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py
+        run: python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py qa/package_fast_wim.py
       - name: Download pinned upstream source and binary for QA only
         shell: pwsh
         run: |
@@ -105,4 +110,49 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -u qa/wimlib_direct_probe.py (Join-Path $env:QA_ROOT 'wcx-driver.exe') $env:QA_PLUGIN (Join-Path $env:QA_ROOT 'fixture') --wcx
           if ($LASTEXITCODE -ne 0) { throw 'Integrated WCX direct engine QA failed' }
-      # No distributable artifact until license, updater and actual TC gates pass.
+      - name: Verify exact RC version resources
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/test_rc_version.ps1 -Arch ${{ matrix.platform }} -ExpectedBuild ${{ github.run_number }} -ExpectedRC 1 -BuildDirectory build-fast
+      - name: Stage only tested WCX and pinned upstream inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory qa-input | Out-Null
+          Copy-Item -LiteralPath $env:QA_PLUGIN -Destination qa-input/
+          Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip') -Destination qa-input/
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5.tar.gz') -Destination qa-input/
+          }
+      - name: Retain exact QA build inputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: fast-wim-input-${{ matrix.arch }}
+          path: qa-input/
+          if-no-files-found: error
+          retention-days: 3
+  package:
+    name: Combined Fast WIM QA package (not a release)
+    needs: integrated
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fast-wim-input-*
+          path: inputs
+          merge-multiple: true
+      - name: Build and verify experimental QA ZIP
+        run: |
+          set -euo pipefail
+          python -u qa/package_fast_wim.py --x86 inputs/ISO-WCX.wcx --x64 inputs/ISO-WCX.wcx64 --upstream inputs --build "${{ github.run_number }}" --output "ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY.zip"
+      - name: Upload QA-only ZIP; never publish a release
+        uses: actions/upload-artifact@v7
+        with:
+          name: ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY
+          path: ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 7
+
