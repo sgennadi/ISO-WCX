@@ -1,6 +1,7 @@
 #include "iso_wcx/archive_edit.hpp"
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/edit_transaction.hpp"
+#include "iso_wcx/image_stage_clone.hpp"
 #include "iso_wcx/optical_edit_guard.hpp"
 #include "iso_wcx/rock_ridge.hpp"
 #include "iso_wcx/udf_edit_inspection.hpp"
@@ -1306,6 +1307,34 @@ void copy_bytes(std::istream& in,std::fstream& out,std::uint64_t size,const Edit
     Bytes b(1024*1024);while(size){edit_tick(progress);auto count=std::min<std::uint64_t>(size,b.size());in.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(count));need(bool(in),"source shortened during ISO edit");out.write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(count));if(!out)throw std::runtime_error("ISO output write failed");size-=count;}
 }
 
+// Prepare a private transaction stage with the exact original image bytes.
+// Clone support is optional; the established buffered copy is the fallback.
+// All callers retain their original structural and protected-range checks.
+std::fstream prepare_iso_stage(EditTransaction& tx,const std::filesystem::path& original,
+                               std::istream& input,std::uint64_t size,
+                               const EditProgress& progress) {
+    edit_tick(progress);
+    tx.assert_source_unchanged();
+    const bool cloned=!image_stage_clone_disabled("ISO_WCX_ISO_FORCE_BUFFERED_STAGE") &&
+                      try_clone_image_stage(original,tx.output,size);
+    edit_tick(progress);
+    auto mode=std::ios::in|std::ios::out|std::ios::binary;
+    if(!cloned)mode|=std::ios::trunc;
+    std::fstream out(tx.output,mode);
+    need(bool(out),"cannot create staged ISO");
+    if(!cloned) {
+        input.clear();input.seekg(0);
+        need(bool(input),"cannot rewind ISO source");
+        copy_bytes(input,out,size,progress);
+    }
+    tx.assert_source_unchanged();
+    // The legacy full copy leaves the write cursor at EOF. Preserve that
+    // contract for both backends.
+    out.seekp(static_cast<std::streamoff>(size));
+    need(bool(out),"cannot seek end of staged ISO");
+    return out;
+}
+
 struct BridgePatch {
     std::string path;
     std::filesystem::path source;
@@ -1822,11 +1851,7 @@ void edit_iso_hybrid_equal_length(
     std::sort(patches.begin(),patches.end(),
         [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
     EditTransaction tx(path);
-    std::fstream out(tx.output,std::ios::in|std::ios::out|
-                     std::ios::binary|std::ios::trunc);
-    need(bool(out),"cannot stage hybrid ISO");
-    image.file.clear();image.file.seekg(0);
-    copy_bytes(image.file,out,image.size,progress);
+    auto out=prepare_iso_stage(tx,path,image.file,image.size,progress);
     std::vector<char> data(256u*1024u);
     for(const auto& patch:patches) {
         out.clear();out.seekp(static_cast<std::streamoff>(patch.at));
@@ -2026,12 +2051,7 @@ void edit_iso_udf_bridge_equal_length(
     // Full sibling copy and byte-restricted patches: no UDF/ISO metadata,
     // file extents or boot sectors are modified by this operation.
     EditTransaction tx(path);
-    std::fstream out(tx.output,std::ios::in|std::ios::out|
-                     std::ios::binary|std::ios::trunc);
-    need(bool(out),"cannot create staged bridge ISO");
-    iso.file.clear();
-    iso.file.seekg(0);
-    copy_bytes(iso.file,out,iso.size,progress);
+    auto out=prepare_iso_stage(tx,path,iso.file,iso.size,progress);
     Bytes chunk(1024*1024);
     for(const auto& item:patches) {
         edit_tick(progress);
@@ -5189,11 +5209,7 @@ bool try_edit_iso_vat_independent_iso_payloads(const std::filesystem::path& path
     validate_udf_vat_iso_payloads(path,writes,trailer,progress);
     tx.assert_source_unchanged();
     {
-        std::fstream out(tx.output,std::ios::binary|std::ios::in|
-                         std::ios::out|std::ios::trunc);
-        need(bool(out),"cannot stage ISO-only VAT patch");
-        before.file.clear();before.file.seekg(0);
-        copy_bytes(before.file,out,before.size,progress);
+        auto out=prepare_iso_stage(tx,path,before.file,before.size,progress);
         for(const auto& patch:patches) {
             edit_tick(progress);
             std::ifstream input(patch.source,std::ios::binary);
@@ -8661,7 +8677,8 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
             hybrid_tail->first=image.size/block;
         }
     }
-    EditTransaction tx(path);std::fstream out(tx.output,std::ios::in|std::ios::out|std::ios::binary|std::ios::trunc);need(bool(out),"cannot create staged ISO");image.file.clear();image.file.seekg(0);copy_bytes(image.file,out,image.size,progress);
+    EditTransaction tx(path);
+    auto out=prepare_iso_stage(tx,path,image.file,image.size,progress);
     const auto next=write_iso_rebuild(image,out,all,dirs,hybrid_tail,
                                       gpt_growth,mbr_growth,progress);
     out.flush();need(bool(out),"ISO flush failed");out.close();image.file.close();
