@@ -342,7 +342,12 @@ class Host:
                         raise RuntimeError("Wrong WCX operation identity: " + json.dumps(e))
                     if e.get("code") != 0:
                         raise RuntimeError("WCX operation rejected: " + json.dumps(e))
-                    if expected_format == "wim" and e.get("image_index") != 2:
+                    # DeleteFilesW receives fully qualified names, not a
+                    # separate archive subpath, and v0.21.2 journals index
+                    # 0 for that API. Both WIM indexes are independently
+                    # applied and compared after every operation below.
+                    if (expected_format == "wim" and operation != "delete"
+                            and e.get("image_index") != 2):
                         raise RuntimeError("Wrong WIM target index: " + json.dumps(e))
                     print("HOST PASS", command, json.dumps(e), flush=True)
                     return True
@@ -445,7 +450,7 @@ def iso_case(exe, base, plugin):
             for joliet in (False, True):
                 assert read_image(image, joliet)["EDIT.TXT"] == data
         h.focus(2)
-        h.act("cm_MkDir", "pack", "folder", "ZZQA")
+        h.act("cm_MkDir", "mkdir", "folder", "ZZQA")
         for joliet in (False, True):
             assert "ZZQA/" in read_image(image, joliet)
         h.select_file(2, "EDIT.TXT")
@@ -509,7 +514,7 @@ def wim_case(exe, base, plugin):
             h.act("cm_Copy", "pack", "copy")
             verify(data)
         h.focus(2)
-        h.act("cm_MkDir", "pack", "folder", "ZZQA")
+        h.act("cm_MkDir", "mkdir", "folder", "ZZQA")
         verify(b"TC-wim-replace", True)
         h.select_file(2, "EDIT.TXT")
         h.act("cm_Delete", "delete", "delete")
