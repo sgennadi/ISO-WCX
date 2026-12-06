@@ -275,20 +275,32 @@ class Host:
     def select_file(self, side, expected):
         self.focus(side)
         first = self.query(1010 + side)
-        if first < 0:
-            raise RuntimeError("No file in expected panel")
-        # Move the actual TC file-list caret; the index and clipboard name
-        # are both checked before any mutation.
+        count = self.query(1000 + side)
+        if not 0 <= first < count <= 64:
+            raise RuntimeError("Unexpected file-list bounds in disposable QA fixture")
         hwnd = self.query(side)
         if not hwnd:
             raise RuntimeError("TC file-list handle unavailable")
+        # The ISO fixture contains a pre-existing file that may sort before
+        # EDIT.TXT. Scan the bounded actual panel, not just its first file.
+        # Clear prior multi-selection before asking TC for the current name.
+        self.cmd("cm_ClearAll")
         for key in [0x24] + [0x28] * first:
             post(hwnd, 0x100, key)
             post(hwnd, 0x101, key)
-        wait_for("file caret", lambda: self.query(1006 + side) == first)
-        selected = self.clipboard_name()
-        if Path(selected).name.upper() != expected.upper():
-            raise RuntimeError(f"Wrong selected item: {selected!r}, expected {expected!r}")
+        observed = []
+        for index in range(first, count):
+            wait_for("file caret", lambda: self.query(1006 + side) == index)
+            selected = self.clipboard_name()
+            observed.append(selected)
+            if "\n" not in selected and "\r" not in selected and (
+                    Path(selected).name.casefold() == expected.casefold()):
+                print("Verified TC selection:", repr(selected), flush=True)
+                return
+            if index + 1 < count:
+                post(hwnd, 0x100, 0x28)
+                post(hwnd, 0x101, 0x28)
+        raise RuntimeError(f"Expected file {expected!r} not found in panel: {observed!r}")
 
     def choose_image2(self):
         # Startup opens the WIM root, which has exactly two image folders.
@@ -401,11 +413,18 @@ class Host:
                     confirm(w, {"OK", "Copy", "Pack"})
                 elif expected_dialog == "copy" and re.search(r"overwrite|replace|confirm", title):
                     confirm(w, {"Overwrite", "Replace", "Yes"})
-                elif expected_dialog == "delete" and (
-                        re.search(r"delete|confirm", title) or
-                        (title == "total commander" and
-                         re.search(r"\bdelete\b", details, re.I))):
-                    confirm(w, {"OK", "Yes", "Delete"})
+                elif (expected_dialog == "delete" and cls == "#32770"
+                      and title == "total commander"):
+                    # The actual TC prompt says "remove", not "delete".
+                    # Confirm only the expected single file in the fixture,
+                    # including the explicit image2 path for WIM.
+                    match = re.search(
+                        r"Do you really want to remove the selected file (.+?) from archive\?",
+                        details, re.I)
+                    relative = ("image2\\" if expected_format == "wim" else "") + name
+                    if not match or normalize_target(match.group(1).strip('"')) != normalize_target(relative):
+                        raise RuntimeError("Wrong or unrecognized archive deletion target: " + details)
+                    confirm(w, {"Yes"})
                 elif re.search(r"progress|packing|processing|copying|deleting", title):
                     continue
                 elif "wim" in title and not re.search(r"error|fail", title):
@@ -454,7 +473,7 @@ def iso_case(exe, base, plugin):
         for joliet in (False, True):
             assert "ZZQA/" in read_image(image, joliet)
         h.select_file(2, "EDIT.TXT")
-        h.act("cm_Delete", "delete", "delete")
+        h.act("cm_Delete", "delete", "delete", "EDIT.TXT")
         for joliet in (False, True):
             assert "EDIT.TXT" not in read_image(image, joliet)
         final = read_image(image, True)
@@ -517,7 +536,7 @@ def wim_case(exe, base, plugin):
         h.act("cm_MkDir", "mkdir", "folder", "ZZQA")
         verify(b"TC-wim-replace", True)
         h.select_file(2, "EDIT.TXT")
-        h.act("cm_Delete", "delete", "delete")
+        h.act("cm_Delete", "delete", "delete", "EDIT.TXT")
         verify(None, True)
         assert not list(base.glob(".iso-wcx-edit-*"))
         print("PASS: real TC WIM index2 F5 add/replace, F7, Delete; "
