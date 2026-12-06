@@ -220,6 +220,10 @@ std::string stage_name(std::wstring_view description) {
         return "cleanup_expanded";
     if(s.find(L"cleanup wim transaction scratch")!=s.npos)
         return "cleanup_residue";
+    // Distinct path-free labels prove that actual TC uses the direct writer.
+    if(s.find(L"fast wim: copy private archive")!=s.npos)return "wim_direct_copy";
+    if(s.find(L"fast wim: update metadata")!=s.npos)return "wim_direct_update";
+    if(s.find(L"fast wim: append resources")!=s.npos)return "wim_direct_append";
     if(s.find(L"copy")!=s.npos)return "copy";
     if(s.find(L"export")!=s.npos)return "export";
     if(s.find(L"apply")!=s.npos||s.find(L"extract")!=s.npos)return "apply";
