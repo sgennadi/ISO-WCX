@@ -7,6 +7,8 @@ on:
       - 'CMakeLists.txt'
       - 'qa/wimlib_wcx_driver.cpp'
       - 'qa/wimlib_direct_probe.py'
+      - 'qa/real_tc_fast_wim.py'
+      - 'qa/real_tc_host.py'
       - '.github/workflows/qa-wimlib-wcx.yml'
   workflow_dispatch:
 permissions:
@@ -37,6 +39,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Check real-host acceptance scripts
+        run: python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py
       - name: Download pinned upstream source and binary for QA only
         shell: pwsh
         run: |
