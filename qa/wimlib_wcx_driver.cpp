@@ -40,10 +40,11 @@ int wmain(int argc,wchar_t** argv) {
         const auto root=fs::absolute(argv[1]), plugin=fs::absolute(argv[2]);
         const std::wstring action=argv[3];
         const bool fallback=action==L"native-add"||action==L"native-delete";
-        const bool remove=action==L"delete"||action==L"native-delete";
+        const bool batch=action==L"batch-add"||action==L"batch-replace"||action==L"batch-delete";
+        const bool remove=action==L"delete"||action==L"native-delete"||action==L"batch-delete";
         const bool abort=action==L"cancel";
         require(remove||abort||action==L"add"||action==L"replace"||
-                action==L"native-add","bad fixture action");
+                action==L"native-add"||batch,"bad fixture action");
         HMODULE dll=LoadLibraryExW(plugin.c_str(),nullptr,
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
         require(dll!=nullptr,"cannot load WCX under test");
@@ -57,13 +58,17 @@ int wmain(int argc,wchar_t** argv) {
         // Match the same EDIT.TXT target used by independent DISM verification.
         wchar_t list[]=L"EDIT.TXT\0\0";
         wchar_t deletion[]=L"image2\\EDIT.TXT\0\0";
+        wchar_t batch_list[]=L"EDIT.TXT\0EDIT2.TXT\0\0";
+        wchar_t batch_deletion[]=L"image2\\EDIT.TXT\0image2\\EDIT2.TXT\0\0";
+        if(batch&&!remove)fs::copy_file(root/L"payload2.txt",root/L"EDIT2.TXT",
+                                 fs::copy_options::overwrite_existing);
         if(!remove)fs::copy_file(root/L"payload.txt",root/L"EDIT.TXT",
                                  fs::copy_options::overwrite_existing);
         cancel=abort;
         set_progress(INVALID_HANDLE_VALUE,&progress);
         const auto start=GetTickCount64();
-        const int rc=remove?erase(archive.data(),deletion):
-                     pack(archive.data(),sub.data(),source.data(),list,0);
+        const int rc=remove?erase(archive.data(),batch?batch_deletion:deletion):
+                     pack(archive.data(),sub.data(),source.data(),batch?batch_list:list,0);
         const auto elapsed=GetTickCount64()-start;
         set_progress(INVALID_HANDLE_VALUE,nullptr);
         std::cout<<"WCX rc="<<rc<<" fast="<<fast.load()<<" native="<<native.load()
