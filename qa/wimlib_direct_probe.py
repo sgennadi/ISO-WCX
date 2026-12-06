@@ -23,7 +23,7 @@ def digest(path):
 def dism(*args):
     subprocess.run(["dism.exe","/English",*map(str,args)],check=True,timeout=900)
 
-def main(exe,dll,root):
+def main(exe,dll,root,*,wcx=False):
     root.mkdir(parents=True,exist_ok=False)
     assert shutil.disk_usage(root).free>=40*GIB
     one,two=(root/"one",root/"two")
@@ -103,7 +103,43 @@ def main(exe,dll,root):
             verify(data)
         assert not list(root.glob(".iso-wcx-edit-*")),"stage left behind"
         print("PASS independent",action,flush=True)
+    if wcx:
+        # Test fallback in a separate tiny fixture. Do not expose the real
+        # library to modifications: temporarily rename the private QA copy.
+        small=root/"fallback"
+        small.mkdir()
+        src=small/"capture"
+        src.mkdir()
+        (src/"HELLO.TXT").write_bytes(b"preserve fallback index")
+        small_image=small/"fixture.wim"
+        dism("/Capture-Image",f"/ImageFile:{small_image}",f"/CaptureDir:{src}",
+             "/Name:One","/Compress:fast","/CheckIntegrity")
+        dism("/Append-Image",f"/ImageFile:{small_image}",f"/CaptureDir:{src}",
+             "/Name:Two","/CheckIntegrity")
+        (small/"payload.txt").write_bytes(b"fallback")
+        name="ISO-WCX-libwim-x86.dll" if dll.suffix.lower()==".wcx" else "ISO-WCX-libwim-x64.dll"
+        runtime=dll.parent/name
+        saved=runtime.with_suffix(".dll.qa-save")
+        assert runtime.is_file() and not saved.exists()
+        runtime.rename(saved)
+        try:
+            subprocess.run([str(exe),str(small),str(dll),"native-add"],check=True,timeout=300)
+            # A tampered DLL is never loaded, and must not prevent native fallback.
+            runtime.write_bytes(b"QA invalid non-executable DLL")
+            subprocess.run([str(exe),str(small),str(dll),"native-delete"],check=True,timeout=300)
+            dest=small/"applied"
+            dest.mkdir()
+            dism("/Apply-Image",f"/ImageFile:{small_image}","/Index:2",
+                 f"/ApplyDir:{dest}")
+            assert (dest/"HELLO.TXT").read_bytes()==b"preserve fallback index"
+            assert not (dest/"EDIT.TXT").exists()
+            assert not list(small.glob(".iso-wcx-edit-*"))
+            print("PASS WCX missing/tampered DLL fallback",flush=True)
+        finally:
+            if runtime.exists():
+                runtime.unlink()
+            saved.rename(runtime)
     print("PASS direct DLL edit/replace/delete/cancel and native DISM readback",flush=True)
 
 if __name__=="__main__":
-    main(*(Path(p).resolve() for p in sys.argv[1:4]))
+    main(*(Path(p).resolve() for p in sys.argv[1:4]),wcx="--wcx" in sys.argv[4:])
