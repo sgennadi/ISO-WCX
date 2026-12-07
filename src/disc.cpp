@@ -1397,6 +1397,9 @@ Disc::Disc(std::filesystem::path image,
             if(!panel_lease->identity())panel_lease.reset();
         }
         if(panel_lease) {
+            // Bind subsequent Source opens to the same fully qualified
+            // pathname even if Total Commander changes its working folder.
+            image_=panel_path;
             if(auto hit=optical_panel::find(panel_path,*panel_lease->identity())) {
                 entries_=hit->entries;
                 format_=hit->format;
