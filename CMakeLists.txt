@@ -370,6 +370,12 @@ if(BUILD_TESTING)
   target_include_directories(optical_edit_guard_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME universal_optical_protected_region_guard
            COMMAND optical_edit_guard_tests)
+  add_executable(optical_extent_index_tests tests/optical_extent_index.cpp)
+  target_include_directories(optical_extent_index_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_features(optical_extent_index_tests PRIVATE cxx_std_20)
+  add_test(NAME iso_extent_index_exhaustive_parity
+           COMMAND optical_extent_index_tests)
+  set_tests_properties(iso_extent_index_exhaustive_parity PROPERTIES TIMEOUT 120)
 endif()
 target_compile_features(iso_disc PUBLIC cxx_std_20)
 if(MSVC)
