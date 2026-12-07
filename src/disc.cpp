@@ -13,6 +13,7 @@
 #include "iso_wcx/virtual_archive.hpp"
 #ifdef _WIN32
 #include "iso_wcx/wim_archive.hpp"
+#include "iso_wcx/optical_panel_cache.hpp"
 #endif
 #include <algorithm>
 #include <array>
@@ -1213,6 +1214,13 @@ IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
     return view;
 }
 
+#ifdef _WIN32
+struct Disc::OpticalListingIdentity {
+    std::filesystem::path path;
+    OpticalPanelIdentity id;
+};
+#endif
+
 Disc::Disc(std::filesystem::path image,
            [[maybe_unused]] ArchiveOpenProgress open_progress)
     : image_(std::move(image)) {
@@ -1377,6 +1385,31 @@ Disc::Disc(std::filesystem::path image,
             return;
         }
     }
+#ifdef _WIN32
+    // Do not cache UDF, compressed containers, descriptor-backed tracks,
+    // network files, or any independent verifier's metadata.
+    std::unique_ptr<optical_panel::ReadLease> panel_lease;
+    std::filesystem::path panel_path;
+    if(open_progress && extension==L".iso") {
+        panel_path=std::filesystem::absolute(image_).lexically_normal();
+        if(optical_panel::local_ntfs(panel_path)) {
+            panel_lease=std::make_unique<optical_panel::ReadLease>(panel_path);
+            if(!panel_lease->identity())panel_lease.reset();
+        }
+        if(panel_lease) {
+            if(auto hit=optical_panel::find(panel_path,*panel_lease->identity())) {
+                entries_=hit->entries;
+                format_=hit->format;
+                optical_listing_identity_=std::make_shared<OpticalListingIdentity>(
+                    OpticalListingIdentity{panel_path,*panel_lease->identity()});
+                if(!open_progress(ArchiveOpenStatus{ArchiveOpenStatus::Phase::complete,
+                     0,0,static_cast<std::uint64_t>(entries_.size())}))
+                    throw ArchiveOpenCancelled{};
+                return;
+            }
+        }
+    }
+#endif
     Source source(image_);
     Udf udf(source);
     if(udf.parse()) {
@@ -1395,6 +1428,18 @@ Disc::Disc(std::filesystem::path image,
         }
     }
     if(!source.layout().empty())format_+=" / "+source.layout();
+#ifdef _WIN32
+    if(panel_lease && source.layout().empty() &&
+       (format_=="ISO 9660" || format_=="Joliet" ||
+        format_=="Rock Ridge" || format_=="ISO 9660 (Joliet fallback)")) {
+        if(!open_progress(ArchiveOpenStatus{ArchiveOpenStatus::Phase::complete,
+             0,0,static_cast<std::uint64_t>(entries_.size())}))
+            throw ArchiveOpenCancelled{};
+        optical_listing_identity_=std::make_shared<OpticalListingIdentity>(
+            OpticalListingIdentity{panel_path,*panel_lease->identity()});
+        optical_panel::remember(panel_path,*panel_lease->identity(),format_,entries_);
+    }
+#endif
     if(chd_audio_) {
         append_chd_audio_items(entries_,*chd_audio_);
         format_+=" / CDDA WAV tracks";
@@ -1413,6 +1458,17 @@ void Disc::release_wim_handles_for_edit() {
 bool Disc::copy(std::size_t index, const std::filesystem::path& output,
                 const std::function<bool(std::uint64_t)>& progress, bool test_only) const {
     require(index<entries_.size(),"invalid image entry index");
+#ifdef _WIN32
+    // Hold this lease until the read and destination commit finish. A
+    // stale panel must not reuse offsets against an edited/replaced ISO.
+    std::unique_ptr<optical_panel::ReadLease> lease;
+    if(optical_listing_identity_) {
+        lease=std::make_unique<optical_panel::ReadLease>(optical_listing_identity_->path);
+        require(lease->identity() &&
+                *lease->identity()==optical_listing_identity_->id,
+                "ISO changed after panel listing; reopen the archive");
+    }
+#endif
     const auto& entry=entries_[index];
     if(entry.directory){
         if(!test_only) {
