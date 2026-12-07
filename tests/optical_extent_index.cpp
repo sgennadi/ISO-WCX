@@ -67,14 +67,14 @@ int main() {
             std::vector<Range> random_ranges;
             for(unsigned i=0;i<512;++i) {
                 const Range r{rng()%1000000,rng()%2048,
-                              &owners[rng()%owners.size()]};
+                              &owners[static_cast<std::size_t>(rng()%owners.size())]};
                 random_ranges.push_back(r);
                 need(random_index.add(r.start,r.bytes,r.owner),"random add");
             }
             random_index.finish();
             for(unsigned i=0;i<1024;++i) {
                 const auto at=rng()%1100000,bytes=rng()%4096;
-                const auto which=rng()%(owners.size()+1);
+                const auto which=static_cast<std::size_t>(rng()%(owners.size()+1));
                 check(random_index,random_ranges,at,bytes,
                       which==owners.size()?nullptr:&owners[which]);
                 ++queries;
@@ -92,7 +92,7 @@ int main() {
         }
         large.finish();
         std::vector<std::size_t> selections;
-        for(unsigned i=0;i<4096;++i)selections.push_back(rng()%files);
+        for(unsigned i=0;i<4096;++i)selections.push_back(static_cast<std::size_t>(rng()%files));
         auto start=std::chrono::steady_clock::now();
         unsigned indexed_hits=0;
         for(const auto i:selections) {
