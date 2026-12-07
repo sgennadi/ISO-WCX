@@ -60,15 +60,7 @@ class LargeHost(Host):
             print("Screenshot failed:", e, flush=True)
 
     def wait_open(self):
-        def opened():
-            self.windows()
-            return next((e for e in self.events()
-                         if e.get("event") == "complete" and
-                         e.get("action") == "open" and
-                         e.get("format") == "wim" and
-                         e.get("code") == 0 and
-                         e.get("build") == os.environ["TC_QA_VERSION"]), None)
-        event = long_wait("real host WCX OpenArchive dispatch", opened, 240)
+        event = long_wait("real host WCX OpenArchive dispatch", self.open_event, 240)
         print("LARGE OPEN", event, "indicator observed:", self.seen_open, flush=True)
         if (self.archive.suffix.lower() == ".wim" and
                 event.get("elapsed_ms", 0) >= 2000 and not self.seen_open):

@@ -11,6 +11,8 @@ on:
       - 'qa/wimlib_direct_probe.py'
       - 'qa/real_tc_fast_wim.py'
       - 'qa/real_tc_host.py'
+      - 'qa/tc_journal.py'
+      - 'qa/test_tc_journal.py'
       - 'qa/package_fast_wim.py'
       - 'pluginst-preview.inf.in'
       - 'LICENSE'
@@ -46,7 +48,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check real-host acceptance scripts
-        run: python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py qa/package_fast_wim.py
+        run: |
+          python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py qa/package_fast_wim.py qa/tc_journal.py qa/test_tc_journal.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qa/test_tc_journal.py
       - name: Download pinned upstream source and binary for QA only
         shell: pwsh
         run: |

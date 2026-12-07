@@ -19,6 +19,7 @@ import traceback
 
 from pywinauto import Desktop
 import win32clipboard
+from tc_journal import read_completed_records, verified_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from test_images import B
@@ -236,18 +237,15 @@ class Host:
         post(self.main.handle, 1075, int(self.commands[name]))
 
     def events(self):
-        if not self.log.exists():
-            return []
-        return [json.loads(line) for line in
-                self.log.read_text(encoding="utf-8").splitlines()
-                if line.strip()]
+        return read_completed_records(self.log)
+
+    def open_event(self):
+        self.windows()
+        return verified_open(self.events(), self.archive.suffix.lstrip(".").lower(),
+                             self.env.get("TC_QA_VERSION", "0.21.2"))
 
     def wait_open(self):
-        def opened():
-            return any(e.get("event") == "complete" and
-                       e.get("action") == "open" and e.get("code") == 0
-                       for e in self.events())
-        wait_for("real host WCX OpenArchive dispatch", opened, 45)
+        wait_for("real host WCX OpenArchive dispatch", self.open_event, 45)
 
     def focus(self, side):
         self.cmd("cm_FocusLeft" if side == 1 else "cm_FocusRight")
