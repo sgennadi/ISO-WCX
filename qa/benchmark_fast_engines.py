@@ -153,6 +153,9 @@ def wim_open_bench(plugin,image,expected_min):
     op=dll.OpenArchiveW;op.argtypes=[c.POINTER(Open)];op.restype=c.c_void_p
     rd=dll.ReadHeaderExW;rd.argtypes=[c.c_void_p,c.POINTER(Header)];rd.restype=c.c_int
     cl=dll.CloseArchive;cl.argtypes=[c.c_void_p];cl.restype=c.c_int
+    process=dll.ProcessFileW
+    process.argtypes=[c.c_void_p,c.c_int,c.c_wchar_p,c.c_wchar_p]
+    process.restype=c.c_int
     samples=[]
     expected_names=None
     for i in range(4):
@@ -167,6 +170,10 @@ def wim_open_bench(plugin,image,expected_min):
                 if rc==10:break
                 assert rc==0,rc
                 names.append(header.FileName)
+                # WCX ReadHeaderExW only describes the current entry;
+                # ProcessFileW(PK_SKIP=0) advances the host cursor.
+                assert process(h,0,None,None)==0
+                assert len(names)<=1_000_000,"WCX listing exceeded safety bound"
             assert len(names)>=expected_min,len(names)
             if expected_names is None:expected_names=names
             else:assert names==expected_names
@@ -181,7 +188,7 @@ def wim_open_bench(plugin,image,expected_min):
             "entries":len(expected_names),
             "note":"Process cold open, then three repeated opens; OS disk cache not flushed."}
 
-def wim_bench(root, plugin, driver):
+def wim_bench(root, plugin, driver, save_edit_result):
     root.mkdir()
     assert shutil.disk_usage(root).free>=40*GIB
     one,two=root/"one",root/"two"
@@ -236,6 +243,7 @@ def wim_bench(root, plugin, driver):
     result["fixture_bytes"]=seed.stat().st_size
     # The last benchmark is in-process and must not hold a DLL lock while
     # the missing-DLL comparison renames its private runtime file.
+    save_edit_result(result)
     result["opening"]=wim_open_bench(plugin,seed,12000)
     return result
 
@@ -247,7 +255,10 @@ def main(plugin,iso_runner,wim_driver,root,output):
     try:
         result["iso"]=iso_bench(root/"iso",plugin,iso_runner)
         output.write_text(json.dumps(result,indent=2),encoding="utf-8")
-        result["wim"]=wim_bench(root/"wim",plugin,wim_driver)
+        def save_wim_edits(measured):
+            result["wim"]=measured
+            output.write_text(json.dumps(result,indent=2),encoding="utf-8")
+        result["wim"]=wim_bench(root/"wim",plugin,wim_driver,save_wim_edits)
         output.write_text(json.dumps(result,indent=2),encoding="utf-8")
         print(json.dumps(result,indent=2),flush=True)
     finally:
