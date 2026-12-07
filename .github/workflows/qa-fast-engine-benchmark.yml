@@ -1,0 +1,93 @@
+name: Paired WCX engine performance benchmark
+on:
+  push:
+    branches: [feature/fast-edit-engine-v0213-20261206]
+    paths:
+      - '.github/workflows/qa-fast-engine-benchmark.yml'
+      - 'qa/benchmark_fast_engines.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate benchmark script
+        run: python -m py_compile qa/benchmark_fast_engines.py
+      - name: Download pinned upstream source and binary for QA only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'wimlib-direct'
+          New-Item -ItemType Directory $root | Out-Null
+          $base = 'https://wimlib.net/downloads/'
+          $archive = 'wimlib-1.14.5-windows-x86_64-bin.zip'
+          $zip = Join-Path $root $archive
+          $src = Join-Path $root 'wimlib-1.14.5.tar.gz'
+          # Published checksums: https://wimlib.net/forums/viewtopic.php?p=2219
+          Invoke-WebRequest -Uri ($base + $archive) -OutFile $zip -TimeoutSec 120
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265') { throw 'Upstream binary hash mismatch' }
+          Invoke-WebRequest -Uri ($base + 'wimlib-1.14.5.tar.gz') -OutFile $src -TimeoutSec 120
+          if ((Get-FileHash $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194') { throw 'Upstream source hash mismatch' }
+          Expand-Archive $zip (Join-Path $root 'bin')
+          tar -xzf $src -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed' }
+          $header = @(Get-ChildItem (Join-Path $root 'wimlib-1.14.5') -Filter wimlib.h -Recurse -File)
+          if ($header.Count -ne 1) { throw 'Ambiguous upstream header' }
+          $dll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'libwim-*.dll' -Recurse -File)
+          if ($dll.Count -ne 1) { throw 'Expected exactly one upstream libwim DLL' }
+          Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_HEADER=$($header[0].DirectoryName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_DLL=$($dll[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build actual RC WCX with optional backend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=21 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+          if ($LASTEXITCODE -ne 0) { throw 'WCX configuration failed' }
+          cmake --build build-fast --config Release --target ISO-WCX wcx_iso_edit_runner --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
+          $plugin = (Resolve-Path 'build-fast/Release/ISO-WCX.wcx64').Path
+          $runtime = Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-x64.dll'
+          Copy-Item $env:QA_DLL $runtime
+          "QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Compile matching WCX ABI driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $exe = Join-Path $env:QA_ROOT 'wcx-driver.exe'
+          $source = Join-Path $pwd 'qa\wimlib_wcx_driver.cpp'
+          $cmd = Join-Path $env:QA_ROOT 'compile-driver.cmd'
+          @(
+            '@echo off'
+            ('call "' + $vcvars + '" x64')
+            'if errorlevel 1 exit /b 1'
+            ('cl /nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE "' + $source + '" /Fe:"' + $exe + '"')
+            'exit /b %errorlevel%'
+          ) | Set-Content $cmd -Encoding ascii
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'WCX driver compile failed' }
+      - name: Paired ISO and WIM benchmark with independent verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/benchmark_fast_engines.py $env:QA_PLUGIN (Resolve-Path 'build-fast/Release/wcx_iso_edit_runner.exe').Path (Join-Path $env:QA_ROOT 'wcx-driver.exe') (Join-Path $env:QA_ROOT 'benchmark') (Join-Path $pwd 'benchmark.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Benchmark or independent readback failed' }
+      - name: Retain measured results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wcx-engine-benchmark-x64
+          path: benchmark.json
+          if-no-files-found: warn
+          retention-days: 30
