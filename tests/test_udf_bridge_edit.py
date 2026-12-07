@@ -912,6 +912,33 @@ def main(editor,inspector):
                 jr+=iso_record(303,5,0,'hello;1'.encode('utf-16-be'))
                 jr+=iso_record(305,5,0,'keep;1'.encode('utf-16-be'))
                 common[22*B:23*B]=jr.ljust(B,b'\0')
+            # Equal-length reverse-order batch: physical staging must sort
+            # the requests and preserve every byte outside both payloads.
+            batch_image=root/f'equal-batch-{j}.iso'
+            batch_image.write_bytes(common)
+            first_equal=root/f'first-equal-{j}.bin'
+            second_equal=root/f'second-equal-{j}.bin'
+            first_equal.write_bytes(b'EARTH')
+            second_equal.write_bytes(b'SAVED')
+            expected_equal=bytearray(common)
+            expected_equal[303*B:303*B+5]=b'EARTH'
+            expected_equal[305*B:305*B+5]=b'SAVED'
+            run([editor,str(batch_image),'batch','add','keep',str(second_equal),
+                 'add','hello',str(first_equal)])
+            assert batch_image.read_bytes()==expected_equal
+            assert read_image(batch_image)=={'hello':b'EARTH','keep':b'SAVED'}
+            if j:
+                assert read_image(batch_image,True)=={'hello':b'EARTH','keep':b'SAVED'}
+            batch_target=root/f'equal-batch-readback-{j}'
+            run([inspector,str(batch_image),'--extract',str(batch_target)])
+            assert (batch_target/'hello').read_bytes()==b'EARTH'
+            assert (batch_target/'keep').read_bytes()==b'SAVED'
+            assert not list(root.glob('.iso-wcx-edit-*'))
+            run([editor,str(batch_image),'batch','add','keep',str(second_equal),
+                 'add','keep',str(first_equal)],expected=1)
+            assert batch_image.read_bytes()==expected_equal
+            assert not list(root.glob('.iso-wcx-edit-*'))
+
             # Existing fragmented shared files must survive a Type-1
             # tree remaster. Two UDF ShortADs and three optical records
             # describe the same ordered, physically nonmonotonic data.

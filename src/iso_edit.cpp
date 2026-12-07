@@ -2233,39 +2233,74 @@ void edit_iso_udf_bridge_equal_length(
     }
     need(!patches.empty(),"empty ISO/UDF Bridge replacement list");
 
-    // Full sibling copy and byte-restricted patches: no UDF/ISO metadata,
-    // file extents or boot sectors are modified by this operation.
+    // Sort and revalidate the authorized physical plan before any staging.
+    // A buffered stage writes original gaps and new payloads exactly once;
+    // a successful COW clone needs only the authorized payload writes.
+    std::sort(patches.begin(),patches.end(),[](const auto& a,const auto& b){
+        return a.at<b.at;
+    });
+    std::uint64_t end=0;
+    for(const auto& patch:patches) {
+        need(patch.bytes && end<=patch.at && patch.at<=iso.size &&
+             patch.bytes<=iso.size-patch.at,"invalid bridge patch plan");
+        end=patch.at+patch.bytes;
+    }
     EditTransaction tx(path);
-    auto out=prepare_iso_stage(tx,path,iso.file,iso.size,progress);
-    Bytes chunk(1024*1024);
-    for(const auto& item:patches) {
-        edit_tick(progress);
-        out.clear();
-        out.seekp(static_cast<std::streamoff>(item.at),std::ios::beg);
-        need(bool(out),"cannot seek staged bridge extent");
-        std::ifstream source(item.source,std::ios::binary);
-        need(bool(source),"cannot open bridge replacement data");
-        auto remaining=item.bytes;
+    edit_tick(progress);
+    tx.assert_source_unchanged();
+    const bool cloned=!image_stage_clone_disabled("ISO_WCX_ISO_FORCE_BUFFERED_STAGE") &&
+                      try_clone_image_stage(path,tx.output,iso.size);
+    edit_tick(progress);
+    auto mode=std::ios::in|std::ios::out|std::ios::binary;
+    if(!cloned)mode|=std::ios::trunc;
+    std::fstream out(tx.output,mode);
+    need(bool(out),"cannot create private ISO/UDF bridge stage");
+    constexpr std::uint64_t max_chunk=4u*1024u*1024u;
+    std::vector<char> chunk(static_cast<std::size_t>(std::min(iso.size,max_chunk)));
+    const auto transfer=[&](std::istream& input,std::uint64_t remaining) {
         while(remaining) {
             edit_tick(progress);
-            const auto n=static_cast<std::size_t>(
+            const auto n=static_cast<std::streamsize>(
                 std::min<std::uint64_t>(remaining,chunk.size()));
-            source.read(reinterpret_cast<char*>(chunk.data()),
-                        static_cast<std::streamsize>(n));
-            need(bool(source),"replacement file shortened during bridge edit");
-            out.write(reinterpret_cast<const char*>(chunk.data()),
-                      static_cast<std::streamsize>(n));
-            need(bool(out),"cannot write replacement UDF bridge data");
-            remaining-=n;
+            input.read(chunk.data(),n);
+            need(bool(input) && input.gcount()==n,
+                 "source shortened during bridge staging");
+            out.write(chunk.data(),n);
+            need(bool(out),"cannot write staged ISO/UDF bridge");
+            remaining-=static_cast<std::uint64_t>(n);
         }
+    };
+    const auto gap=[&](std::uint64_t at,std::uint64_t bytes) {
+        if(!bytes)return;
+        iso.file.clear();
+        iso.file.seekg(static_cast<std::streamoff>(at));
+        need(bool(iso.file),"cannot seek original bridge extent");
+        transfer(iso.file,bytes);
+    };
+    std::uint64_t cursor=0;
+    for(const auto& patch:patches) {
+        edit_tick(progress);
+        if(cloned) {
+            out.clear();
+            out.seekp(static_cast<std::streamoff>(patch.at));
+            need(bool(out),"cannot seek staged bridge extent");
+        } else gap(cursor,patch.at-cursor);
+        std::ifstream source(patch.source,std::ios::binary);
+        need(bool(source),"cannot open bridge replacement data");
+        transfer(source,patch.bytes);
+        need(source.peek()==std::char_traits<char>::eof() && !source.bad(),
+             "bridge replacement source grew or became unreadable");
+        cursor=patch.at+patch.bytes;
     }
+    if(!cloned)gap(cursor,iso.size-cursor);
+    tx.assert_source_unchanged();
     out.flush();
     need(bool(out),"staged bridge flush failed");
     out.close();
     iso.file.close();
 
     // Independently reparse both namespaces in the staged image and
-    // compare every requested replacement, byte for byte.
+    // confirm that the requested files retain their original physical map.
     {
         Image primary(tx.output,true);
         need(primary.udf_bridge && primary.size==iso.size &&
@@ -2274,7 +2309,6 @@ void edit_iso_udf_bridge_equal_length(
              "staged image lost its ISO/UDF bridge or partition descriptors");
         const Disc checked(tx.output);
         need(checked.format()=="UDF","staged UDF could not be validated");
-        std::ifstream staged(tx.output,std::ios::binary);
         for(const auto& item:patches) {
             const auto v=std::find_if(checked.items().begin(),checked.items().end(),
                 [&](const Item& entry) {
@@ -2282,45 +2316,18 @@ void edit_iso_udf_bridge_equal_length(
                 });
             need(v!=checked.items().end() && v->size==item.bytes &&
                  v->inline_data.empty() && v->extents.size()==1 &&
+                 !v->extents[0].sparse && v->extents[0].length==item.bytes &&
                  v->extents[0].offset==item.at,
                  "staged UDF bridge file map changed");
-            std::ifstream input(item.source,std::ios::binary);
-            need(bool(input),"cannot reopen bridge verification source");
-            staged.clear();
-            staged.seekg(static_cast<std::streamoff>(item.at));
-            auto remain=item.bytes;
-            Bytes from_file(chunk.size()),from_stage(chunk.size());
-            while(remain) {
-                edit_tick(progress);
-                const auto n=static_cast<std::size_t>(
-                    std::min<std::uint64_t>(remain,chunk.size()));
-                input.read(reinterpret_cast<char*>(from_file.data()),
-                           static_cast<std::streamsize>(n));
-                staged.read(reinterpret_cast<char*>(from_stage.data()),
-                            static_cast<std::streamsize>(n));
-                need(bool(input) && bool(staged) &&
-                     std::equal(from_file.begin(),
-                                from_file.begin()+static_cast<std::ptrdiff_t>(n),
-                                from_stage.begin()),
-                     "ISO/UDF staged data differs from replacement source");
-                remain-=n;
-            }
         }
     }
-    // Independently compare all bytes outside the replacement payloads.
-    // This includes GPT backups beyond the declared ISO volume.
-    std::sort(patches.begin(),patches.end(),[](const auto& a,const auto& b){
-        return a.at<b.at;
-    });
-    OpticalEditGuard unchanged(iso.size);
-    std::uint64_t end=0;
-    for(const auto& patch:patches) {
-        need(end<=patch.at,"overlapping bridge patches");
-        unchanged.protect(end,patch.at-end);
-        end=patch.at+patch.bytes;
-    }
-    unchanged.protect(end,iso.size-end);
-    unchanged.verify(path,tx.output,progress);
+    // One complete forward pass also compares the protected MBR/GPT,
+    // ISO/Joliet, UDF and El Torito bytes, including trailing sectors.
+    std::vector<OpticalOverlay> overlays;
+    overlays.reserve(patches.size());
+    for(const auto& patch:patches)
+        overlays.push_back({patch.at,patch.bytes,&patch.source,{}});
+    verify_optical_overlay(path,tx.output,iso.size,overlays,progress);
     tx.commit(progress);
 }
 // Native Universal Optical Edit Guard.  ISO9660/Joliet and boot data are
