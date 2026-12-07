@@ -251,6 +251,38 @@ def main(binary, reader=None):
             assert read_image(image)['HELLO.TXT']==b'RENEW'
             if joliet:
                 assert read_image(image,True)[target]==b'RENEW'
+        # A shorter replacement can reuse its old extent in plain ISO.
+        # Apart from the new payload and both-endian length fields, every
+        # byte (including old payload tail, path tables and padding) stays.
+        for joliet in (False,True):
+            original=fixture(joliet=joliet)
+            image.write_bytes(original)
+            source.write_bytes(b'NEW')
+            target='café.txt' if joliet else 'HELLO.TXT'
+            run('add',target)
+            expected=bytearray(original)
+            expected[21*B:21*B+3]=b'NEW'
+            # Dot/dotdot records occupy 34 bytes each in both namespaces.
+            for directory in ((20,22) if joliet else (20,)):
+                both(expected,directory*B+68+10,3)
+            assert image.read_bytes()==expected,'shorter replacement changed unrelated ISO bytes'
+            assert read_image(image)['HELLO.TXT']==b'NEW'
+            if joliet:
+                assert read_image(image,True)[target]==b'NEW'
+            source.write_bytes(b'NO')
+            result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                                   'add',target,str(source)],
+                                  capture_output=True,text=True,timeout=90)
+            assert result.returncode==3,(result.stdout,result.stderr)
+            assert image.read_bytes()==expected
+            assert not list(root.glob('.iso-wcx-edit-*'))
+            # A growing replacement must use the older remaster route.
+            source.write_bytes(b'longer payload')
+            run('add',target)
+            assert len(image.read_bytes())>len(original)
+            assert read_image(image)['HELLO.TXT']==source.read_bytes()
+            if joliet:
+                assert read_image(image,True)[target]==source.read_bytes()
         source.write_bytes(b'new content'*1000)
         # Native multi-change API must reject duplicate/case-colliding
         # operations and a delete+create under the deleted parent BEFORE
