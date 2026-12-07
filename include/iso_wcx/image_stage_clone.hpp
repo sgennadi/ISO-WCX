@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -33,10 +35,31 @@ inline bool image_stage_clone_disabled(const char* name) {
 #endif
 }
 
+#ifdef _WIN32
+namespace detail {
+inline constexpr std::uint64_t image_clone_alignment=64u*1024u;
+inline bool copy_image_stage_tail(HANDLE source,HANDLE dest,
+                                  std::uint64_t offset,DWORD bytes) {
+    if(bytes==0)return true;
+    if(bytes>=image_clone_alignment ||
+       offset>static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())-bytes)
+        return false;
+    LARGE_INTEGER position{};
+    position.QuadPart=static_cast<LONGLONG>(offset);
+    std::array<unsigned char,image_clone_alignment> buffer{};
+    DWORD read=0,written=0;
+    return SetFilePointerEx(source,position,nullptr,FILE_BEGIN)!=0 &&
+           SetFilePointerEx(dest,position,nullptr,FILE_BEGIN)!=0 &&
+           ReadFile(source,buffer.data(),bytes,&read,nullptr)!=0 && read==bytes &&
+           WriteFile(dest,buffer.data(),bytes,&written,nullptr)!=0 && written==bytes;
+}
+}
+#endif
+
 // Only clone into a newly created private sibling. Never use hardlinks.
 // Failed clones are removed before the caller's conventional copy fallback.
 // A caller must still verify the source identity and validate the stage.
-// Windows intentionally falls back for non-64 KiB-aligned lengths.
+// Windows clones an aligned prefix and copies any short tail normally.
 inline bool try_clone_image_stage(const std::filesystem::path& original,
                                  const std::filesystem::path& staged,
                                  std::uint64_t size) {
@@ -64,10 +87,10 @@ inline bool try_clone_image_stage(const std::filesystem::path& original,
     return false;
 #elif defined(_WIN32)
     // ReFS and supported NTFS block cloning require aligned offsets and
-    // lengths. 2-KiB-only tail images fall back to ordinary sparse copy.
-    constexpr std::uint64_t alignment=64u*1024u;
+    // lengths. Copy a short unaligned tail after the aligned prefix.
+    constexpr auto alignment=detail::image_clone_alignment;
     constexpr std::uint64_t chunk=64u*1024u*1024u;
-    if(size==0 || size%alignment!=0 ||
+    if(size<alignment ||
        size>static_cast<std::uint64_t>(
            std::numeric_limits<LONGLONG>::max()))return false;
     const HANDLE source=CreateFileW(
@@ -94,8 +117,9 @@ inline bool try_clone_image_stage(const std::filesystem::path& original,
     end.QuadPart=static_cast<LONGLONG>(size);
     bool cloned=SetFilePointerEx(dest,end,nullptr,FILE_BEGIN)!=0 &&
                 SetEndOfFile(dest)!=0;
-    for(std::uint64_t offset=0;cloned && offset<size;) {
-        const auto length=std::min<std::uint64_t>(size-offset,chunk);
+    const auto prefix=size-size%alignment;
+    for(std::uint64_t offset=0;cloned && offset<prefix;) {
+        const auto length=std::min<std::uint64_t>(prefix-offset,chunk);
         DUPLICATE_EXTENTS_DATA data{};
         data.FileHandle=source;
         data.SourceFileOffset.QuadPart=static_cast<LONGLONG>(offset);
@@ -107,6 +131,8 @@ inline bool try_clone_image_stage(const std::filesystem::path& original,
                                &returned,nullptr)!=0;
         offset+=length;
     }
+    if(cloned)cloned=detail::copy_image_stage_tail(source,dest,prefix,
+        static_cast<DWORD>(size-prefix));
     const bool closed_dest=CloseHandle(dest)!=0;
     CloseHandle(source);
     if(cloned && closed_dest &&
