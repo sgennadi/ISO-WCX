@@ -88,6 +88,36 @@ int main() {
         }
         require(readback=="panel-cache fixture","cache-hit extraction differs");
         cached.release_handles_for_edit();
+
+        // A thread impersonation token must never reuse names cached by
+        // the process identity, even if the token happens to have the
+        // same user and read permissions. Revert before any later test.
+        HANDLE process_token=nullptr,thread_token=nullptr;
+        require(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE,
+                                 &process_token)!=0,"open process token");
+        const BOOL duplicated=DuplicateToken(process_token,SecurityImpersonation,
+                                              &thread_token);
+        CloseHandle(process_token);
+        require(duplicated!=0,"duplicate impersonation token");
+        struct RevertGuard {
+            HANDLE token;
+            ~RevertGuard(){RevertToSelf();CloseHandle(token);}
+        };
+        {
+            RevertGuard revert{thread_token};
+            require(SetThreadToken(nullptr,thread_token)!=0,"set impersonation token");
+            scanned=false;
+            WimArchive impersonated(original,0,scan,true);
+            require(scanned && has(impersonated,"image1/FIRST.TXT"),
+                    "impersonated thread reused process metadata cache");
+        }
+        scanned=false;
+        {
+            WimArchive normal(original,0,scan,true);
+            require(!scanned && has(normal,"image1/FIRST.TXT"),
+                    "impersonated open polluted process cache");
+        }
+
         bool cancelled=false;
         try {
             WimArchive abort(original,0,[](const auto& status){
