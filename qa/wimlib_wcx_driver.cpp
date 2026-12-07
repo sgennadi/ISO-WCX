@@ -41,10 +41,13 @@ int wmain(int argc,wchar_t** argv) {
         const std::wstring action=argv[3];
         const bool fallback=action==L"native-add"||action==L"native-delete";
         const bool batch=action==L"batch-add"||action==L"batch-replace"||action==L"batch-delete";
-        const bool remove=action==L"delete"||action==L"native-delete"||action==L"batch-delete";
-        const bool abort=action==L"cancel";
+        const bool multi=action==L"multi-add"||action==L"multi-replace"||
+                         action==L"multi-delete"||action==L"multi-cancel";
+        const bool remove=action==L"delete"||action==L"native-delete"||
+                          action==L"batch-delete"||action==L"multi-delete";
+        const bool abort=action==L"cancel"||action==L"multi-cancel";
         require(remove||abort||action==L"add"||action==L"replace"||
-                action==L"native-add"||batch,"bad fixture action");
+                action==L"native-add"||batch||multi,"bad fixture action");
         HMODULE dll=LoadLibraryExW(plugin.c_str(),nullptr,
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
         require(dll!=nullptr,"cannot load WCX under test");
@@ -60,6 +63,18 @@ int wmain(int argc,wchar_t** argv) {
         wchar_t deletion[]=L"image2\\EDIT.TXT\0\0";
         wchar_t batch_list[]=L"EDIT.TXT\0EDIT2.TXT\0\0";
         wchar_t batch_deletion[]=L"image2\\EDIT.TXT\0image2\\EDIT2.TXT\0\0";
+        wchar_t multi_list[]=L"image1\\EDIT.TXT\0image2\\EDIT.TXT\0\0";
+        if(multi) {
+            sub.clear();
+            if(!remove) {
+                fs::create_directories(root/L"image1");
+                fs::create_directories(root/L"image2");
+                fs::copy_file(root/L"payload.txt",root/L"image1"/L"EDIT.TXT",
+                              fs::copy_options::overwrite_existing);
+                fs::copy_file(root/L"payload2.txt",root/L"image2"/L"EDIT.TXT",
+                              fs::copy_options::overwrite_existing);
+            }
+        }
         if(batch&&!remove)fs::copy_file(root/L"payload2.txt",root/L"EDIT2.TXT",
                                  fs::copy_options::overwrite_existing);
         if(!remove)fs::copy_file(root/L"payload.txt",root/L"EDIT.TXT",
@@ -67,8 +82,8 @@ int wmain(int argc,wchar_t** argv) {
         cancel=abort;
         set_progress(INVALID_HANDLE_VALUE,&progress);
         const auto start=GetTickCount64();
-        const int rc=remove?erase(archive.data(),batch?batch_deletion:deletion):
-                     pack(archive.data(),sub.data(),source.data(),batch?batch_list:list,0);
+        const int rc=remove?erase(archive.data(),multi?multi_list:batch?batch_deletion:deletion):
+                     pack(archive.data(),sub.data(),source.data(),multi?multi_list:batch?batch_list:list,0);
         const auto elapsed=GetTickCount64()-start;
         set_progress(INVALID_HANDLE_VALUE,nullptr);
         std::cout<<"WCX rc="<<rc<<" fast="<<fast.load()<<" native="<<native.load()
