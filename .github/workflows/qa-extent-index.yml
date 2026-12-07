@@ -1,0 +1,38 @@
+name: ISO extent index differential QA
+on:
+  push:
+    branches: [feature/iso-extent-index-qa-20261207]
+    paths:
+      - 'include/iso_wcx/optical_extent_index.hpp'
+      - 'tests/optical_extent_index.cpp'
+      - '.github/workflows/qa-extent-index.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile and compare against exhaustive scan
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude tests/optical_extent_index.cpp -o extent-index-test
+          ./extent-index-test
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile and compare against exhaustive scan
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }} || exit /b 1
+          cl /std:c++20 /O2 /EHsc /W4 /WX /Iinclude tests\optical_extent_index.cpp /Fe:extent-index-test.exe || exit /b 1
+          extent-index-test.exe
