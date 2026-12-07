@@ -169,6 +169,84 @@ int main() {
             require(stopped,"large guard ignored mid-stream cancellation");
         }
 
+        // Complete, forward-only overlay verification: metadata, multi-buffer
+        // payload, gaps and tail are all independently compared.
+        {
+            constexpr std::size_t chunk=4u*1024u*1024u;
+            const auto src=folder/"overlay-original.iso";
+            const auto stage=folder/"overlay-stage.iso";
+            const auto payload=folder/"overlay-payload.bin";
+            const std::string baseline(2*chunk+71,'A');
+            const std::string replacement(chunk+13,'R');
+            const std::vector<unsigned char> field{1,2,3,4,5,6,7,8};
+            constexpr std::size_t metadata_at=9,payload_at=chunk-5;
+            auto updated=baseline;
+            updated.replace(metadata_at,field.size(),
+                reinterpret_cast<const char*>(field.data()),field.size());
+            updated.replace(payload_at,replacement.size(),replacement);
+            put(src,baseline);
+            put(payload,replacement);
+            put(stage,updated);
+            const std::vector<iso_wcx::OpticalOverlay> plan{
+                {metadata_at,field.size(),nullptr,field},
+                {payload_at,replacement.size(),&payload,{}}};
+            const auto verify=[&](const auto& writes) {
+                iso_wcx::verify_optical_overlay(src,stage,baseline.size(),writes);
+            };
+            verify(plan);
+            const auto reject=[&](const auto& writes) {
+                bool failed=false;
+                try{verify(writes);}
+                catch(const iso_wcx::EditUnsupported&){failed=true;}
+                require(failed,"invalid optical overlay accepted");
+            };
+            for(const auto offset:{std::size_t(0),metadata_at,metadata_at+7,
+                     payload_at-1,payload_at,payload_at+chunk-1,
+                     payload_at+chunk,payload_at+replacement.size()-1,
+                     payload_at+replacement.size(),baseline.size()-1}) {
+                auto corrupted=updated;
+                corrupted[offset]^=1;
+                put(stage,corrupted);
+                reject(plan);
+            }
+            put(stage,updated);
+            auto invalid=plan;
+            invalid[1].at=metadata_at+1;
+            reject(invalid);
+            invalid=plan;
+            invalid[1].bytes=baseline.size();
+            reject(invalid);
+            invalid=plan;
+            invalid[0].bytes=0;
+            reject(invalid);
+            invalid=plan;
+            invalid[0].source=&payload;
+            reject(invalid);
+            put(payload,replacement+"X");
+            reject(plan);
+            put(payload,replacement.substr(1));
+            reject(plan);
+            put(payload,replacement);
+            put(stage,updated+"X");
+            reject(plan);
+            put(stage,updated.substr(1));
+            reject(plan);
+            put(stage,updated);
+            unsigned ticks=0;
+            bool stopped=false;
+            try{iso_wcx::verify_optical_overlay(src,stage,baseline.size(),
+                     plan,[&]{return ++ticks<4;});}
+            catch(const iso_wcx::EditCancelled&){stopped=true;}
+            require(stopped,"overlay verification ignored cancellation");
+            verify(plan);
+            // An empty replacement plan must compare the entire original.
+            const std::vector<iso_wcx::OpticalOverlay> empty;
+            reject(empty);
+            put(stage,baseline);
+            verify(empty);
+            std::cout<<"PASS full optical overlay readback, corruption, bounds, growth and cancel\n";
+        }
+
         require(fs::file_size(original)==bytes.size(),
                 "original fixture was damaged");
         probe_exclusive(original,"before-cleanup");

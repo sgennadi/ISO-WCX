@@ -2113,46 +2113,17 @@ bool edit_iso_equal_length(
             }
         }
     }
-    // Verify every byte outside the requested file extents, including MBR,
-    // all ISO/Joliet metadata, hidden vendor sectors, boot data and padding.
-    OpticalEditGuard unchanged(image.size);
-    EditProtectedRanges allowed;
-    for(const auto& patch:patches)allowed.emplace_back(patch.at,patch.bytes);
-    for(const auto& [at,field]:length_fields)allowed.emplace_back(at,field.size());
-    std::sort(allowed.begin(),allowed.end());
-    std::uint64_t end=0;
-    for(const auto& [at,bytes]:allowed) {
-        need(end<=at,"overlapping staged ISO mutations");
-        unchanged.protect(end,at-end);
-        end=at+bytes;
-    }
-    unchanged.protect(end,image.size-end);
-    unchanged.verify(path,tx.output,progress);
-    // Close both verification streams before MoveFileExW. An open staged
-    // stream can deny FILE_SHARE_DELETE and prevent the atomic rename.
-    {
-    std::ifstream staged(tx.output,std::ios::binary);
-    need(bool(staged),"cannot read staged hybrid ISO");
-    std::vector<char> first(data.size()),second(data.size());
-    for(const auto& patch:patches) {
-        std::ifstream input(patch.source,std::ios::binary);
-        need(bool(input),"cannot reopen hybrid F5 source");
-        staged.clear();staged.seekg(static_cast<std::streamoff>(patch.at));
-        need(bool(staged),"cannot locate hybrid file after staging");
-        for(auto left=patch.bytes;left;) {
-            edit_tick(progress);
-            const auto n=static_cast<std::streamsize>(
-                std::min<std::uint64_t>(left,first.size()));
-            input.read(first.data(),n);
-            staged.read(second.data(),n);
-            need(input.gcount()==n && staged.gcount()==n &&
-                 std::memcmp(first.data(),second.data(),
-                             static_cast<std::size_t>(n))==0,
-                 "staged hybrid file differs from its F5 source");
-            left-=static_cast<std::uint64_t>(n);
-        }
-    }
-    }
+    // Read back every byte in physical order: original gaps, literal size
+    // fields and replacement payloads. Keep independent parsing above and
+    // all transaction source identity and commit checks unchanged.
+    std::vector<OpticalOverlay> overlays;
+    overlays.reserve(writes.size());
+    for(const auto& mutation:writes)
+        overlays.push_back({mutation.at,mutation.bytes,
+            mutation.payload ? &mutation.payload->source : nullptr,
+            mutation.field ? std::span<const unsigned char>(*mutation.field) :
+                             std::span<const unsigned char>{}});
+    verify_optical_overlay(path,tx.output,image.size,overlays,progress);
     tx.commit(progress);
     return true;
 }
