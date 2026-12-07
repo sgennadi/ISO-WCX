@@ -605,6 +605,12 @@ if(WIN32)
     add_executable(wcx_packed_smoke tests/wcx_packed_smoke.cpp)
     add_executable(wcx_wim_smoke tests/wcx_wim_smoke.cpp)
     target_link_libraries(wcx_wim_smoke PRIVATE iso_disc advapi32)
+    add_executable(wim_panel_cache_windows_tests tests/wim_panel_cache_windows.cpp)
+    target_link_libraries(wim_panel_cache_windows_tests PRIVATE iso_disc)
+    add_test(NAME wim_panel_metadata_cache_identity_and_invalidation
+      COMMAND wim_panel_cache_windows_tests)
+    set_tests_properties(wim_panel_metadata_cache_identity_and_invalidation
+      PROPERTIES TIMEOUT 120)
     # Dedicated desktop regression: force the legacy window in this test
     # executable only. A CTest timeout makes any destructor hang a failure.
     add_executable(wim_open_indicator_windows_tests
