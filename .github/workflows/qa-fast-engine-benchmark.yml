@@ -1,7 +1,7 @@
 name: Paired WCX engine performance benchmark
 on:
   push:
-    branches: [feature/fast-edit-engine-v0213-20261206, feature/iso-panel-metadata-cache-20261207]
+    branches: [feature/fast-edit-engine-v0213-20261206, feature/iso-panel-metadata-cache-20261207, feature/wim-cache-hardening-20261207]
     paths:
       - '.github/workflows/qa-fast-engine-benchmark.yml'
       - 'qa/benchmark_fast_engines.py'
@@ -49,7 +49,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=28 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=32 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
           if ($LASTEXITCODE -ne 0) { throw 'WCX configuration failed' }
           cmake --build build-fast --config Release --target ISO-WCX wcx_iso_edit_runner --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
@@ -83,11 +83,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -u qa/benchmark_fast_engines.py $env:QA_PLUGIN (Resolve-Path 'build-fast/Release/wcx_iso_edit_runner.exe').Path (Join-Path $env:QA_ROOT 'wcx-driver.exe') (Join-Path $env:QA_ROOT 'benchmark') (Join-Path $pwd 'benchmark.json')
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark or independent readback failed' }
+      - name: Record exact benchmark provenance
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path benchmark.json) {
+            python -c "import json, os; from pathlib import Path; p=Path('benchmark.json'); d=json.loads(p.read_text(encoding='utf-8')); d['source_commit']=os.environ['GITHUB_SHA']; d['benchmark_build_number']=32; p.write_text(json.dumps(d,indent=2),encoding='utf-8')"
+            if ($LASTEXITCODE -ne 0) { throw 'Benchmark provenance update failed' }
+          }
       - name: Retain measured results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: wcx-engine-benchmark-x64
+          name: wcx-engine-benchmark-B32-x64
           path: benchmark.json
           if-no-files-found: warn
           retention-days: 30
