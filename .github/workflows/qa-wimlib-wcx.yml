@@ -79,7 +79,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cmake -S . -B build-fast -G "Visual Studio 18 2026" -A ${{ matrix.platform }} -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=${{ github.run_number }} -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
           if ($LASTEXITCODE -ne 0) { throw 'WCX configuration failed' }
-          cmake --build build-fast --config Release --target ISO-WCX archive_edit_fixture disc_inspect wcx_iso_edit_runner wcx_packed_smoke optical_edit_guard_tests edit_transaction_source_identity_tests --parallel 2
+          cmake --build build-fast --config Release --target ISO-WCX archive_edit_fixture disc_inspect wcx_iso_edit_runner wcx_packed_smoke optical_edit_guard_tests edit_transaction_source_identity_tests wim_panel_cache_windows_tests --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
           $plugin = (Resolve-Path 'build-fast/Release/ISO-WCX.${{ matrix.suffix }}').Path
           $runtime = Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-${{ matrix.arch }}.dll'
@@ -89,7 +89,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $pattern = '^(iso_transactional_edit|udf_bridge_same_length_edit|universal_iso_udf_boot_preserving_edit|udf_stage_clone_sparse_parity|udf_type1_native_resize_delete|udf_type1_atomic_batch_create|udf_type1_atomic_mixed_batch|universal_optical_protected_region_guard|iso_wim_source_ntfs_identity_and_mutation_guard|wcx_iso_f5_padded_add_replace_delete|wcx_readonly_udf_bridge_f5_reopen_extract)$'
+          $pattern = '^(iso_transactional_edit|udf_bridge_same_length_edit|universal_iso_udf_boot_preserving_edit|udf_stage_clone_sparse_parity|udf_type1_native_resize_delete|udf_type1_atomic_batch_create|udf_type1_atomic_mixed_batch|universal_optical_protected_region_guard|iso_wim_source_ntfs_identity_and_mutation_guard|wim_panel_metadata_cache_identity_and_invalidation|wcx_iso_f5_padded_add_replace_delete|wcx_readonly_udf_bridge_f5_reopen_extract)$'
           ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
           if ($LASTEXITCODE -ne 0) { throw 'ISO/UDF regression failed' }
           $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
