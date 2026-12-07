@@ -58,7 +58,7 @@ def main(exe,dll,root,*,wcx=False):
     shutil.rmtree(one)
     shutil.rmtree(two)
     payload=root/"payload.txt"
-    def verify(expected_payload, expected_second=None):
+    def verify(expected_payload, expected_second=None, expected_first=None):
         with tempfile.TemporaryDirectory(dir=root) as d:
             for idx in (1,2):
                 dest=Path(d)/str(idx)
@@ -68,10 +68,11 @@ def main(exe,dll,root,*,wcx=False):
                 assert (dest/"HELLO.TXT").read_bytes()==(
                     b"index1 untouched" if idx==1 else b"index2 untouched")
                 edit=dest/"EDIT.TXT"
-                if idx==1 or expected_payload is None:
+                wanted=expected_first if idx==1 else expected_payload
+                if wanted is None:
                     assert not edit.exists()
                 else:
-                    assert edit.read_bytes()==expected_payload
+                    assert edit.read_bytes()==wanted
                 second=dest/"EDIT2.TXT"
                 if idx==1 or expected_second is None:
                     assert not second.exists()
@@ -122,6 +123,29 @@ def main(exe,dll,root,*,wcx=False):
             print("MEASURE",action,round(time.monotonic()-started,3),flush=True)
             verify(first,second)
             assert not list(root.glob(".iso-wcx-edit-*"))
+            print("PASS independent",action,flush=True)
+        # Multi-index changes must be applied in one private transaction.
+        # Index 1 and index 2 use the same relative path but different
+        # contents; independently validate both after each operation.
+        for action,first,second in (
+            ("multi-add",b"index1 add",b"index2 add"),
+            ("multi-replace",b"index1 replace",b"index2 replace"),
+            ("multi-cancel",b"cancel first",b"cancel second"),
+            ("multi-delete",None,None),
+        ):
+            if first is not None:
+                payload.write_bytes(first)
+                (root/"payload2.txt").write_bytes(second)
+            before=digest(image) if action=="multi-cancel" else None
+            started=time.monotonic()
+            subprocess.run([str(exe),str(root),str(dll),action],check=True,timeout=1200)
+            print("MEASURE",action,round(time.monotonic()-started,3),flush=True)
+            if action=="multi-cancel":
+                assert digest(image)==before,"multi-index cancellation changed WIM bytes"
+                verify(b"index2 replace",expected_first=b"index1 replace")
+            else:
+                verify(second,expected_first=first)
+            assert not list(root.glob(".iso-wcx-edit-*")),"multi-index stage left behind"
             print("PASS independent",action,flush=True)
         # Test fallback in a separate tiny fixture. Do not expose the real
         # library to modifications: temporarily rename the private QA copy.
