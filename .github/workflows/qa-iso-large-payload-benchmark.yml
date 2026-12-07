@@ -1,10 +1,11 @@
 name: Large ISO payload paired performance benchmark
 on:
   push:
-    branches: [feature/wim-cache-hardening-20261207]
+    branches: [feature/optical-clone-tail-20261207]
     paths:
       - '.github/workflows/qa-iso-large-payload-benchmark.yml'
       - 'qa/benchmark_iso_large_payload.py'
+      - 'qa/image_stage_clone_probe.cpp'
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,7 +50,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=32 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=34 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
           if ($LASTEXITCODE -ne 0) { throw 'WCX configuration failed' }
           cmake --build build-fast --config Release --target ISO-WCX wcx_iso_edit_runner --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
@@ -57,25 +58,46 @@ jobs:
           $runtime = Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-x64.dll'
           Copy-Item $env:QA_DLL $runtime
           "QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Compile native clone capability probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $exe = Join-Path $env:QA_ROOT 'clone-probe.exe'
+          $source = Join-Path $pwd 'qa\image_stage_clone_probe.cpp'
+          $include = Join-Path $pwd 'include'
+          $cmd = Join-Path $env:QA_ROOT 'compile-clone-probe.cmd'
+          @(
+            '@echo off'
+            ('call "' + $vcvars + '" x64')
+            'if errorlevel 1 exit /b 1'
+            ('cl /nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /I"' + $include + '" "' + $source + '" /Fe:"' + $exe + '"')
+            'exit /b %errorlevel%'
+          ) | Set-Content $cmd -Encoding ascii
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'Clone probe compile failed' }
       - name: Measure 1 GiB ISO replacement with independent hash verification
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python -u qa/benchmark_iso_large_payload.py $env:QA_PLUGIN (Resolve-Path 'build-fast/Release/wcx_iso_edit_runner.exe').Path (Join-Path $env:QA_ROOT 'iso-large') (Join-Path $pwd 'benchmark.json')
+          python -u qa/benchmark_iso_large_payload.py $env:QA_PLUGIN (Resolve-Path 'build-fast/Release/wcx_iso_edit_runner.exe').Path (Join-Path $env:QA_ROOT 'iso-large') (Join-Path $pwd 'benchmark.json') (Join-Path $env:QA_ROOT 'clone-probe.exe')
           if ($LASTEXITCODE -ne 0) { throw 'Large ISO benchmark or independent readback failed' }
       - name: Record exact benchmark provenance
         if: always()
         shell: pwsh
         run: |
           if (Test-Path benchmark.json) {
-            python -c "import json, os; from pathlib import Path; p=Path('benchmark.json'); d=json.loads(p.read_text(encoding='utf-8')); d['source_commit']=os.environ['GITHUB_SHA']; d['benchmark_build_number']=32; p.write_text(json.dumps(d,indent=2),encoding='utf-8')"
+            python -c "import json, os; from pathlib import Path; p=Path('benchmark.json'); d=json.loads(p.read_text(encoding='utf-8')); d['source_commit']=os.environ['GITHUB_SHA']; d['benchmark_build_number']=34; p.write_text(json.dumps(d,indent=2),encoding='utf-8')"
             if ($LASTEXITCODE -ne 0) { throw 'Benchmark provenance update failed' }
           }
       - name: Retain measured results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: iso-large-payload-benchmark-B32-x64
+          name: iso-large-payload-benchmark-B34-x64
           path: benchmark.json
           if-no-files-found: warn
           retention-days: 30

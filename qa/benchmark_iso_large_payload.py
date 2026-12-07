@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from benchmark_fast_engines import (
@@ -30,7 +31,39 @@ def payload(out, size, marker, full_hash=None):
     return size, h.hexdigest()
 
 
-def benchmark(plugin, runner, root, output):
+def clone_probe(probe, seed, stage):
+    elapsed, proc = timed(lambda: subprocess.run(
+        [str(probe), str(seed), str(stage)], capture_output=True,
+        text=True, timeout=300, check=False))
+    if proc.returncode not in (0, 2):
+        raise RuntimeError("Clone probe failed: " + proc.stdout + proc.stderr)
+    supported = proc.returncode == 0
+    if supported:
+        assert stage.stat().st_size == seed.stat().st_size
+        baseline = digest(seed)
+        assert digest(stage) == baseline
+        # Mutate the cloned prefix AND the normally copied short tail.
+        with stage.open("r+b") as stream:
+            for offset in (65536, seed.stat().st_size - 1):
+                stream.seek(offset)
+                original = stream.read(1)
+                assert original
+                stream.seek(offset)
+                stream.write(bytes([original[0] ^ 255]))
+        assert digest(seed) == baseline, "clone modified original seed"
+        stage.unlink()
+    else:
+        assert not stage.exists(), "failed clone leaked stage"
+    print("BENCH CLONE PROBE", proc.stdout.strip(), flush=True)
+    return {"supported_on_fixture_volume": supported,
+            "probe_elapsed_seconds_including_process_start": elapsed,
+            "fixture_bytes": seed.stat().st_size,
+            "unaligned_tail_bytes": seed.stat().st_size % 65536,
+            "byte_exact_and_isolation_verified": supported,
+            "note": "Independent production helper probe; not WCX route instrumentation."}
+
+
+def benchmark(plugin, runner, root, output, probe=None):
     root.mkdir()
     try:
         assert shutil.disk_usage(root).free >= 12 * GIB, "need 12 GiB free"
@@ -70,6 +103,9 @@ def benchmark(plugin, runner, root, output):
             "limitations": "Synthetic ISO; OS disk cache not flushed; same build, not older Stable",
             "results": {},
         }
+        if probe is not None:
+            result["clone_probe"] = clone_probe(probe, seed, root / "probe-stage.iso")
+            output.write_text(json.dumps(result, indent=2), encoding="utf-8")
         for storage in ("forced_buffered", "default_auto"):
             samples = {"rebuild": [], "extent_patch": []}
             for order in (("rebuild", "extent_patch"), ("extent_patch", "rebuild"),
@@ -105,4 +141,4 @@ def benchmark(plugin, runner, root, output):
 
 
 if __name__ == "__main__":
-    benchmark(*(Path(p).resolve() for p in sys.argv[1:5]))
+    benchmark(*(Path(p).resolve() for p in sys.argv[1:]))
