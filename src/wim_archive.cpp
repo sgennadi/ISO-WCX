@@ -124,12 +124,13 @@ struct WimSourceIdentity {
     LONGLONG change_time{},write_time{};
     bool operator==(const WimSourceIdentity&) const = default;
 };
-WimSourceIdentity snapshot_wim_source(const std::filesystem::path& source) {
-    HANDLE raw=CreateFileW(source.c_str(),FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-    if(!is_valid(raw))fail_windows("inspect WIM listing source identity");
-    struct Guard { HANDLE h;~Guard(){CloseHandle(h);} } guard{raw};
+struct NativeReadHandle {
+    HANDLE h=INVALID_HANDLE_VALUE;
+    ~NativeReadHandle(){if(is_valid(h))CloseHandle(h);}
+    NativeReadHandle(const NativeReadHandle&)=delete;
+    explicit NativeReadHandle(HANDLE value):h(value){}
+};
+WimSourceIdentity wim_identity_from_handle(HANDLE raw) {
     BY_HANDLE_FILE_INFORMATION info{};
     FILE_BASIC_INFO basic{};
     if(!GetFileInformationByHandle(raw,&info) ||
@@ -141,6 +142,29 @@ WimSourceIdentity snapshot_wim_source(const std::filesystem::path& source) {
     return {info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
         (std::uint64_t(info.nFileSizeHigh)<<32)|
         std::uint64_t(info.nFileSizeLow),basic.ChangeTime.QuadPart,basic.LastWriteTime.QuadPart};
+}
+WimSourceIdentity snapshot_wim_source(const std::filesystem::path& source) {
+    NativeReadHandle guard(CreateFileW(source.c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!is_valid(guard.h))fail_windows("inspect WIM listing source identity");
+    return wim_identity_from_handle(guard.h);
+}
+bool process_identity_only() {
+    HANDLE token=nullptr;
+    if(OpenThreadToken(GetCurrentThread(),TOKEN_QUERY,TRUE,&token)) {
+        CloseHandle(token);
+        return false;
+    }
+    return GetLastError()==ERROR_NO_TOKEN;
+}
+std::wstring current_wim_temp_directory() {
+    std::array<wchar_t,MAX_PATH+1> temporary{};
+    const DWORD length=GetTempPathW(static_cast<DWORD>(temporary.size()),
+                                    temporary.data());
+    require(length>0 && length<temporary.size(),
+            "Windows temporary directory is unavailable");
+    return temporary.data();
 }
 } // namespace
 
@@ -161,7 +185,6 @@ struct WimArchive::Impl {
     std::vector<HANDLE> images;
     std::vector<std::filesystem::path> source_parts;
     std::vector<WimSourceIdentity> source_identities;
-    std::wstring temporary_directory;
     CloseFn close = nullptr;
     CreateFileFn create = nullptr;
     SetTempFn set_temp = nullptr;
@@ -242,13 +265,13 @@ WimArchive::WimArchive(const std::filesystem::path& image,
         std::vector<Item> entries;
         std::vector<Location> locations;
         std::string format;
-        std::wstring temp;
         DWORD count{};
     };
     static std::mutex listing_mutex;
     static std::shared_ptr<const Listing> listing;
     bool cacheable=false;
-    if(use_panel_cache && !selected_index && parts.size()==1) {
+    if(use_panel_cache && !selected_index && parts.size()==1 &&
+       process_identity_only()) {
         wchar_t volume[MAX_PATH]{},fsname[MAX_PATH]{};
         cacheable=GetVolumePathNameW(parts.front().c_str(),volume,MAX_PATH) &&
             GetDriveTypeW(volume)==DRIVE_FIXED &&
@@ -268,15 +291,32 @@ WimArchive::WimArchive(const std::filesystem::path& image,
             }
         }
         if(hit) {
-            entries_=hit->entries;
-            locations_=hit->locations;
-            format_=hit->format;
-            api_->temporary_directory=hit->temp;
-            api_->images.resize(hit->count,nullptr);
-            require(snapshot_wim_source(parts.front())==hit->identity,
-                    "WIM changed during cached listing; reopen the archive");
-            report(Phase::complete,hit->count,hit->count);
-            return;
+            // Cached names are not accessible merely with READ_ATTRIBUTES.
+            // Require actual file read access, and exclude concurrent writes
+            // and replacement while the cached metadata is copied.
+            NativeReadHandle lease(CreateFileW(parts.front().c_str(),GENERIC_READ,
+                FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+            if(is_valid(lease.h)) {
+                require(wim_identity_from_handle(lease.h)==hit->identity,
+                        "WIM changed during cached listing; reopen the archive");
+                bool copied=false;
+                try {
+                    entries_=hit->entries;
+                    locations_=hit->locations;
+                    format_=hit->format;
+                    api_->images.resize(hit->count,nullptr);
+                    copied=true;
+                }catch(const std::bad_alloc&) {
+                    entries_.clear();locations_.clear();format_.clear();
+                    api_->images.clear();
+                }
+                if(copied) {
+                    report(Phase::complete,hit->count,hit->count);
+                    return;
+                }
+            }
+            // Native open retains its normal access/sharing semantics.
         }
     }
     report(Phase::opening,0,0);
@@ -290,14 +330,9 @@ WimArchive::WimArchive(const std::filesystem::path& image,
 
     // WIMGAPI expands internal image metadata in Windows' temporary directory
     // as part of WIMLoadImage. No WIM is mounted and no helper is executed.
-    std::array<wchar_t, MAX_PATH + 1> temporary{};
-    const DWORD length = GetTempPathW(static_cast<DWORD>(temporary.size()),
-                                     temporary.data());
-    require(length > 0 && length < temporary.size(),
-            "Windows temporary directory is unavailable");
-    if (!api_->set_temp(api_->archive, temporary.data()))
+    const auto temporary=current_wim_temp_directory();
+    if (!api_->set_temp(api_->archive, temporary.c_str()))
         fail_windows("WIMSetTemporaryPath failed");
-    api_->temporary_directory=temporary.data();
 
     for (std::size_t i = 1; i < parts.size(); ++i) {
         // WIM_REFERENCE_APPEND, register exact validated paths before loading metadata.
@@ -444,7 +479,6 @@ WimArchive::WimArchive(const std::filesystem::path& image,
                 snapshot->entries=entries_;
                 snapshot->locations=locations_;
                 snapshot->format=format_;
-                snapshot->temp=api_->temporary_directory;
                 snapshot->count=count;
                 std::lock_guard lock(listing_mutex);
                 listing=std::move(snapshot);
@@ -485,19 +519,33 @@ bool WimArchive::read(
                 throw std::runtime_error(
                     "WIM changed after panel listing; reopen the archive");
         }
-        DWORD opened=0;
-        api_->archive=api_->create(api_->source_parts.front().c_str(),
-            GENERIC_READ,OPEN_EXISTING,0,0u,&opened);
-        if(!is_valid(api_->archive))
-            fail_windows("reopen WIM image for extraction");
-        if(!api_->set_temp(api_->archive,api_->temporary_directory.c_str()))
-            fail_windows("set WIM extraction temporary directory");
-        for(std::size_t i=1;i<api_->source_parts.size();++i)
-            if(!api_->reference(api_->archive,
-                api_->source_parts[i].c_str(),0x00010000u))
-                fail_windows("restore WIM split reference for extraction");
-        require(api_->count(api_->archive)==api_->images.size(),
-                "WIM image count changed since panel listing");
+        try {
+            DWORD opened=0;
+            api_->archive=api_->create(api_->source_parts.front().c_str(),
+                GENERIC_READ,OPEN_EXISTING,0,0u,&opened);
+            if(!is_valid(api_->archive))
+                fail_windows("reopen WIM image for extraction");
+            // Resolve temporary storage in the current execution context;
+            // never reuse a path from a prior cached user/session.
+            const auto temporary=current_wim_temp_directory();
+            if(!api_->set_temp(api_->archive,temporary.c_str()))
+                fail_windows("set WIM extraction temporary directory");
+            for(std::size_t i=1;i<api_->source_parts.size();++i)
+                if(!api_->reference(api_->archive,
+                    api_->source_parts[i].c_str(),0x00010000u))
+                    fail_windows("restore WIM split reference for extraction");
+            require(api_->count(api_->archive)==api_->images.size(),
+                    "WIM image count changed since panel listing");
+            for(std::size_t i=0;i<api_->source_parts.size();++i)
+                require(snapshot_wim_source(api_->source_parts[i])==
+                        api_->source_identities[i],
+                        "WIM changed during extraction open; reopen the archive");
+        }catch(...) {
+            // A failed set_temp/reference/count must not leave a partially
+            // initialized archive which the next extraction would trust.
+            api_->close_idle_handles();
+            throw;
+        }
     }
     // Loading the image only on the first actual read avoids repeated
     // WIMLoadImage for every F5 extraction. The next pack/delete suspends
