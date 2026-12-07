@@ -1,0 +1,94 @@
+name: B34 vs B35 ISO verification paired benchmark
+on:
+  push:
+    branches: [feature/optical-clone-tail-20261207]
+    paths:
+      - '.github/workflows/qa-iso-verification-paired.yml'
+      - 'qa/benchmark_iso_verification_paired.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 2b7752dbc85a082ccb3b6175127c813090f9a47c
+          path: source-b34
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 93ee0d41272165f10eee1369322b655815d994e0
+          path: source-b35
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate paired benchmark
+        run: python -m py_compile qa/benchmark_iso_verification_paired.py
+      - name: Download pinned upstream source and binary for QA only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'wimlib-direct'
+          New-Item -ItemType Directory $root | Out-Null
+          $base = 'https://wimlib.net/downloads/'
+          $archive = 'wimlib-1.14.5-windows-x86_64-bin.zip'
+          $zip = Join-Path $root $archive
+          $src = Join-Path $root 'wimlib-1.14.5.tar.gz'
+          # Published checksums: https://wimlib.net/forums/viewtopic.php?p=2219
+          Invoke-WebRequest -Uri ($base + $archive) -OutFile $zip -TimeoutSec 120
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265') { throw 'Upstream binary hash mismatch' }
+          Invoke-WebRequest -Uri ($base + 'wimlib-1.14.5.tar.gz') -OutFile $src -TimeoutSec 120
+          if ((Get-FileHash $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194') { throw 'Upstream source hash mismatch' }
+          Expand-Archive $zip (Join-Path $root 'bin')
+          tar -xzf $src -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed' }
+          $header = @(Get-ChildItem (Join-Path $root 'wimlib-1.14.5') -Filter wimlib.h -Recurse -File)
+          if ($header.Count -ne 1) { throw 'Ambiguous upstream header' }
+          $dll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'libwim-*.dll' -Recurse -File)
+          if ($dll.Count -ne 1) { throw 'Expected exactly one upstream libwim DLL' }
+          Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_HEADER=$($header[0].DirectoryName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_DLL=$($dll[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build both pinned RCs using identical compiler and flags
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @{34='2b7752dbc85a082ccb3b6175127c813090f9a47c';35='93ee0d41272165f10eee1369322b655815d994e0'}
+          foreach ($n in 34,35) {
+            $source = "source-b$n"
+            $build = Join-Path $env:QA_ROOT "build-b$n"
+            $actual = (git -C $source rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $expected[$n]) { throw 'Wrong source commit' }
+            cmake -S $source -B $build -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 "-DISO_WCX_BUILD_NUMBER=$n" -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+            if ($LASTEXITCODE -ne 0) { throw "Configuration failed B$n" }
+            cmake --build $build --config Release --target ISO-WCX wcx_iso_edit_runner --parallel 2
+            if ($LASTEXITCODE -ne 0) { throw "Build failed B$n" }
+            $plugin = (Resolve-Path (Join-Path $build 'Release/ISO-WCX.wcx64')).Path
+            Copy-Item $env:QA_DLL (Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-x64.dll')
+            Get-FileHash $plugin -Algorithm SHA256
+          }
+      - name: Alternating full WCX API operations and independent readback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b34 = Join-Path $env:QA_ROOT 'build-b34/Release/ISO-WCX.wcx64'
+          $b35 = Join-Path $env:QA_ROOT 'build-b35/Release/ISO-WCX.wcx64'
+          $runner = Join-Path $env:QA_ROOT 'build-b35/Release/wcx_iso_edit_runner.exe'
+          python -u qa/benchmark_iso_verification_paired.py $b34 $b35 $runner (Join-Path $env:QA_ROOT 'paired') (Join-Path $pwd 'paired.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Paired ISO comparison failed' }
+      - name: Retain benchmark and provenance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paired-iso-verification-B34-B35-x64
+          path: paired.json
+          if-no-files-found: warn
+          retention-days: 30
