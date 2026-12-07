@@ -3,6 +3,7 @@
 #include "iso_wcx/edit_transaction.hpp"
 #include "iso_wcx/image_stage_clone.hpp"
 #include "iso_wcx/optical_edit_guard.hpp"
+#include "iso_wcx/optical_extent_index.hpp"
 #include "iso_wcx/rock_ridge.hpp"
 #include "iso_wcx/udf_edit_inspection.hpp"
 #include <algorithm>
@@ -1722,8 +1723,11 @@ bool edit_iso_equal_length(
     // against a single parsed primary ISO file. All RRIP/PX/NM/CE bytes
     // remain immutable; F5 can replace existing same-size file content,
     // NEVER create/delete an RRIP directory record in this route.
-    const Disc rr_disc(path);
-    const bool rock_ridge=rr_disc.format()=="Rock Ridge";
+    // Only the recognized SUSP case needs the independent Rock Ridge
+    // namespace reader. Plain ISO/Joliet already has a validated tree.
+    std::unique_ptr<Disc> rr_disc;
+    if(image.iso_system_use)rr_disc=std::make_unique<Disc>(path);
+    const bool rock_ridge=rr_disc && rr_disc->format()=="Rock Ridge";
     need(!image.iso_system_use || rock_ridge,
          "hybrid ISO has unrecognized SUSP metadata; only recognized "
          "Rock Ridge supports verified same-size replacement");
@@ -1746,6 +1750,34 @@ bool edit_iso_equal_length(
         for(const auto& child:nodes[i]->children)nodes.push_back(child.get());
         need(nodes.size()<=200000,"hybrid ISO has too many directory entries");
     }
+    // Reuse one sorted extent index for multiple replacements. If the
+    // bounded index cannot include every range, retain exhaustive checks.
+    OpticalExtentIndex<Node> extents;
+    bool indexed=changes.size()>1;
+    if(indexed) {
+        for(std::size_t i=0;i<nodes.size() && indexed;++i) {
+            if((i&1023u)==0)edit_tick(progress);
+            const auto* owner=nodes[i];
+            if(!owner->size)continue;
+            each_extent(*owner,[&](auto at,auto bytes){
+                if(indexed)indexed=extents.add(at,bytes,owner);
+            });
+        }
+        if(indexed)extents.finish();
+    }
+    const auto verify_owner=[&](std::uint64_t at,std::uint64_t bytes,
+                                const Node* excluded,const char* message) {
+        if(indexed) {
+            need(!extents.overlaps_except(at,bytes,excluded),message);
+            return;
+        }
+        for(const auto* other:nodes) {
+            if(other==excluded || !other->size)continue;
+            each_extent(*other,[&](auto begin,auto length){
+                need(!intersect(at,bytes,begin,length),message);
+            });
+        }
+    };
     for(const auto& change:changes) {
         edit_tick(progress);
         need(!change.remove && !change.directory,
@@ -1754,7 +1786,7 @@ bool edit_iso_equal_length(
         const Node* node=nullptr;
         if(rock_ridge) {
             const Item* selected=nullptr;
-            for(const auto& item:rr_disc.items()) {
+            for(const auto& item:rr_disc->items()) {
                 if(item.path!=key)continue;
                 need(!selected,"ambiguous Rock Ridge file path");
                 selected=&item;
@@ -1876,13 +1908,8 @@ bool edit_iso_equal_length(
                 break;
             }
         }
-        for(const Node* other:nodes) {
-            if(other==node || !other->size)continue;
-            each_extent(*other,[&](auto start,auto length) {
-                need(!intersect(offset,bytes,start,length),
+        verify_owner(offset,bytes,node,
                      "hybrid replacement overlaps another ISO entry or alias");
-            });
-        }
         for(const auto& previous:patches)
             need(!intersect(offset,bytes,previous.at,previous.bytes),
                  "hybrid batch contains overlapping replacements");
@@ -1905,13 +1932,8 @@ bool edit_iso_equal_length(
                 need(field>=std::uint64_t(image.terminator_lba+1)*block &&
                      field<=volume && 8<=volume-field,
                      "ISO size field overlaps descriptor area");
-                for(const Node* other:nodes) {
-                    if(!joliet && other==node->parent)continue;
-                    each_extent(*other,[&](auto begin,auto len){
-                        need(!intersect(field,8,begin,len),
+                verify_owner(field,8,joliet?nullptr:node->parent,
                              "ISO size field overlaps another primary extent");
-                    });
-                }
                 unsigned matching_joliet_parent=0;
                 for(const auto& [begin,len]:image.joliet_regions) {
                     if(!intersect(field,8,begin,len))continue;
@@ -2022,7 +2044,7 @@ bool edit_iso_equal_length(
         if(rock_ridge) {
             const Disc independent(tx.output);
             need(independent.format()=="Rock Ridge" &&
-                 independent.items().size()==rr_disc.items().size(),
+                 independent.items().size()==rr_disc->items().size(),
                  "staged hybrid ISO lost Rock Ridge file structure");
             for(const auto& patch:patches) {
                 auto it=std::find_if(independent.items().begin(),
