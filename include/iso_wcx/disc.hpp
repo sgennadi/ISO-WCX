@@ -90,5 +90,11 @@ private:
     std::shared_ptr<VirtualArchive> virtual_archive_;
     std::shared_ptr<WimArchive> wim_archive_;
     std::shared_ptr<ChdStream> chd_audio_;
+#ifdef _WIN32
+    // For cached local raw ISO listings, validate the same source on every
+    // extraction. Kept opaque here to avoid exposing Windows headers.
+    struct OpticalListingIdentity;
+    std::shared_ptr<const OpticalListingIdentity> optical_listing_identity_;
+#endif
 };
 }
