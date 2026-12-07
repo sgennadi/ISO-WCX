@@ -1901,12 +1901,43 @@ bool edit_iso_equal_length(
                      "ISO size field is outside its verified directory record");
                 // Reject malformed layouts where a metadata field aliases
                 // another visible file, path table, or unrelated directory.
+                const auto field=at+10;
+                need(field>=std::uint64_t(image.terminator_lba+1)*block &&
+                     field<=volume && 8<=volume-field,
+                     "ISO size field overlaps descriptor area");
                 for(const Node* other:nodes) {
-                    if(other->directory)continue;
+                    if(!joliet && other==node->parent)continue;
                     each_extent(*other,[&](auto begin,auto len){
-                        need(!intersect(at+10,8,begin,len),
-                             "ISO size field overlaps a file payload");
+                        need(!intersect(field,8,begin,len),
+                             "ISO size field overlaps another primary extent");
                     });
+                }
+                unsigned matching_joliet_parent=0;
+                for(const auto& [begin,len]:image.joliet_regions) {
+                    if(!intersect(field,8,begin,len))continue;
+                    need(joliet && begin==start && len==length,
+                         "ISO size field overlaps another Joliet extent");
+                    ++matching_joliet_parent;
+                }
+                need(!joliet || matching_joliet_parent==1,
+                     "Joliet size field has ambiguous directory ownership");
+                for(const auto& [begin,len]:image.iso_auxiliary_regions)
+                    need(!intersect(field,8,begin,len),
+                         "ISO size field overlaps auxiliary metadata");
+                for(const auto& [lba,descriptor]:image.descriptors) {
+                    (void)lba;
+                    const auto table=le(descriptor,132);
+                    if(!table)continue;
+                    for(const std::size_t q:{140u,144u,148u,152u}) {
+                        const auto table_lba=q<148u?le(descriptor,q):
+                            ((std::uint32_t(descriptor[q])<<24)|
+                             (std::uint32_t(descriptor[q+1])<<16)|
+                             (std::uint32_t(descriptor[q+2])<<8)|descriptor[q+3]);
+                        if(!table_lba)continue;
+                        need(!intersect(field,8,std::uint64_t(table_lba)*block,
+                             (std::uint64_t(table)+block-1)/block*block),
+                             "ISO size field overlaps a path table");
+                    }
                 }
                 Bytes updated(8);
                 both(updated,0,static_cast<std::uint32_t>(replacement_size));
