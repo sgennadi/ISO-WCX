@@ -1728,6 +1728,15 @@ bool edit_iso_equal_length(
          "hybrid ISO has unrecognized SUSP metadata; only recognized "
          "Rock Ridge supports verified same-size replacement");
     std::vector<BridgePatch> patches;
+    // Shrink only plain nonbootable ISO/Joliet. The previous extent is
+    // already exclusively owned; never allocate into sector padding.
+    // Update only both-endian size fields, leaving the retired tail intact.
+    std::map<std::uint64_t,Bytes> length_fields;
+    struct ShrunkEntry {
+        std::string path;
+        std::uint64_t at,bytes;
+    };
+    std::vector<ShrunkEntry> shrunk;
     // Unsupported plain ISO layouts retain the established append writer.
     // Hybrid layouts must preserve their existing strict refusal behavior.
     // This catch covers preflight ONLY, never an attempted stage or commit.
@@ -1793,8 +1802,14 @@ bool edit_iso_equal_length(
         need(std::filesystem::is_regular_file(
                  std::filesystem::symlink_status(change.source)),
              "hybrid replacement must be a regular non-symlink file");
-        need(std::filesystem::file_size(change.source)==node->size,
-             "hybrid replacement must have exactly the original file size");
+        const auto replacement_size=std::filesystem::file_size(change.source);
+        const bool shrink=!hybrid && !image.iso_system_use &&
+            image.boot_entries.empty() && image.boot_descriptor_lbas.empty() &&
+            replacement_size>0 && replacement_size<node->size &&
+            image.primary_volume_blocks==image.declared_volume_blocks &&
+            (!image.joliet || image.supplementary_volume_blocks==image.declared_volume_blocks);
+        need(replacement_size==node->size || shrink,
+             "replacement requires equal length or a supported plain ISO shrink");
         const auto offset=std::uint64_t(node->lba)*block;
         const auto bytes=std::uint64_t(node->size);
         const auto volume=std::uint64_t(image.declared_volume_blocks)*block;
@@ -1871,7 +1886,39 @@ bool edit_iso_equal_length(
         for(const auto& previous:patches)
             need(!intersect(offset,bytes,previous.at,previous.bytes),
                  "hybrid batch contains overlapping replacements");
-        patches.push_back({key,change.source,offset,bytes});
+        if(shrink) {
+            const auto plan_length=[&](bool joliet) {
+                const auto& rec=joliet?node->joliet_record:node->record;
+                const auto at=joliet?node->joliet_record_at:node->record_at;
+                const auto& parent=joliet?node->parent->joliet_record:node->parent->record;
+                need(at && rec.size()>=34 && parent.size()>=34,
+                     "missing existing ISO size field");
+                const auto start=std::uint64_t(le(parent,2))*block;
+                const auto length=std::uint64_t(le(parent,10));
+                need(at>=start && at-start<=length && rec.size()<=length-(at-start) &&
+                     rec.size()<=block-at%block &&
+                     image.read(at,rec.size())==rec,
+                     "ISO size field is outside its verified directory record");
+                // Reject malformed layouts where a metadata field aliases
+                // another visible file, path table, or unrelated directory.
+                for(const Node* other:nodes) {
+                    if(other->directory)continue;
+                    each_extent(*other,[&](auto begin,auto len){
+                        need(!intersect(at+10,8,begin,len),
+                             "ISO size field overlaps a file payload");
+                    });
+                }
+                Bytes updated(8);
+                both(updated,0,static_cast<std::uint32_t>(replacement_size));
+                need(length_fields.emplace(at+10,std::move(updated)).second,
+                     "duplicate ISO size field");
+            };
+            need(node->parent!=nullptr,"ISO shrink requires a parent directory");
+            plan_length(false);
+            if(image.joliet)plan_length(true);
+            shrunk.push_back({key,offset,replacement_size});
+        }
+        patches.push_back({key,change.source,offset,replacement_size});
     }
     } catch(const EditUnsupported&) {
         if(hybrid)throw;
@@ -1900,6 +1947,12 @@ bool edit_iso_equal_length(
         need(source.peek()==std::char_traits<char>::eof(),
              "hybrid replacement source grew during F5");
     }
+    for(const auto& [at,field]:length_fields) {
+        edit_tick(progress);
+        out.clear();out.seekp(static_cast<std::streamoff>(at));
+        need(bool(out),"cannot seek staged ISO size field");
+        write(out,field);
+    }
     out.flush();need(bool(out),"cannot flush staged hybrid ISO");
     out.close();image.file.close();
     {
@@ -1914,6 +1967,27 @@ bool edit_iso_equal_length(
              verified.boot_entries==image.boot_entries &&
              verified.boot_regions==image.boot_regions,
              "staged hybrid ISO metadata or El Torito references changed");
+        if(!shrunk.empty()) {
+            // Confirm both namespaces were paired by the strict parser,
+            // with the same physical start and the requested shorter size.
+            for(const auto& expected:shrunk) {
+                const Node* found=verified.root.get();
+                std::istringstream parts(expected.path);
+                std::string component;
+                while(found && std::getline(parts,component,'/')) {
+                    auto it=std::find_if(found->children.begin(),found->children.end(),
+                        [&](const auto& child){return child->logical==component;});
+                    found=it==found->children.end()?nullptr:it->get();
+                }
+                need(found && !found->directory && found->size==expected.bytes &&
+                     found->sections.size()==1 &&
+                     std::uint64_t(found->sections[0].lba)*block==expected.at,
+                     "staged ISO shorter extent differs from plan");
+            }
+            for(const auto& [at,field]:length_fields)
+                need(verified.read(at,field.size())==field,
+                     "staged ISO directory size field differs from plan");
+        }
         if(rock_ridge) {
             const Disc independent(tx.output);
             need(independent.format()=="Rock Ridge" &&
@@ -1936,11 +2010,15 @@ bool edit_iso_equal_length(
     // Verify every byte outside the requested file extents, including MBR,
     // all ISO/Joliet metadata, hidden vendor sectors, boot data and padding.
     OpticalEditGuard unchanged(image.size);
+    EditProtectedRanges allowed;
+    for(const auto& patch:patches)allowed.emplace_back(patch.at,patch.bytes);
+    for(const auto& [at,field]:length_fields)allowed.emplace_back(at,field.size());
+    std::sort(allowed.begin(),allowed.end());
     std::uint64_t end=0;
-    for(const auto& patch:patches) {
-        need(end<=patch.at,"overlapping staged hybrid file extents");
-        unchanged.protect(end,patch.at-end);
-        end=patch.at+patch.bytes;
+    for(const auto& [at,bytes]:allowed) {
+        need(end<=at,"overlapping staged ISO mutations");
+        unchanged.protect(end,at-end);
+        end=at+bytes;
     }
     unchanged.protect(end,image.size-end);
     unchanged.verify(path,tx.output,progress);
@@ -8625,7 +8703,8 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
                 const auto found=index.find(upper(edit_path(c.path)));
                 return found!=index.end() && !found->second->directory &&
                        found->second->size>0 && found->second->sections.size()==1 &&
-                       found->second->size==std::filesystem::file_size(c.source);
+                       std::filesystem::file_size(c.source)>0 &&
+                       found->second->size>=std::filesystem::file_size(c.source);
             });
         if(eligible && edit_iso_equal_length(path,image,changes,progress))return;
     }
