@@ -1979,33 +1979,86 @@ bool edit_iso_equal_length(
     }
     std::sort(patches.begin(),patches.end(),
         [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
+    // Build one ordered physical write plan, including the small
+    // directory length fields. Validate it before creating the stage.
+    struct Mutation {
+        std::uint64_t at,bytes;
+        const BridgePatch* payload;
+        const Bytes* field;
+    };
+    std::vector<Mutation> writes;
+    writes.reserve(patches.size()+length_fields.size());
+    for(const auto& patch:patches)
+        writes.push_back({patch.at,patch.bytes,&patch,nullptr});
+    for(const auto& [at,field]:length_fields)
+        writes.push_back({at,field.size(),nullptr,&field});
+    std::sort(writes.begin(),writes.end(),
+        [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
+    std::uint64_t previous_end=0;
+    for(const auto& mutation:writes) {
+        need(previous_end<=mutation.at && mutation.at<=image.size &&
+             mutation.bytes<=image.size-mutation.at,
+             "overlapping or out-of-bounds staged ISO mutations");
+        previous_end=mutation.at+mutation.bytes;
+    }
+
     EditTransaction tx(path);
-    auto out=prepare_iso_stage(tx,path,image.file,image.size,progress);
-    std::vector<char> data(256u*1024u);
-    for(const auto& patch:patches) {
-        out.clear();out.seekp(static_cast<std::streamoff>(patch.at));
-        need(bool(out),"cannot seek staged hybrid ISO");
-        std::ifstream source(patch.source,std::ios::binary);
-        need(bool(source),"cannot open hybrid replacement source");
-        for(auto left=patch.bytes;left;) {
+    edit_tick(progress);
+    tx.assert_source_unchanged();
+    const bool cloned=!image_stage_clone_disabled("ISO_WCX_ISO_FORCE_BUFFERED_STAGE") &&
+                      try_clone_image_stage(path,tx.output,image.size);
+    edit_tick(progress);
+    auto mode=std::ios::in|std::ios::out|std::ios::binary;
+    if(!cloned)mode|=std::ios::trunc;
+    std::fstream out(tx.output,mode);
+    need(bool(out),"cannot create private ISO extent stage");
+    // A single reusable buffer serves both unchanged data and new files.
+    // Buffered staging never copies old data which will be overwritten.
+    // Clone staging still patches just the authorized byte ranges.
+    constexpr std::uint64_t chunk=4u*1024u*1024u;
+    std::vector<char> data(static_cast<std::size_t>(
+        std::min<std::uint64_t>(image.size,chunk)));
+    const auto transfer=[&](std::istream& input,std::uint64_t bytes) {
+        while(bytes) {
             edit_tick(progress);
             const auto n=static_cast<std::streamsize>(
-                std::min<std::uint64_t>(left,data.size()));
-            source.read(data.data(),n);
-            need(source.gcount()==n,"hybrid source truncated during F5");
+                std::min<std::uint64_t>(bytes,data.size()));
+            input.read(data.data(),n);
+            need(input.gcount()==n && bool(input),"ISO staging source shortened");
             out.write(data.data(),n);
-            need(bool(out),"hybrid payload write failed");
-            left-=static_cast<std::uint64_t>(n);
+            need(bool(out),"ISO extent stage write failed");
+            bytes-=static_cast<std::uint64_t>(n);
         }
-        need(source.peek()==std::char_traits<char>::eof(),
-             "hybrid replacement source grew during F5");
-    }
-    for(const auto& [at,field]:length_fields) {
+    };
+    const auto copy_gap=[&](std::uint64_t at,std::uint64_t bytes) {
+        if(!bytes)return;
+        image.file.clear();
+        image.file.seekg(static_cast<std::streamoff>(at));
+        need(bool(image.file),"cannot seek original ISO gap");
+        transfer(image.file,bytes);
+    };
+    std::uint64_t cursor=0;
+    for(const auto& mutation:writes) {
         edit_tick(progress);
-        out.clear();out.seekp(static_cast<std::streamoff>(at));
-        need(bool(out),"cannot seek staged ISO size field");
-        write(out,field);
+        if(cloned) {
+            out.clear();out.seekp(static_cast<std::streamoff>(mutation.at));
+            need(bool(out),"cannot seek cloned ISO extent");
+        } else {
+            copy_gap(cursor,mutation.at-cursor);
+        }
+        if(mutation.payload) {
+            std::ifstream input(mutation.payload->source,std::ios::binary);
+            need(bool(input),"cannot open ISO replacement source");
+            transfer(input,mutation.bytes);
+            need(input.peek()==std::char_traits<char>::eof(),
+                 "ISO replacement source grew during F5");
+        } else {
+            write(out,*mutation.field);
+        }
+        cursor=mutation.at+mutation.bytes;
     }
+    if(!cloned)copy_gap(cursor,image.size-cursor);
+    tx.assert_source_unchanged();
     out.flush();need(bool(out),"cannot flush staged hybrid ISO");
     out.close();image.file.close();
     {
