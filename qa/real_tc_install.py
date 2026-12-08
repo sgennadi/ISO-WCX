@@ -149,13 +149,22 @@ def install(exe, base, package):
     associations = config["PackerPlugins"]
     for extension in ("iso", "udf", "wim", "esd", "swm"):
         value = associations[extension]
-        flags, path = value.split(",", 1)
+        print("Saved native association:", extension, repr(value), flush=True)
+        # TC can initially store the plugin path without a cached capability
+        # prefix. Do not invent flags or write back a repaired INI. Require
+        # the exact installed WCX path, then prove F5/F7/Delete on restart.
+        match = re.fullmatch(r"([0-9]+),(.*)", value)
+        flags = int(match.group(1)) if match else None
+        path = match.group(2) if match else value
         path = re.sub(r"%COMMANDER_PATH%", lambda _: str(exe.parent), path, flags=re.I)
-        target = Path(os.path.expandvars(path.strip('"')))
+        target = Path(os.path.expandvars(path.strip().strip('"')))
         if not target.is_absolute():
             target = exe.parent / target
-        assert target.resolve() in {(destination / n).resolve() for n in REQUIRED[:2]}, value
-        assert int(flags) & (8 if extension in ("iso", "udf", "wim") else 0) == (8 if extension in ("iso", "udf", "wim") else 0), value
+        assert target.resolve() in {(destination / n).resolve() for n in REQUIRED[:2]}, (extension, value)
+        if flags is not None and extension in ("iso", "udf", "wim"):
+            assert flags & 11 == 11, (extension, value)
+        if flags is None:
+            print("No cached capability mask; actual restarted host dispatch is mandatory", flush=True)
     print("PASS: native INF installation; both WCX/runtime architectures exact; saved ISO/UDF/WIM/ESD/SWM associations", flush=True)
     # Each restarted host gets a fresh diagnostic directory, and a copy of
     # TC's own saved INI. Never insert a packer registration ourselves.
