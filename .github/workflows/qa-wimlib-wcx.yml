@@ -101,6 +101,14 @@ jobs:
           ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
           if ($LASTEXITCODE -ne 0) { throw 'Forced buffered ISO regression failed' }
           Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          $env:ISO_WCX_OPTICAL_ASYNC_VERIFY = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
+          if ($LASTEXITCODE -ne 0) { throw 'Async optical regression failed' }
+          $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Async buffered ISO regression failed' }
+          Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY
       - name: Compile matching WCX ABI driver
         shell: pwsh
         run: |
