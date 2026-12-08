@@ -104,15 +104,21 @@ def install(exe, base, package):
                         and "install" in lower and ("this archive" in lower or "do you want" in lower)):
                     approve(w, {"yes", "ok", "install"})
                     accepted = True
-                elif accepted and not path_confirmed and (
-                        "install" in lower and ("directory" in lower or "folder" in lower or "path" in lower)):
-                    # Accept only an explicit path wholly inside the private TC extraction.
+                elif (accepted and not path_confirmed
+                      and w.class_name().upper() == "TCHECKEDITBOX"):
+                    # TC 11.58 uses the plugin description as the dialog
+                    # title, not "Install directory". Confirm the actual
+                    # default path only; do not change overwrite settings.
+                    if "iso-wcx" not in lower or "confirm overwrites" not in lower:
+                        raise RuntimeError("Unrecognized install path dialog: " + details)
                     edits = [c for c in controls(w) if c.is_visible() and c.is_enabled()
-                             and "edit" in c.class_name().casefold()]
-                    assert len(edits) == 1, details
-                    edits[0].set_edit_text(str(destination))
-                    assert Path(text_of(edits[0])).resolve() == destination.resolve()
-                    approve(w, {"ok", "install"})
+                             and "edit" in c.class_name().casefold()
+                             and c.handle != w.handle]
+                    matching = [c for c in edits if text_of(c)
+                                and Path(text_of(c)).resolve() == destination.resolve()]
+                    if len(matching) != 1 or destination.exists():
+                        raise RuntimeError("Unexpected or nonempty installation destination: " + details)
+                    approve(w, {"ok"})
                     path_confirmed = True
                 elif accepted and ("extension" in lower or "associate" in lower or "packer plugin" in lower):
                     # Each prompt must name an expected archive extension. No generic Yes.
@@ -127,7 +133,7 @@ def install(exe, base, package):
                 else:
                     raise RuntimeError("Unexpected installer dialog: " + details)
                 touched.add(key)
-            return (accepted and h.main.is_enabled() and
+            return (accepted and path_confirmed and h.main.is_enabled() and
                     all((destination / name).is_file() for name in REQUIRED))
         wait_for("native TC plugin installation and extracted runtime", done, 120)
         assert accepted and time.monotonic() >= started
