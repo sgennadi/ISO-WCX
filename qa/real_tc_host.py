@@ -486,6 +486,84 @@ def iso_case(exe, base, plugin):
         h.stop()
 
 
+def boot_iso_case(exe, base, plugin):
+    """Bounded bootable ISO, real GUI edits with independent boot-byte checks."""
+    from test_iso_edit import emulated_boot_fixture
+    base.mkdir()
+    src = base / "src"
+    src.mkdir()
+    image = base / "boot.iso"
+    original = emulated_boot_fixture(2)
+    image.write_bytes(original)
+    initial = read_image(image)
+    payload = src / "EDIT.TXT"
+    payload.write_bytes(b"boot-iso-add")
+    def verify(data, folder=False):
+        raw = image.read_bytes()
+        assert raw[24*B:len(original)] == original[24*B:], "boot extent changed"
+        entries = read_image(image)
+        expected = dict(initial)
+        if data is not None:
+            expected["EDIT.TXT"] = data
+        if folder:
+            expected["ZZQA/"] = None
+        assert entries == expected, entries.keys()
+        assert not list(base.glob(".iso-wcx-edit-*"))
+    h = Host(exe, base / "host", plugin, src, image)
+    try:
+        h.startup()
+        for data in (b"boot-iso-add", b"boot-iso-replacement"):
+            payload.write_bytes(data)
+            h.select_file(1, payload.name)
+            h.act("cm_Copy", "pack", "copy")
+            verify(data)
+        h.focus(2)
+        h.act("cm_MkDir", "mkdir", "folder", "ZZQA")
+        verify(data, True)
+        h.select_file(2, payload.name)
+        h.act("cm_Delete", "delete", "delete", payload.name)
+        verify(None, True)
+        h.save_evidence()
+        print("PASS: real TC bootable ISO F5 add/replace, F7, Delete; preserved El Torito catalog and full emulated boot extent", flush=True)
+    except Exception:
+        h.save_evidence()
+        raise
+    finally:
+        h.stop()
+
+
+def bridge_case(exe, base, plugin):
+    """AOMEI-like read-only bridge payload replacement; exact image bytes."""
+    from test_udf_bridge_edit import descriptor_bridge
+    base.mkdir()
+    src = base / "src"
+    src.mkdir()
+    image = base / "bridge.iso"
+    baseline = descriptor_bridge(boot=True, udf_only=True, boot_count=4)
+    image.write_bytes(baseline)
+    payload = src / "hello"
+    payload.write_bytes(b"EARTH")
+    h = Host(exe, base / "host", plugin, src, image)
+    try:
+        h.startup()
+        for data in (b"EARTH", b"RENEW"):
+            payload.write_bytes(data)
+            h.select_file(1, payload.name)
+            h.act("cm_Copy", "pack", "copy")
+            expected = bytearray(baseline)
+            expected[303*B:303*B+5] = data
+            assert image.read_bytes() == expected, "bridge payload or protected bytes changed unexpectedly"
+            assert read_image(image) == {}
+            assert not list(base.glob(".iso-wcx-edit-*"))
+        h.save_evidence()
+        print("PASS: real TC bootable ISO/UDF Bridge F5 twice; entire image byte-exact except intended UDF payload", flush=True)
+    except Exception:
+        h.save_evidence()
+        raise
+    finally:
+        h.stop()
+
+
 def wim_case(exe, base, plugin):
     base.mkdir()
     src, one, two = (base / n for n in ("src", "one", "two"))
@@ -551,7 +629,8 @@ if __name__ == "__main__":
     print("Host executable:", exe.name, "SHA256", digest(exe), flush=True)
     root.mkdir(parents=True, exist_ok=True)
     failures = []
-    for kind, run in (("ISO", iso_case), ("WIM", wim_case)):
+    for kind, run in (("ISO", iso_case), ("ISO-BOOT", boot_iso_case),
+                      ("ISO-UDF-BRIDGE", bridge_case), ("WIM", wim_case)):
         try:
             run(exe, root / kind, plugin)
         except Exception:
@@ -559,4 +638,4 @@ if __name__ == "__main__":
             failures.append(kind)
     if failures:
         raise SystemExit("FAILED or BLOCKED real host cases: " + ", ".join(failures))
-    print("PASS: real Total Commander ISO and WIM host acceptance")
+    print("PASS: real Total Commander ISO, bootable ISO, ISO/UDF Bridge and WIM host acceptance")

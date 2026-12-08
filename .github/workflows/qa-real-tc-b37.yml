@@ -1,0 +1,120 @@
+name: Real Total Commander 11.58 acceptance B37
+on:
+  push:
+    branches: [feature/optical-clone-tail-20261207]
+    paths:
+      - '.github/workflows/qa-real-tc-b37.yml'
+      - 'qa/real_tc_host.py'
+      - 'qa/real_tc_fast_wim.py'
+      - 'qa/prepare_real_tc_b37.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  actual-tc:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            suffix: x32
+            exe: TOTALCMD.EXE
+            sha256: 801D4B7E5E2FEA6FCC24B5E853C9E9EA3CA99D41D473DD57A1FE4C46C207F319
+          - arch: x64
+            suffix: x64
+            exe: TOTALCMD64.EXE
+            sha256: 2281F3827A8746A597A75287F521690F1291BDB535D7E1269768DBE077A13ED4
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      TC_QA_VERSION: '0.21.3 RC1 B37'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate real host harness
+        run: |
+          python -m py_compile qa/real_tc_host.py qa/real_tc_fast_wim.py qa/prepare_real_tc_b37.py
+          python -m pip install pywinauto==0.6.9 pywin32==311
+          python qa/test_tc_journal.py
+      - name: Download the exact passed B37 QA ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-v0.21.3-RC1-B37-FAST-QA-ONLY
+          run-id: 47986520046
+          github-token: ${{ github.token }}
+          path: qa-package
+      - name: Prepare verified B37 plugin and official TC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'tc-b37'
+          New-Item -ItemType Directory $root | Out-Null
+          $packages = @(Get-ChildItem qa-package -Recurse -Filter 'ISO-WCX-v0.21.3-RC1-B37-FAST-QA-ONLY.zip' -File)
+          if ($packages.Count -ne 1) { throw 'Missing or ambiguous B37 package' }
+          python qa/prepare_real_tc_b37.py $packages[0].FullName (Join-Path $root 'plugin')
+          if ($LASTEXITCODE -ne 0) { throw 'QA package verification failed' }
+          $installer = Join-Path $root 'tc-installer.exe'
+          # Official download and the published WinGet manifest digest for 11.58.
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/1158/tcmd1158${{ matrix.suffix }}.exe' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '${{ matrix.sha256 }}') { throw 'Official TC installer SHA256 mismatch' }
+          $outer = Join-Path $root 'outer'
+          $app = Join-Path $root 'app'
+          # Extract only into private directories, never execute the installer.
+          $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (!$seven) { $seven = Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
+          & $seven x $installer "-o$outer" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract official TC installer' }
+          $cab = @(Get-ChildItem $outer -Recurse -Filter 'install.cab' -File)
+          if ($cab.Count -ne 1) { throw 'Unexpected official TC installer layout' }
+          & $seven x $cab[0].FullName "-o$app" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract official TC program files' }
+          $exes = @(Get-ChildItem $app -Recurse -Filter '${{ matrix.exe }}' -File)
+          if ($exes.Count -ne 1) { throw 'TC executable missing or ambiguous' }
+          $exe = $exes[0]
+          if (!(Test-Path (Join-Path $exe.DirectoryName 'totalcmd.inc'))) { throw 'Official command table missing' }
+          if ($exe.VersionInfo.FileVersion -notmatch '^11\.58(?:\.|$)') { throw "Unexpected TC version: $($exe.VersionInfo.FileVersion)" }
+          Get-FileHash $exe.FullName -Algorithm SHA256
+          "TC_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_EXE=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Require interactive Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "UserInteractive: $([Environment]::UserInteractive)"
+          Write-Host "Process session: $((Get-Process -Id $PID).SessionId)"
+          if (![Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) {
+            throw 'BLOCKED: Windows runner does not provide an interactive desktop'
+          }
+      - name: Actual TC ISO, bootable ISO, Bridge and WIM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/real_tc_host.py $env:TC_EXE (Join-Path $env:TC_ROOT 'cases') (Join-Path $env:TC_ROOT 'plugin')
+          if ($LASTEXITCODE -ne 0) { throw 'Real TC host acceptance failed' }
+      - name: Actual TC WIM over 5 GiB with progress and DISM
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/real_tc_fast_wim.py $env:TC_EXE (Join-Path $env:TC_ROOT 'large') (Join-Path $env:TC_ROOT 'plugin')
+          if ($LASTEXITCODE -ne 0) { throw 'Large WIM real TC acceptance failed' }
+      - name: Retain only private QA diagnostics and screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-tc-b37-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/tc-b37/cases/**/host/**/*.jsonl
+            ${{ runner.temp }}/tc-b37/cases/**/host/**/*.log
+            ${{ runner.temp }}/tc-b37/cases/**/host/*.png
+            ${{ runner.temp }}/tc-b37/large/**/host-fast/**/*.jsonl
+            ${{ runner.temp }}/tc-b37/large/**/host-fast/**/*.log
+            ${{ runner.temp }}/tc-b37/large/**/host-fast/*.png
+            ${{ runner.temp }}/tc-b37/large/**/benchmark.json
+          if-no-files-found: warn
+          retention-days: 7
