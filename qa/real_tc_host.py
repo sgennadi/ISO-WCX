@@ -131,7 +131,7 @@ def dism(*args):
 
 
 class Host:
-    def __init__(self, exe, root, plugin, source, archive):
+    def __init__(self, exe, root, plugin, source, archive, *, existing_ini=None):
         self.exe, self.root, self.source, self.archive = exe, root, source, archive
         self.root.mkdir()
         self.env = dict(os.environ)
@@ -141,15 +141,20 @@ class Host:
         Path(self.env["APPDATA"]).mkdir()
         self.log = Path(self.env["LOCALAPPDATA"]) / "ISO-WCX/Logs/operations.jsonl"
         ini = root / "wincmd.ini"
-        ini.write_text(
-            "[Configuration]\nUseIniInProgramDir=7\nLanguageIni=\n"
-            # Documented TC first-packing hint, unrelated to WCX registration.
-            "FirstTime=0\nFirstTimeZIP=0\nFirstTimeUnpack=0\n"
-            "Savepanels=0\nSavepath=0\n"
-            "[PackerPlugins]\n"
-            f"iso=159,{plugin / 'ISO-WCX.wcx'}\n"
-            f"wim=159,{plugin / 'ISO-WCX.wcx'}\n",
-            encoding="ascii")
+        if existing_ini is not None:
+            if plugin is not None:
+                raise ValueError("Use the actual installed INI without pre-registering")
+            shutil.copyfile(existing_ini, ini)
+        else:
+            registrations = (
+                f"iso=159,{plugin / 'ISO-WCX.wcx'}\n"
+                f"wim=159,{plugin / 'ISO-WCX.wcx'}\n"
+                if plugin is not None else "")
+            ini.write_text(
+                "[Configuration]\nUseIniInProgramDir=7\nLanguageIni=\n"
+                "FirstTime=0\nFirstTimeZIP=0\nFirstTimeUnpack=0\n"
+                "Savepanels=0\nSavepath=0\n"
+                "[PackerPlugins]\n" + registrations, encoding="ascii")
         inc = next((p for p in exe.parent.iterdir()
                     if p.name.lower() == "totalcmd.inc"), None)
         if not inc:
@@ -443,7 +448,7 @@ class Host:
                 self.proc.wait(timeout=15)
 
 
-def iso_case(exe, base, plugin):
+def iso_case(exe, base, plugin, *, existing_ini=None):
     base.mkdir()
     src = base / "src"
     src.mkdir()
@@ -452,7 +457,7 @@ def iso_case(exe, base, plugin):
     original = read_image(image, True)
     payload = src / "EDIT.TXT"
     payload.write_bytes(b"TC-add-unique")
-    h = Host(exe, base / "host", plugin, src, image)
+    h = Host(exe, base / "host", plugin, src, image, existing_ini=existing_ini)
     try:
         h.startup()
         for data in (b"TC-add-unique", b"TC-replace-unique"):
@@ -559,7 +564,7 @@ def bridge_case(exe, base, plugin):
         h.stop()
 
 
-def wim_case(exe, base, plugin):
+def wim_case(exe, base, plugin, *, existing_ini=None, require_direct=False):
     base.mkdir()
     src, one, two = (base / n for n in ("src", "one", "two"))
     for p in (src, one, two):
@@ -594,14 +599,24 @@ def wim_case(exe, base, plugin):
                 assert edited.read_bytes() == data
             assert (dest / "ZZQA").is_dir() == (index == 2 and folder)
 
-    h = Host(exe, base / "host", plugin, src, image)
+    h = Host(exe, base / "host", plugin, src, image, existing_ini=existing_ini)
     try:
         h.startup()
         h.choose_image2()
         for data in (b"TC-wim-add", b"TC-wim-replace"):
             payload.write_bytes(data)
             h.select_file(1, payload.name)
+            prior = len(h.events())
             h.act("cm_Copy", "pack", "copy")
+            if require_direct:
+                fresh = h.events()[prior:]
+                completed = [e for e in fresh if e.get("event") == "complete"
+                             and e.get("action") == "pack" and e.get("code") == 0]
+                assert len(completed) == 1
+                stages = {e.get("stage") for e in fresh if e.get("event") == "stage"
+                          and e.get("op_id") == completed[0]["op_id"]}
+                assert {"wim_direct_copy", "wim_direct_update", "wim_direct_append"} <= stages, stages
+                print("PASS installed runtime WIM direct route", sorted(stages), flush=True)
             verify(data)
         h.focus(2)
         h.act("cm_MkDir", "mkdir", "folder", "ZZQA")
