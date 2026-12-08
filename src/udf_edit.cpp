@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -2034,60 +2035,87 @@ void prepare_udf_stage(const std::filesystem::path& original,
     need(bool(out),"cannot flush UDF sparse stage");
 }
 
-bool same_staged_item(const std::filesystem::path& staged,const Item& item,
-                      const std::filesystem::path& source,
-                      const EditProgress& progress) {
-    if(item.directory || !item.direct_source.empty() ||
-       item.size!=std::filesystem::file_size(source))return false;
-    std::ifstream a(source,std::ios::binary),b(staged,std::ios::binary);
-    need(bool(a) && bool(b),"cannot open UDF staged verification sources");
-    const auto image_size=std::filesystem::file_size(staged);
-    Bytes aa(1024*1024),bb(1024*1024);
-    std::uint64_t verified=0;
-    if(!item.inline_data.empty()) {
-        need(item.inline_data.size()==item.size,
-             "invalid UDF inline verification size");
-        while(verified<item.size) {
-            edit_tick(progress);
-            const auto n=static_cast<std::size_t>(
-                std::min<std::uint64_t>(item.size-verified,aa.size()));
-            a.read(reinterpret_cast<char*>(aa.data()),
-                   static_cast<std::streamsize>(n));
-            need(bool(a),"UDF verification source truncated");
-            if(!std::equal(aa.begin(),aa.begin()+
-                           static_cast<std::ptrdiff_t>(n),
-                           item.inline_data.begin()+
-                           static_cast<std::ptrdiff_t>(verified)))return false;
-            verified+=n;
-        }
-    } else {
-        for(const auto& extent:item.extents) {
-            if(extent.sparse || extent.length>item.size-verified ||
-               extent.offset>image_size ||
-               extent.length>image_size-extent.offset)return false;
-            b.clear();
-            b.seekg(static_cast<std::streamoff>(extent.offset));
-            need(bool(b),"cannot seek staged UDF readback run");
-            std::uint64_t remaining=extent.length;
-            while(remaining) {
+// Reuse one private staged-image handle and bounded buffers across all
+// payloads in a transaction. Inline and empty items need no image read.
+// The independent Disc extent map remains the sole source of readback
+// offsets. A verifier is scoped to the read-only validation phase and
+// must be destroyed before any further stage writes or commit.
+class StagedUdfVerifier {
+    const std::filesystem::path path_;
+    const std::uint64_t image_size_;
+    std::ifstream staged_;
+    Bytes source_buffer_,stage_buffer_;
+    static constexpr std::uint64_t max_chunk=4u*1024u*1024u;
+
+    static void ensure_buffer(Bytes& buffer,std::uint64_t length) {
+        const auto wanted=static_cast<std::size_t>(
+            std::min(length,max_chunk));
+        if(buffer.size()<wanted)buffer.resize(wanted);
+    }
+public:
+    explicit StagedUdfVerifier(const std::filesystem::path& staged)
+        :path_(staged),image_size_(std::filesystem::file_size(staged)) {}
+
+    bool same(const Item& item,const std::filesystem::path& source,
+              const EditProgress& progress) {
+        edit_tick(progress);
+        if(item.directory || !item.direct_source.empty() ||
+           item.size!=std::filesystem::file_size(source))return false;
+        std::ifstream input(source,std::ios::binary);
+        need(bool(input),"cannot open UDF verification source");
+        ensure_buffer(source_buffer_,item.size);
+        std::uint64_t verified=0;
+        if(!item.inline_data.empty()) {
+            need(item.inline_data.size()==item.size,
+                 "invalid UDF inline verification size");
+            while(verified<item.size) {
                 edit_tick(progress);
                 const auto n=static_cast<std::size_t>(
-                    std::min<std::uint64_t>(remaining,aa.size()));
-                a.read(reinterpret_cast<char*>(aa.data()),
-                       static_cast<std::streamsize>(n));
-                b.read(reinterpret_cast<char*>(bb.data()),
-                       static_cast<std::streamsize>(n));
-                need(bool(a) && bool(b),"UDF staged readback was truncated");
-                if(!std::equal(aa.begin(),aa.begin()+
-                               static_cast<std::ptrdiff_t>(n),bb.begin()))
+                    std::min<std::uint64_t>(item.size-verified,source_buffer_.size()));
+                input.read(reinterpret_cast<char*>(source_buffer_.data()),
+                           static_cast<std::streamsize>(n));
+                need(bool(input),"UDF verification source truncated");
+                if(std::memcmp(source_buffer_.data(),
+                               item.inline_data.data()+static_cast<std::size_t>(verified),n)!=0)
                     return false;
                 verified+=n;
-                remaining-=n;
+            }
+        } else {
+            for(const auto& extent:item.extents) {
+                if(extent.sparse || extent.length>item.size-verified ||
+                   extent.offset>image_size_ ||
+                   extent.length>image_size_-extent.offset)return false;
+                if(!extent.length)continue;
+                if(!staged_.is_open()) {
+                    staged_.open(path_,std::ios::binary);
+                    need(bool(staged_),"cannot open staged UDF verification image");
+                }
+                ensure_buffer(stage_buffer_,extent.length);
+                staged_.clear();
+                staged_.seekg(static_cast<std::streamoff>(extent.offset));
+                need(bool(staged_),"cannot seek staged UDF readback run");
+                std::uint64_t remaining=extent.length;
+                while(remaining) {
+                    edit_tick(progress);
+                    const auto n=static_cast<std::size_t>(
+                        std::min({remaining,std::uint64_t(source_buffer_.size()),
+                                  std::uint64_t(stage_buffer_.size())}));
+                    input.read(reinterpret_cast<char*>(source_buffer_.data()),
+                               static_cast<std::streamsize>(n));
+                    staged_.read(reinterpret_cast<char*>(stage_buffer_.data()),
+                                 static_cast<std::streamsize>(n));
+                    need(bool(input) && bool(staged_),"UDF staged readback was truncated");
+                    if(std::memcmp(source_buffer_.data(),stage_buffer_.data(),n)!=0)
+                        return false;
+                    verified+=n;
+                    remaining-=n;
+                }
             }
         }
+        return verified==item.size &&
+               input.peek()==std::char_traits<char>::eof() && !input.bad();
     }
-    return verified==item.size;
-}
+};
 // Encode a path component as OSTA Compressed Unicode (CS0), never by
 // assuming arbitrary UTF-8 bytes are a UDF 8-bit filename. For UDF 1.02
 // keep newly created names in the portable BMP subset (UCS-2); rejecting
@@ -2545,8 +2573,9 @@ void create_udf_type1(const std::filesystem::path& image,Type1& volume,
             });
         need(it!=inspected.items().end(),"new UDF entry not visible");
         if(!change.directory) {
+            StagedUdfVerifier verifier(tx.output);
             need(it->size==length,"new UDF file length mismatched");
-            need(same_staged_item(tx.output,*it,change.source,progress),
+            need(verifier.same(*it,change.source,progress),
                  "new UDF file content verification failed");
         }
     }
@@ -3637,6 +3666,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
         for(std::size_t i=0;i<inspected.items().size();++i)
             need(by_path.emplace(inspected.items()[i].path,i).second,
                  "duplicate staged UDF batch name");
+        StagedUdfVerifier verifier(tx.output);
         for(const auto& change:existing_changes) {
             edit_tick(progress);
             const auto key=edit_path(change.path);
@@ -3650,7 +3680,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                      inspected.items()[at->second].size==
                          std::filesystem::file_size(change.source),
                      "UDF mixed batch replacement size mismatch");
-                need(same_staged_item(tx.output,inspected.items()[at->second],
+                need(verifier.same(inspected.items()[at->second],
                                       change.source,progress),
                      "UDF mixed batch replacement content mismatch");
             }
@@ -3665,7 +3695,7 @@ void create_udf_type1_batch(const std::filesystem::path& image,
                  (child.directory || entry.size==child.length),
                  "UDF batch child type/size mismatch");
             if(!child.directory)
-                need(same_staged_item(tx.output,entry,child.source,progress),
+                need(verifier.same(entry,child.source,progress),
                      "UDF batch staged file differs from source");
         }
     }
@@ -5162,6 +5192,7 @@ void edit_vat_append(const std::filesystem::path& image,
         const Disc checked(tx.output);
         vat_need(checked.format()=="UDF" && checked.items().size()==plan->expected.size(),
                  "staged VAT namespace differs");
+        StagedUdfVerifier verifier(tx.output);
         std::set<std::string> seen;
         for(const auto& item:checked.items()) {
             edit_tick(progress);
@@ -5171,7 +5202,7 @@ void edit_vat_append(const std::filesystem::path& image,
                      "staged VAT payload differs");
             const auto source=plan->verify_sources.find(item.path);
             if(source!=plan->verify_sources.end())
-                vat_need(same_staged_item(tx.output,item,source->second,progress),
+                vat_need(verifier.same(item,source->second,progress),
                          "replacement changed during VAT transaction");
         }
     }
@@ -5524,6 +5555,7 @@ void edit_udf(const std::filesystem::path& image,
         for(std::size_t i=0;i<checked.items().size();++i)
             need(by_path.emplace(checked.items()[i].path,i).second,
                  "duplicate files in staged UDF namespace");
+        StagedUdfVerifier verifier(tx.output);
         for(std::size_t i=0;i<changes.size();++i) {
             edit_tick(progress);
             const auto path=edit_path(changes[i].path);
@@ -5536,8 +5568,7 @@ void edit_udf(const std::filesystem::path& image,
                  checked.items()[it->second].size==
                      std::filesystem::file_size(changes[i].source),
                  "staged UDF file size mismatch");
-            need(same_staged_item(tx.output,
-                                  checked.items()[it->second],
+            need(verifier.same(checked.items()[it->second],
                                   changes[i].source,progress),
                  "UDF staged file differs from replacement source");
         }
