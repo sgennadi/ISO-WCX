@@ -106,14 +106,19 @@ def iso_bench(root, plugin, runner):
     incoming=root/"incoming"
     incoming.mkdir()
     (incoming/"HELLO.TXT").write_bytes(b"RENEW")
-    samples={"rebuild":[],"extent_patch":[]}
-    for order in (("rebuild","extent_patch"),("extent_patch","rebuild"),
-                  ("rebuild","extent_patch")):
+    samples={"rebuild":[],"extent_patch":[],"extent_patch_async":[]}
+    # Rotate positions to reduce order bias.
+    for order in (("rebuild","extent_patch","extent_patch_async"),
+                  ("extent_patch","extent_patch_async","rebuild"),
+                  ("extent_patch_async","rebuild","extent_patch")):
         for mode in order:
             image=root/"work.iso"
             shutil.copyfile(seed,image)
             env=os.environ.copy()
             env.pop("ISO_WCX_ISO_FORCE_REBUILD",None)
+            env.pop("ISO_WCX_OPTICAL_ASYNC_VERIFY",None)
+            if mode=="extent_patch_async":
+                env["ISO_WCX_OPTICAL_ASYNC_VERIFY"]="1"
             env["ISO_WCX_ISO_FORCE_BUFFERED_STAGE"]="1"
             if mode=="rebuild":env["ISO_WCX_ISO_FORCE_REBUILD"]="1"
             sec,rc=timed(lambda:run(runner,plugin,image,"pack",incoming,"HELLO.TXT",env=env))
@@ -121,7 +126,7 @@ def iso_bench(root, plugin, runner):
             assert iso_extract_hash(image,"HELLO.TXT")==(
                 5,hashlib.sha256(b"RENEW").hexdigest())
             assert iso_extract_hash(image,"BIG.BIN")==expected
-            if mode=="extent_patch":
+            if mode in ("extent_patch","extent_patch_async"):
                 assert image.stat().st_size==seed.stat().st_size and digest(image)==patched
             else:
                 assert image.stat().st_size>seed.stat().st_size
@@ -130,7 +135,10 @@ def iso_bench(root, plugin, runner):
             print("BENCH ISO",mode,round(sec,3),flush=True)
     result=comparison(samples,"rebuild","extent_patch")
     result["fixture_bytes"]=seed.stat().st_size
-    result["storage_mode"]="forced buffered stage in both modes"
+    result["async_comparison"]=comparison(samples,"extent_patch","extent_patch_async")
+    result["async_vs_rebuild"]=comparison(samples,"rebuild","extent_patch_async")
+    result["storage_mode"]="forced buffered stage in all three modes"
+    result["async_note"]="Opt-in WCX async verification; setup fallback remains possible."
     seed.unlink()
     return result
 
@@ -250,7 +258,7 @@ def wim_bench(root, plugin, driver, save_edit_result):
 def main(plugin,iso_runner,wim_driver,root,output):
     root.mkdir()
     result={"scope":"actual x64 WCX exports on one runner; not TC GUI",
-            "method":"3 alternating pairs, pristine copies; validation outside timing",
+            "method":"ISO: three rotated trials per mode; WIM: three alternating pairs; pristine copies; independent validation outside timing",
             "limitations":"Synthetic fixtures, uncontrolled OS filesystem cache; same RC fallback, not older stable."}
     try:
         result["iso"]=iso_bench(root/"iso",plugin,iso_runner)
