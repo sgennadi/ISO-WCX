@@ -29,7 +29,14 @@ class InstallHost(Host):
 
 def read_ini(path):
     raw = path.read_bytes()
-    encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    # TC writes the Windows ANSI code page by default, including native
+    # drive-label characters. BOM-marked Unicode INIs are supported as well.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "mbcs"
     c = configparser.ConfigParser(interpolation=None, strict=False)
     c.read_string(raw.decode(encoding, errors="strict"))
     return c
@@ -59,7 +66,9 @@ def install(exe, base, package):
     initial = h.root / "wincmd.ini"
     try:
         h.startup()
-        assert not dict(read_ini(initial)["PackerPlugins"])
+        initial_config = read_ini(initial)
+        if initial_config.has_section("PackerPlugins"):
+            assert not dict(initial_config["PackerPlugins"]), "Unexpected existing WCX registrations"
         h.select_file(1, archive.name)
         post(h.query(1), 0x100, 0x0D)
         post(h.query(1), 0x101, 0x0D)
