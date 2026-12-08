@@ -4,6 +4,7 @@ on:
     branches: [feature/optical-async-qa-20261208]
     paths:
       - 'tests/optical_async_verify_windows.cpp'
+      - 'tests/optical_async_benchmark_windows.cpp'
       - 'include/iso_wcx/optical_async_verify.hpp'
       - 'include/iso_wcx/optical_edit_guard.hpp'
       - '.github/workflows/qa-optical-async.yml'
@@ -13,7 +14,7 @@ permissions:
 jobs:
   native:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -39,3 +40,13 @@ jobs:
           optical-guard-test.exe || exit /b 1
           set "ISO_WCX_OPTICAL_ASYNC_VERIFY=1"
           optical-guard-test.exe || exit /b 1
+
+      - name: Paired serial versus asynchronous 2 GiB readback benchmark
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }} || exit /b 1
+          cl /nologo /std:c++20 /O2 /EHsc /W4 /Iinclude tests\optical_async_benchmark_windows.cpp /Fe:async-bench.exe || exit /b 1
+          set "ISO_WCX_OPTICAL_ASYNC_VERIFY=0"
+          async-bench.exe || exit /b 1
