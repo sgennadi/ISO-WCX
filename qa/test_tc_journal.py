@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tc_journal import read_completed_records, verified_open
+from tc_journal import read_completed_records, verified_open, validate_delete_confirmation
 
 
 class JournalTests(unittest.TestCase):
@@ -30,6 +30,24 @@ class JournalTests(unittest.TestCase):
             path.write_bytes(b'[]\n')
             with self.assertRaises(ValueError):
                 read_completed_records(path)
+
+    def test_delete_confirmation_transient_caption(self):
+        expected = r"image2\EDIT.TXT"
+        body = (r"Total Commander | &Yes | &No | Cancel | "
+                r"Do you really want to remove the selected file image2\EDIT.TXT from archive?")
+        validate_delete_confirmation("", body, expected)
+        validate_delete_confirmation("total commander", body, expected)
+        validate_delete_confirmation("Total Commander",
+                                     body.replace("image2\\EDIT.TXT", "IMAGE2/EDIT.TXT"),
+                                     expected)
+        for bad in (body.replace("image2", "image1"),
+                    body.replace("EDIT.TXT", "BIG.BIN"),
+                    body.replace("selected file", "selected files"),
+                    body + " | " + body):
+            with self.assertRaises(RuntimeError):
+                validate_delete_confirmation("", bad, expected)
+        with self.assertRaises(RuntimeError):
+            validate_delete_confirmation("", body.replace("Total Commander", "Other"), expected)
 
     def test_open_identity_and_failure(self):
         valid = dict(event="complete", action="open", code=0,

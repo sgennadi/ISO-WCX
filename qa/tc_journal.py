@@ -1,5 +1,6 @@
 """Strict, non-GUI helpers for the real TC host acceptance journal."""
 import json
+import re
 
 
 def read_completed_records(path):
@@ -36,3 +37,19 @@ def verified_open(records, expected_format, expected_build):
             raise RuntimeError("WCX open failed: " + json.dumps(event))
         return event
     return None
+
+
+def validate_delete_confirmation(title, details, expected_relative):
+    """Require an official TC single-file archive delete prompt and exact path."""
+    captions = {title.strip().casefold(),
+                details.split(" | ", 1)[0].strip().casefold()}
+    if "total commander" not in captions:
+        raise RuntimeError("Wrong deletion dialog caption: " + repr(title))
+    matches = re.findall(
+        r"Do you really want to remove the selected file (.+?) from archive\?",
+        details, re.I)
+    def normalized(value):
+        return value.strip().strip('"').replace("/", "\\").casefold()
+    if (len(matches) != 1 or not expected_relative or
+            normalized(matches[0]) != normalized(expected_relative)):
+        raise RuntimeError("Wrong or unrecognized archive deletion target: " + details)

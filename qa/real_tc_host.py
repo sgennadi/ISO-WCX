@@ -19,7 +19,7 @@ import traceback
 
 from pywinauto import Desktop
 import win32clipboard
-from tc_journal import read_completed_records, verified_open
+from tc_journal import read_completed_records, verified_open, validate_delete_confirmation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from test_images import B
@@ -411,24 +411,19 @@ class Host:
                     confirm(w, {"OK", "Copy", "Pack"})
                 elif expected_dialog == "copy" and re.search(r"overwrite|replace|confirm", title):
                     confirm(w, {"Overwrite", "Replace", "Yes"})
-                elif (expected_dialog == "delete" and cls == "#32770"
-                      and title == "total commander"):
-                    # The actual TC prompt says "remove", not "delete".
-                    # Confirm only the expected single file in the fixture,
-                    # including the explicit image2 path for WIM.
-                    match = re.search(
-                        r"Do you really want to remove the selected file (.+?) from archive\?",
-                        details, re.I)
+                elif expected_dialog == "delete" and cls == "#32770":
+                    # The modal caption can be transient during creation.
+                    # The complete dialog snapshot supplies a second title
+                    # observation; still require the exact expected path.
                     relative = ("image2\\" if expected_format == "wim" else "") + name
-                    if not match or normalize_target(match.group(1).strip('"')) != normalize_target(relative):
-                        raise RuntimeError("Wrong or unrecognized archive deletion target: " + details)
+                    validate_delete_confirmation(title, details, relative)
                     confirm(w, {"Yes"})
                 elif re.search(r"progress|packing|processing|copying|deleting", title):
                     continue
                 elif "wim" in title and not re.search(r"error|fail", title):
                     continue
                 else:
-                    raise RuntimeError("Unexpected operation dialog: " + cls + ": " + details)
+                    raise RuntimeError(f"Unexpected operation dialog: expected={expected_dialog!r}, class={cls!r}, title={title!r}: {details}")
                 touched.add(key)
             return False
         wait_for(f"actual {command} dispatch and WCX completion", done, 120)

@@ -7,6 +7,8 @@ on:
       - 'qa/real_tc_host.py'
       - 'qa/real_tc_fast_wim.py'
       - 'qa/prepare_real_tc_b37.py'
+      - 'qa/tc_journal.py'
+      - 'qa/test_tc_journal.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,7 +41,7 @@ jobs:
       - name: Validate real host harness
         run: |
           python -m py_compile qa/real_tc_host.py qa/real_tc_fast_wim.py qa/prepare_real_tc_b37.py
-          python -m pip install pywinauto==0.6.9 pywin32==311
+          python -m pip install pywinauto==0.6.9 pywin32==311 Pillow==11.3.0
           python qa/test_tc_journal.py
       - name: Download the exact passed B37 QA ZIP
         uses: actions/download-artifact@v8
