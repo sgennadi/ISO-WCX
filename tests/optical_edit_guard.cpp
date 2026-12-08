@@ -1,11 +1,13 @@
 // Format-agnostic protected byte-range regression (Windows/Linux, no
 // external tools, no Total Commander). No source files are modified.
 #include "iso_wcx/optical_edit_guard.hpp"
+#include "iso_wcx/image_stage_clone.hpp"
 #include <chrono>
 #include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -167,6 +169,78 @@ int main() {
             try{wide.verify(large_original,large_stage,[&]{return ++calls<2;});}
             catch(const iso_wcx::EditCancelled&){stopped=true;}
             require(stopped,"large guard ignored mid-stream cancellation");
+        }
+
+        // Clone the aligned prefix plus an arbitrary partial-cluster tail.
+        // On filesystems without block clone, a failed attempt must leave
+        // no stage; an existing destination must never be overwritten.
+        {
+            constexpr std::size_t alignment=64u*1024u;
+            const auto src=folder/"clone-source.iso";
+            const auto dst=folder/"clone-stage.iso";
+            const auto read_all=[](const fs::path& path) {
+                std::ifstream in(path,std::ios::binary);
+                require(bool(in),"open clone readback");
+                return std::string(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+            };
+            for(const std::size_t tail:{std::size_t(0),std::size_t(1),
+                                       std::size_t(2048),alignment-1}) {
+                std::string payload(2*alignment+tail,'\0');
+                for(std::size_t i=0;i<payload.size();++i)
+                    payload[i]=static_cast<char>((i*31u+i/257u)%251u);
+                put(src,payload);
+                put(dst,"existing destination");
+                require(!iso_wcx::try_clone_image_stage(src,dst,payload.size()) &&
+                        read_all(dst)=="existing destination",
+                        "clone overwrote existing destination");
+                fs::remove(dst);
+                const bool cloned=iso_wcx::try_clone_image_stage(src,dst,payload.size());
+                if(cloned) {
+                    require(read_all(dst)==payload,"clone prefix or tail mismatch");
+                    auto changed=payload;
+                    changed.back()^=1;
+                    put(dst,changed);
+                    require(read_all(src)==payload,"clone modified original source");
+                    fs::remove(dst);
+                }else {
+                    require(!fs::exists(dst),"failed clone left partial stage");
+                }
+#ifdef _WIN32
+                // Exercise native tail copying even on an ordinary NTFS
+                // runner which does not implement FSCTL_DUPLICATE_EXTENTS.
+                // A prefilled exact prefix represents completed clone I/O.
+                put(dst,payload.substr(0,2*alignment)+std::string(tail,'Z'));
+                struct FileHandle {
+                    HANDLE h;
+                    ~FileHandle(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+                };
+                {
+                    FileHandle in{CreateFileW(src.c_str(),GENERIC_READ,FILE_SHARE_READ,
+                                             nullptr,OPEN_EXISTING,0,nullptr)};
+                    FileHandle out{CreateFileW(dst.c_str(),GENERIC_WRITE,0,
+                                              nullptr,OPEN_EXISTING,0,nullptr)};
+                    require(in.h!=INVALID_HANDLE_VALUE && out.h!=INVALID_HANDLE_VALUE,
+                            "open clone tail fixture");
+                    require(iso_wcx::image_stage_detail::copy_clone_tail(
+                                in.h,out.h,2*alignment,payload.size()),
+                            "copy exact partial-cluster tail");
+                    require(!iso_wcx::image_stage_detail::copy_clone_tail(
+                                in.h,out.h,2*alignment,payload.size()+alignment),
+                            "unbounded clone tail accepted");
+                    require(!iso_wcx::image_stage_detail::copy_clone_tail(
+                                in.h,out.h,2*alignment-1,payload.size()+alignment),
+                            "invalid clone tail length accepted");
+                }
+                require(read_all(dst)==payload,"native tail bytes differ");
+                fs::remove(dst);
+#endif
+                std::cout<<"CLONE tail="<<tail<<" backend="
+                         <<(cloned?"filesystem-clone":"fallback")<<"\n";
+            }
+            require(!iso_wcx::try_clone_image_stage(src,dst,1),
+                    "clone accepted mismatched source size");
+            require(!fs::exists(dst),"size mismatch left clone stage");
         }
 
         require(fs::file_size(original)==bytes.size(),
