@@ -142,15 +142,21 @@ def install():
                              c.is_visible() and c.is_enabled()]
                     # The normal installer directory prompt must explicitly
                     # propose this plugin. Do not confirm unrelated dialogs.
-                    if len(edits) == 1 and "iso-wcx" in h.text_of(edits[0]).casefold() and (
-                            "install" in low or "directory" in low or "folder" in low):
+                    expected_default = exe.parent / "plugins" / "wcx" / "ISO-WCX"
+                    is_verified_tc_directory_dialog = (
+                        w.class_name().casefold() == "tcheckeditbox" and
+                        title.startswith("iso-wcx v0.21.3 stable:") and
+                        "&confirm overwrites" in low and len(edits) == 1 and
+                        Path(h.text_of(edits[0])).resolve() == expected_default.resolve())
+                    if is_verified_tc_directory_dialog:
                         edits[0].set_edit_text(str(dest))
                         if Path(h.text_of(edits[0])).resolve() != dest:
                             raise RuntimeError("Installer destination did not round-trip")
                         click(w, {"OK"})
                         phases.add("directory")
                     else:
-                        raise RuntimeError("Unrecognized install destination: " + details)
+                        raise RuntimeError("Unrecognized install destination: " + details +
+                                           " controls=" + repr([(c.class_name(), h.text_of(c)) for c in h.controls(w) if c.is_visible()]))
                 elif ("directory" in phases and "packer" in low and
                       ("iso-wcx" in low or "associate" in low) and
                       ("plugin" in low or "extension" in low)):
