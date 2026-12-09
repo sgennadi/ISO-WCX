@@ -88,7 +88,7 @@ def boot(image: pathlib.Path, firmware: str, stage: str,
                     framed = re.search(rb"(?:^|\n)"+BEGIN+rb"\n(.*?)\n"+END+
                                        rb"(?:\n|$)", actual, re.S)
                     if framed:
-                        assert framed.group(1) == expected.rstrip(b"\n"), (
+                        assert framed.group(1) == expected, (
                             stage, firmware, "wrong bootloader readback",
                             framed.group(1), expected)
                         print(f"PASS {firmware} {stage}: GRUB read {len(expected)} bytes",
