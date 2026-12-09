@@ -333,9 +333,13 @@ void WimOpenIndicator::run_fallback() noexcept {
         refresh(window);
         if(stopped(stop_event_)) {
             DestroyWindow(window);
-        }else{
-            ShowWindow(window,SW_SHOW);
-            UpdateWindow(window);
+        }else if(SetWindowPos(window,nullptr,0,0,0,0,
+                    SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|
+                    SWP_NOOWNERZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW)) {
+            // Do not activate this worker-thread window or synchronously
+            // paint it before entering the stop-aware pump. Activation
+            // may send messages to the host's UI thread while that thread
+            // is already joining us. Queued painting is sufficient.
             // A normal GetMessage loop can block if PostMessage fails
             // (for example, a full queue). Waiting on the stop event as
             // well as queued input guarantees an independent exit path.
