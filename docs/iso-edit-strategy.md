@@ -472,3 +472,16 @@ change it. The true hierarchy must still agree with both path tables.
 Primary ISO/RRIP and arbitrary other addresses remain strict. Independent
 tests log the actual geometry and assert refusal without modification
 for invalid parent pointers in all four views.
+
+### Firmware boot regression (CI-only)
+
+A separate real-boot regression masters a dual El Torito MBR offset-16
+Rock Ridge/Joliet ISO with GRUB's real BIOS CD bootstrap and a FAT EFI
+boot image. QEMU TCG executes SeaBIOS and non-Secure-Boot OVMF before any
+edit, then after equal-length replacement, in-sector growth and shrink.
+Serial output must contain the expected file read by GRUB, not merely a
+boot menu. The full image is also compared against the byte-exact edit
+plan; xorriso independently extracts both ISO views. Each EFI run uses
+fresh firmware variables; every VM has a bounded runtime. All tools are
+CI-only, not shipping dependencies. This covers optical firmware boot,
+not USB/HDD boot, Secure Boot or Dell-specific firmware packages.

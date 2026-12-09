@@ -5,7 +5,7 @@ on:
     branches: ['work/iso-dell-*']
     paths: ['src/**', 'include/**', 'tests/**', 'CMakeLists.txt', '.github/workflows/partition-offset-iso.yml']
   pull_request:
-    paths: ['src/iso_edit.cpp', 'src/disc.cpp', 'tests/test_partition_offset_xorriso.py', 'tests/test_iso_edit.py', 'CMakeLists.txt', '.github/workflows/partition-offset-iso.yml']
+    paths: ['src/iso_edit.cpp', 'src/disc.cpp', 'tests/test_partition_offset_xorriso.py', 'tests/test_partition_offset_boot.py', 'tests/test_iso_edit.py', 'CMakeLists.txt', '.github/workflows/partition-offset-iso.yml']
   workflow_dispatch:
 
 permissions:
@@ -29,3 +29,8 @@ jobs:
         run: cmake --build build --target archive_edit_fixture disc_inspect --parallel 2
       - name: Run transactional and independently mastered regressions
         run: ctest --test-dir build --output-on-failure -R '^(iso_transactional_edit|independent_xorriso_partition_offset_edit)$'
+
+      - name: Install real boot firmware and loaders
+        run: sudo apt-get install -y grub-common grub-pc-bin grub-efi-amd64-bin dosfstools mtools qemu-system-x86 ovmf
+      - name: Boot original and edited images under SeaBIOS and OVMF
+        run: python3 tests/test_partition_offset_boot.py build/archive_edit_fixture "$(command -v xorriso)"
