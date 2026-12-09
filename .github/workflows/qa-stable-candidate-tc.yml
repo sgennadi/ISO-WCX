@@ -107,7 +107,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Stable ZIP validation failed' }
           Write-Host 'Exact unsigned staging candidate ZIP verified for disposable GUI QA only'
           Expand-Archive -LiteralPath $archive -DestinationPath $plugin
-          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
           if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
           "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "TC_QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
