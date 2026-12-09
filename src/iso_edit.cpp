@@ -223,6 +223,12 @@ public:
     EditProtectedRanges iso_auxiliary_regions;
     EditProtectedRanges hybrid_protected_regions;
     bool gpt_hybrid=false;
+    // Only a proved MBR partition-offset namespace can share writable
+    // physical payloads with the primary absolute namespace.
+    std::vector<std::pair<std::uint32_t,Bytes>> offset_descriptors;
+    std::vector<EditProtectedRanges> offset_payload_views;
+    std::uint64_t offset_partition_end=0;
+    std::uint32_t offset_partition_blocks=0;
     std::uint64_t gpt_first_usable=0,gpt_last_usable=0;
     std::optional<std::uint8_t> susp_skip;
     // Joliet directories may occupy different sectors from Primary ISO.
@@ -387,21 +393,57 @@ public:
             descriptors.emplace_back(lba,std::move(b));
         }
         need(end&&!primary.empty(),"missing ISO primary/terminator");
-        // A partition-offset master can advertise a second descriptor set
-        // after the first terminator (for example PVD/SVD at LBA 32/33).
-        // Parsing only the first set cannot prove ownership of the second
-        // namespace's metadata or keep its paths synchronized. Reject before
-        // any staging, including equal-length payload edits, until its
-        // relative/absolute LBA convention has been independently validated.
-        // This bounded scan deliberately applies to hybrid media only.
+        // Detect any extra descriptor before selecting a write route.
         if(hybrid_system_area) {
+            std::vector<std::uint32_t> extra;
             for(std::uint64_t lba=std::uint64_t(terminator_lba)+1;
                 lba<std::min<std::uint64_t>(sectors,64u);++lba) {
                 const auto vd=read(lba*block,7);
                 if(vd[6]==1 && std::memcmp(vd.data()+1,"CD001",5)==0 &&
                    (vd[0]==1 || vd[0]==2))
-                    throw EditUnsupported("additional ISO volume descriptor after first terminator at LBA "+
-                        std::to_string(lba)+"; partition-offset namespace validation required");
+                    extra.push_back(static_cast<std::uint32_t>(lba));
+            }
+            if(!extra.empty()) {
+                const auto unsupported="additional ISO volume descriptor after first terminator at LBA "+
+                    std::to_string(extra.front())+"; partition-offset namespace validation required";
+                // Initial profile: non-GPT MBR ISO partition starts at
+                // 64 disk sectors = 16 optical blocks. No arbitrary
+                // secondary volume or other partition type is unlocked.
+                if(gpt_hybrid || udf_bridge || strict_hybrid_rr ||
+                   extra.front()!=32 || extra.size()!=(joliet?2u:1u) ||
+                   (joliet && extra[1]!=33))
+                    throw EditUnsupported(unsupported);
+                unsigned candidates=0;
+                for(unsigned i=0;i<4;++i) {
+                    const auto at=446u+i*16u;
+                    const auto type=system[at+4];
+                    if(type && !le(system,at+8))
+                        throw EditUnsupported(unsupported);
+                    if((type!=0x17 && type!=0x83) || le(system,at+8)!=64)
+                        continue;
+                    ++candidates;
+                    offset_partition_end=(64ull+le(system,at+12))*512u;
+                }
+                if(candidates!=1 || offset_partition_end<=35ull*block)
+                    throw EditUnsupported(unsupported);
+                offset_partition_blocks=16;
+                for(const auto lba:extra) {
+                    auto vd=read(std::uint64_t(lba)*block,block);
+                    need(vd[0]==(lba==32?1:2),
+                         "partition-offset descriptor order differs");
+                    if(lba!=32)
+                        need(vd[88]=='%' && vd[89]=='/' &&
+                             (vd[90]=='@'||vd[90]=='C'||vd[90]=='E'),
+                             "partition-offset supplementary descriptor is not Joliet");
+                    offset_descriptors.emplace_back(lba,std::move(vd));
+                }
+                const auto terminator=extra.back()+1;
+                const auto vd=read(std::uint64_t(terminator)*block,7);
+                need(vd[0]==255 && vd[6]==1 &&
+                     std::memcmp(vd.data()+1,"CD001",5)==0,
+                     "partition-offset descriptor sequence lacks its own terminator");
+                iso_auxiliary_regions.emplace_back(
+                    16ull*block,std::uint64_t(terminator-15u)*block);
             }
         }
         // Detect UDF anchors relative to the logical volume as well as the
@@ -418,6 +460,8 @@ public:
         }
         need(allow_udf_bridge || !udf_bridge,
              "ISO/UDF Bridge directory edits require a synchronized UDF writer");
+        need(!offset_partition_blocks || !udf_bridge,
+             "partition-offset ISO/UDF bridge is not writable");
         // Inspect UDF anchors before classifying a hybrid MBR image.
         // Hybrid ISO without UDF is parsed only for the strictly
         // same-size, no-metadata writer in edit_iso(). No ISO rebuild
@@ -546,6 +590,8 @@ public:
             if(udf_bridge && iso_system_use)
                 rr_bridge_joliet_root=std::move(other);
         }
+        if(offset_partition_blocks)
+            validate_partition_offset(primary,supplementary);
         if(hybrid_rr_strict)
             need(hybrid_system_area && !udf_bridge && rr_rebuild,
                  "hybrid remaster requires recognized Rock Ridge RRIP metadata");
@@ -723,9 +769,288 @@ public:
             boot_regions.emplace_back(start,bytes);
             unbounded_boot_lbas.erase(entry.lba);
         }
+        if(offset_partition_blocks) {
+            // A hidden boot image must be bounded by a separate EFI
+            // partition, not merely a possibly short BIOS load count.
+            for(const auto& entry:boot_entries) {
+                if(resolved_boot_images.contains(entry.lba) ||
+                   resolved_hidden_floppies.contains(entry.lba))continue;
+                const auto at=std::uint64_t(entry.lba)*block;
+                unsigned matches=0;
+                for(unsigned i=0;i<4;++i) {
+                    const auto p=446u+i*16u;
+                    if(system[p+4]!=0xef || std::uint64_t(le(system,p+8))*512u!=at)
+                        continue;
+                    const auto bytes=std::uint64_t(le(system,p+12))*512u;
+                    if(!entry.media && entry.initial_512_sectors &&
+                       std::uint64_t(entry.initial_512_sectors)*512u<=bytes)
+                        ++matches;
+                }
+                need(matches==1,
+                     "partition-offset ISO has an unbounded hidden boot image");
+            }
+        }
         boot_regions_bounded=unbounded_boot_lbas.empty();
     }
     Bytes read(std::uint64_t at,std::size_t count){need(at<=size&&count<=size-at,"ISO extent outside image");Bytes b(count);file.clear();file.seekg(static_cast<std::streamoff>(at));file.read(reinterpret_cast<char*>(b.data()),static_cast<std::streamsize>(count));need(bool(file),"ISO read failed");return b;}
+
+    // Independently traverse each ECMA-119 tree using its OWN LBA base.
+    // Protect directory blocks, both path tables and every SUSP CE extent.
+    // Compare corresponding raw filename paths and physical file mappings.
+    using OffsetPath=std::vector<Bytes>;
+    using OffsetFileMap=std::map<OffsetPath,std::pair<std::uint64_t,std::uint64_t>>;
+    OffsetFileMap prove_offset_view(const Bytes& vd,std::uint32_t base,bool j) {
+        const auto be=[](const Bytes& b,std::size_t at,unsigned n=4) {
+            need(at+n<=b.size(),"truncated partition-offset big-endian field");
+            std::uint32_t value=0;
+            for(unsigned i=0;i<n;++i)value=(value<<8)|b[at+i];
+            return value;
+        };
+        const auto mirror=[&](const Bytes& b,std::size_t at,unsigned n=4) {
+            const auto value=le(b,at,n);
+            need(value==be(b,at+n,n),"partition-offset both-endian fields disagree");
+            return value;
+        };
+        const auto blocks=mirror(vd,80);
+        const auto start=std::uint64_t(base)*block;
+        need(blocks>=18 && mirror(vd,128,2)==block &&
+             mirror(vd,120,2)==1 && mirror(vd,124,2)==1 &&
+             start<=size && std::uint64_t(blocks)*block<=size-start,
+             "partition-offset volume geometry is invalid");
+        const auto limit=start+std::uint64_t(blocks)*block;
+        need(!base || limit<=offset_partition_end,
+             "partition-relative ISO volume exceeds its MBR partition");
+        const auto extent=[&](std::uint32_t lba,std::uint64_t bytes) {
+            const auto at=start+std::uint64_t(lba)*block;
+            need(at<=limit && bytes<=limit-at,
+                 "partition-offset extent exceeds its own volume");
+            return at;
+        };
+        auto protect=[&](std::uint64_t at,std::uint64_t bytes) {
+            need(at>=start && at<=limit && bytes<=limit-at &&
+                 iso_auxiliary_regions.size()<800000,
+                 "partition-offset metadata extent or count exceeds bounds");
+            if(bytes)iso_auxiliary_regions.emplace_back(at,bytes);
+        };
+        const auto check_record=[&](const Bytes& rec) {
+            need(rec.size()>=34 && rec[0]==rec.size() && !rec[1] &&
+                 !rec[26] && !rec[27] && mirror(rec,28,2)==1 &&
+                 !(rec[25]&~3u),
+                 "partition-offset directory record uses unsupported geometry or flags");
+            const auto id=std::size_t(rec[32]);
+            need(id && 33+id+(id%2==0?1u:0u)<=rec.size(),
+                 "partition-offset directory identifier is truncated");
+            (void)mirror(rec,2);(void)mirror(rec,10);
+        };
+        // Reject geometry-bearing SUSP extensions we cannot interpret.
+        // Follow CE relative to THIS view and protect special/hard-linked
+        // files from payload replacement even when their extents match.
+        std::optional<std::uint8_t> skip;
+        const auto protect_system_use=[&](const Bytes& rec,bool root_dot) {
+            const auto id=std::size_t(rec[32]);
+            const auto pos=33+id+(id%2==0?1u:0u);
+            const bool nonzero=std::any_of(rec.begin()+static_cast<std::ptrdiff_t>(pos),
+                rec.end(),[](auto c){return c!=0;});
+            if(root_dot && !j) {
+                skip=rock_ridge_skip(rec);
+                if(skip)need(*skip==0,"partition-offset SUSP skip is unsupported");
+            }
+            if(!nonzero)return true;
+            need(!j && skip && *skip==0,
+                 "partition-offset namespace has unrecognized System Use bytes");
+            Bytes area(rec.begin()+static_cast<std::ptrdiff_t>(pos),rec.end());
+            std::set<std::pair<std::uint64_t,std::uint64_t>> visited;
+            std::uint64_t total=0;
+            bool regular=true;
+            for(unsigned hop=0;;++hop) {
+                std::optional<std::pair<std::uint64_t,std::uint64_t>> next;
+                for(std::size_t p=0;p<area.size();) {
+                    if(!area[p]) {
+                        need(std::all_of(area.begin()+static_cast<std::ptrdiff_t>(p),
+                            area.end(),[](auto c){return c==0;}),
+                            "nonzero bytes after partition-offset SUSP padding");
+                        break;
+                    }
+                    need(area.size()-p>=4,"truncated partition-offset SUSP header");
+                    const auto n=std::size_t(area[p+2]);
+                    need(n>=4 && n<=area.size()-p && area[p+3]==1,
+                         "invalid partition-offset SUSP entry");
+                    const std::string_view sig(
+                        reinterpret_cast<const char*>(area.data()+p),2);
+                    need(sig=="SP" || sig=="ST" || sig=="CE" || sig=="ER" ||
+                         sig=="ES" || sig=="PD" || sig=="RR" || sig=="PX" ||
+                         sig=="NM" || sig=="TF" || sig=="SL" || sig=="PN",
+                         "partition-offset SUSP extension needs a specialized writer");
+                    if(sig=="ST"){need(n==4,"invalid SUSP terminator");break;}
+                    if(sig=="CE") {
+                        need(n==28 && !next,"invalid partition-offset SUSP continuation");
+                        const auto lba=mirror(area,p+4);
+                        const auto off=mirror(area,p+12);
+                        const auto length=mirror(area,p+20);
+                        need(off<block && length && length<=65536,
+                             "partition-offset SUSP continuation exceeds budget");
+                        next=std::make_pair(extent(lba,std::uint64_t(off)+length)+off,
+                                            std::uint64_t(length));
+                    }
+                    if(sig=="SL" || sig=="PN")regular=false;
+                    if(sig=="PX") {
+                        need(n==36 || n==44,"invalid partition-offset PX record");
+                        const auto kind=mirror(area,p+4)&0170000u;
+                        const auto links=mirror(area,p+12);
+                        if(kind!=0 && kind!=0100000u)regular=false;
+                        if(links>1)regular=false;
+                    }
+                    p+=n;
+                }
+                if(!next)break;
+                need(hop<8 && next->second<=65536-total &&
+                     visited.insert(*next).second,
+                     "cyclic or oversized partition-offset SUSP continuation");
+                protect(next->first,next->second);
+                total+=next->second;
+                area=read(next->first,static_cast<std::size_t>(next->second));
+            }
+            return regular;
+        };
+        struct Directory {
+            std::uint64_t parent{};
+            Bytes id;
+        };
+        std::map<std::uint64_t,Directory> directories;
+        OffsetFileMap files;
+        EditProtectedRanges payloads;
+        std::uint64_t directory_bytes=0;
+        std::size_t records=0;
+        Bytes root_record(vd.begin()+156,vd.begin()+190);
+        check_record(root_record);
+        need(root_record[25]==2 && root_record[32]==1 && root_record[33]==0,
+             "partition-offset root is not a directory");
+        const auto root_at=extent(le(root_record,2),le(root_record,10));
+        const auto root_size=std::uint64_t(le(root_record,10));
+        const auto walk=[&](auto&& self,const Bytes& rec,const OffsetPath& path,
+                            std::uint64_t parent_at,std::uint64_t parent_size,
+                            unsigned depth)->void {
+            check_record(rec);
+            const auto bytes=std::uint64_t(le(rec,10));
+            const auto at=extent(le(rec,2),bytes);
+            need(depth<64 && bytes && bytes%block==0 &&
+                 bytes<=64ull*1024*1024 &&
+                 bytes<=256ull*1024*1024-directory_bytes,
+                 "partition-offset directory bounds exceed budget");
+            directory_bytes+=bytes;
+            const Bytes id(rec.begin()+33,rec.begin()+33+rec[32]);
+            need(directories.emplace(at,Directory{parent_at,id}).second,
+                 "partition-offset directory extent is cyclic or aliased");
+            protect(at,bytes);
+            auto data=read(at,static_cast<std::size_t>(bytes));
+            std::set<Bytes> names;
+            unsigned dots=0;
+            for(std::size_t pos=0;pos<data.size();) {
+                const auto n=std::size_t(data[pos]);
+                if(!n){pos=(pos/block+1)*block;continue;}
+                need(n>=34 && n<=data.size()-pos && pos%block+n<=block &&
+                     ++records<=200000,
+                     "partition-offset directory record is invalid or over budget");
+                Bytes child(data.begin()+static_cast<std::ptrdiff_t>(pos),
+                            data.begin()+static_cast<std::ptrdiff_t>(pos+n));
+                pos+=n;
+                check_record(child);
+                const auto len=std::uint64_t(le(child,10));
+                const auto where=extent(le(child,2),len);
+                const Bytes name(child.begin()+33,child.begin()+33+child[32]);
+                if(name.size()==1 && name[0]<=1) {
+                    need(dots<2 && name[0]==dots && child[25]==2 &&
+                         where==(dots==0?at:parent_at) &&
+                         len==(dots==0?bytes:parent_size),
+                         "partition-offset dot/parent directory disagrees");
+                    (void)protect_system_use(child,depth==0 && dots==0);
+                    ++dots;
+                    continue;
+                }
+                need(dots==2 && names.insert(name).second,
+                     "partition-offset duplicate name or missing dot records");
+                const bool regular=protect_system_use(child,false);
+                auto child_path=path;
+                child_path.push_back(name);
+                if(child[25]&2u)self(self,child,child_path,at,bytes,depth+1);
+                else {
+                    need(files.emplace(std::move(child_path),
+                         std::pair<std::uint64_t,std::uint64_t>{len?where:0,len}).second,
+                         "partition-offset duplicate file path");
+                    if(len) {
+                        payloads.emplace_back(where,len);
+                        if(!regular)protect(where,len);
+                    }
+                }
+            }
+            need(dots==2,"partition-offset directory lacks dot records");
+        };
+        walk(walk,root_record,{},root_at,root_size,0);
+        // Validate every L/M path-table entry against the independently
+        // traversed directory graph (including parent indices).
+        const auto table_bytes=mirror(vd,132);
+        need(table_bytes && table_bytes<=16u*1024*1024 &&
+             le(vd,140) && be(vd,148),
+             "partition-offset path table missing or oversized");
+        for(const std::size_t field:{140u,144u,148u,152u}) {
+            const bool big=field>=148;
+            const auto lba=big?be(vd,field):le(vd,field);
+            if(!lba)continue;
+            const auto padded=(std::uint64_t(table_bytes)+block-1)/block*block;
+            const auto at=extent(lba,padded);
+            protect(at,padded);
+            const auto table=read(at,table_bytes);
+            std::set<std::uint64_t> found;
+            std::vector<std::uint64_t> order;
+            for(std::size_t p=0;p<table.size();) {
+                need(table.size()-p>=8,"partition-offset path table truncated");
+                const auto n=std::size_t(table[p]);
+                const auto entry=8+n+(n%2);
+                need(n && !table[p+1] && entry<=table.size()-p,
+                     "partition-offset path table entry invalid");
+                const auto physical=extent(big?be(table,p+2):le(table,p+2),0);
+                const auto parent=big?be(table,p+6,2):le(table,p+6,2);
+                const auto it=directories.find(physical);
+                const Bytes name(table.begin()+static_cast<std::ptrdiff_t>(p+8),
+                                 table.begin()+static_cast<std::ptrdiff_t>(p+8+n));
+                need(it!=directories.end() && found.insert(physical).second &&
+                     it->second.id==name && parent &&
+                     (order.empty()?(parent==1 && physical==root_at):
+                         (parent<=order.size() && order[parent-1]==it->second.parent)),
+                     "partition-offset path table disagrees with directory tree");
+                order.push_back(physical);
+                p+=entry;
+            }
+            need(found.size()==directories.size(),
+                 "partition-offset path table omits directory extents");
+        }
+        offset_payload_views.push_back(std::move(payloads));
+        return files;
+    }
+    void validate_partition_offset(const Bytes& primary,const Bytes& supplementary) {
+        need(!gpt_hybrid && !udf_bridge && !hybrid_rr_strict &&
+             offset_partition_blocks==16 && offset_descriptors.size()==(joliet?2u:1u),
+             "partition-offset namespace profile is unsupported");
+        const auto prove_pair=[&](const Bytes& first,const Bytes& second,bool j) {
+            need(std::uint64_t(le(second,80))+offset_partition_blocks<=le(first,80),
+                 "partition-offset volume extends beyond its absolute view");
+            const auto absolute=prove_offset_view(first,0,j);
+            const auto relative=prove_offset_view(second,offset_partition_blocks,j);
+            need(absolute==relative,
+                 "absolute and partition-relative ISO payload mappings disagree");
+        };
+        prove_pair(primary,offset_descriptors.front().second,false);
+        if(joliet)prove_pair(supplementary,offset_descriptors[1].second,true);
+        // Release exactly the proved ISO container. Other partitions
+        // remain byte-protected, even if they overlap that container.
+        const auto start=std::uint64_t(offset_partition_blocks)*block;
+        const auto range=std::make_pair(start,offset_partition_end-start);
+        const auto it=std::find(hybrid_protected_regions.begin(),
+                                hybrid_protected_regions.end(),range);
+        need(it!=hybrid_protected_regions.end(),
+             "partition-offset MBR container disappeared");
+        hybrid_protected_regions.erase(it);
+    }
     void boot_catalog(std::uint32_t lba) {
         auto b=read(std::uint64_t(lba)*block,block);need(b[0]==1&&b[30]==0x55&&b[31]==0xaa,"invalid boot catalog");unsigned checksum=0;for(unsigned i=0;i<32;i+=2)checksum+=le(b,i,2);need((checksum&0xffff)==0,"invalid boot catalog checksum");boot_lbas.insert(lba);
         boot_regions.emplace_back(std::uint64_t(lba)*block,block);
@@ -1868,6 +2193,18 @@ bool edit_iso_equal_length(
             need(offset>=std::uint64_t(image.terminator_lba+1)*block,
                  "plain ISO payload overlaps volume descriptor area");
         protect_boot(*node,image.boot_lbas);
+        // The selected extent must have exactly one owner in EACH view.
+        for(const auto& view:image.offset_payload_views) {
+            unsigned owners=0;
+            for(const auto& [at,length]:view) {
+                if(!intersect(offset,bytes,at,length))continue;
+                need(at==offset && length==bytes,
+                     "partition-offset replacement overlaps another payload extent");
+                ++owners;
+            }
+            need(owners==1,
+                 "partition-offset replacement has missing or shared namespace ownership");
+        }
         for(const auto& [start,length]:image.hybrid_protected_regions)
             need(!intersect(offset,bytes,start,length),
                  "hybrid replacement overlaps a protected MBR/GPT partition or table");
@@ -2085,6 +2422,10 @@ bool edit_iso_equal_length(
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
              verified.size==image.size &&
              verified.descriptors==image.descriptors &&
+             verified.offset_descriptors==image.offset_descriptors &&
+             verified.offset_partition_blocks==image.offset_partition_blocks &&
+             verified.offset_partition_end==image.offset_partition_end &&
+             verified.offset_payload_views==image.offset_payload_views &&
              verified.boot_descriptor_lbas==image.boot_descriptor_lbas &&
              verified.boot_lbas==image.boot_lbas &&
              verified.boot_entries==image.boot_entries &&
@@ -8733,6 +9074,8 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
             (void)edit_iso_equal_length(path,image,changes,progress);
             return;
         }
+        need(!image.offset_partition_blocks,
+             "partition-offset ISO permits only validated equal-length replacement");
         if(image.iso_system_use) {
             // Unknown SUSP, unmatched views and unsupported geometry
             // fail before staging. Never downgrade to plain ISO rebuild.

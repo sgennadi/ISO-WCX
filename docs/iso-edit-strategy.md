@@ -401,3 +401,21 @@ synchronized remastering. A subsequent implementation must independently
 validate the second namespace's addressing and synchronize all metadata
 before enabling writes. The regression fixture tests refusal and byte-
 identical rollback; it does not establish Dell media bootability.
+
+### Guarded equal-length partition-offset F5
+
+The next bounded profile recognizes an MBR ISO partition of type 0x17 or
+0x83 starting at disk LBA 64 (optical LBA 16), with the second PVD at
+physical LBA 32 and optional Joliet at 33. GPT, ISO/UDF, extra boot
+descriptors and unsupported SUSP/relocation remain refused. Each view
+has independent both-endian, dot/parent, path-table and SUSP continuation
+validation. Corresponding absolute and relative file paths must map to
+identical physical extents; the selected payload must have exactly one
+owner in every view. All metadata and independent partitions stay
+protected. Hidden boot images require an independently bounded EFI
+partition. Existing staging and byte comparisons still apply.
+Only equal-size F5 is authorized; add, resize, mkdir, delete and general
+partition-offset remastering remain refused. The synthetic fixture
+exercises successful payload-only replacement and rollback on malformed
+mapping/path tables and independent partition overlap. No actual Dell
+image or firmware boot test has been performed.
