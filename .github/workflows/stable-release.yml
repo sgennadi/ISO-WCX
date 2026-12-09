@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, release/v0.21.3-staging]
     paths:
+      - 'src/**'
+      - 'include/**'
+      - 'tests/**'
+      - 'qa/**'
+      - 'tools/verify-unsigned-v0213.py'
+      - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/stable-release.yml'
       - 'RELEASE_NOTES.md'
       - 'CMakeLists.txt'
@@ -15,6 +21,9 @@ on:
       - '.github/workflows/publish-signed-stable.yml'
   pull_request:
     paths:
+      - 'qa/**'
+      - 'tools/verify-unsigned-v0213.py'
+      - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/stable-release.yml'
       - 'CMakeLists.txt'
       - 'pluginst.inf'

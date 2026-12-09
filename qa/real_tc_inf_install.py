@@ -23,7 +23,14 @@ ROOT = root
 ROOT.mkdir()
 assert os.environ.get("TC_QA_VERSION") == "0.21.3"
 assert archive.name == "ISO-WCX-v0.21.3.zip"
-assert h.digest(archive) == "ce5cccdbe57ebe074c793f89e2c5bf1afd96e3dfe09b52ad3a1d97b1a462859e"
+# The historical QA workflow retains its fixed digest. The new publisher
+# supplies the verified exact candidate digest through its read-only QA job.
+expected_digest = os.environ.get(
+    "TC_QA_EXPECTED_SHA256",
+    "ce5cccdbe57ebe074c793f89e2c5bf1afd96e3dfe09b52ad3a1d97b1a462859e",
+)
+assert re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+assert h.digest(archive) == expected_digest
 assert ROOT.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
 assert exe.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
 

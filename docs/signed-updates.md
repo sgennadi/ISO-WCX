@@ -126,3 +126,15 @@ tag untouched; inspect the incomplete release and recover manually rather
 than rewriting version history. The release carries the combined ZIP,
 SHA256SUMS.txt and SHA256SUMS.txt.sig. No signing key is provisioned by this
 change. Advance release metadata to a new version only after validation.
+
+## v0.21.3-only unsigned exception
+
+The maintainer authorized a one-version unsigned release. The separate
+publisher requires the exact successful unprovisioned main Stable
+candidate and real x86/x64 Total Commander INF installation and editing
+acceptance, then uses the protected stable-release environment. It never
+moves an existing tag and refuses to run if a production key is configured.
+SHA-256 is not publisher authentication. Signed publication and pinned-key
+verification are unchanged. The v0.21.1 integrity-only updater can discover
+the ZIP and checksum through its existing update flow. Unprovisioned
+v0.21.3 builds continue to offer the official release page manually.
