@@ -110,7 +110,7 @@ def wim_case(exe, base, plugin, baseline=None):
     h = None
     fast = True
 
-    def fast_operation(label, command, operation, dialog, name=None):
+    def fast_operation(label, command, operation, *, dialog, name=None):
         h.operation_label = label
         h.seen_edit = False
         prior = len(h.events())
@@ -172,14 +172,14 @@ def wim_case(exe, base, plugin, baseline=None):
             h.startup()
             h.choose_image2()
             h.select_file(1, payload.name)
-            fast_operation("add", "cm_Copy", "pack", "copy")
+            fast_operation("add", "cm_Copy", "pack", dialog="copy")
             verify(True)
             payload.write_bytes(b"Large WIM index2 replacement")
             h.select_file(1, payload.name)
-            fast_operation("replace", "cm_Copy", "pack", "copy")
+            fast_operation("replace", "cm_Copy", "pack", dialog="copy")
             verify(True)
             h.select_file(2, payload.name)
-            fast_operation("delete", "cm_Delete", "delete", payload.name)
+            fast_operation("delete", "cm_Delete", "delete", dialog="delete", name=payload.name)
             verify(False)
             assert not list(base.glob(".iso-wcx-edit-*"))
             h.save_evidence()
