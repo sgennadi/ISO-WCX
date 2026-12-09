@@ -1,4 +1,4 @@
-ISO-WCX v0.21.2 - Total Commander WCX installation
+ISO-WCX v0.21.3 - Total Commander WCX installation
 ==================================================
 
 This source version describes the intended Stable package. A Preview/RC
@@ -8,7 +8,7 @@ WCX VERSIONINFO resource. A CI build is not a published Stable release.
 Installation
 ------------
 1. Open https://github.com/sgennadi/ISO-WCX/releases/latest .
-2. When v0.21.2 is published, the combined archive is ISO-WCX-v0.21.2.zip.
+2. When v0.21.3 is published, the combined archive is ISO-WCX-v0.21.3.zip.
    Until then use the published Stable ZIP or an explicitly chosen RC.
 3. Verify SHA256SUMS.txt and SHA256SUMS.txt.sig against an independently
    trusted release public key, where signed release assets are available.
@@ -16,8 +16,9 @@ Installation
    Both ISO-WCX.wcx (32-bit) and ISO-WCX.wcx64 (64-bit) are included.
 5. Restart Total Commander. Open supported images with Ctrl+PgDn.
 
-No setup EXE, CMD, PowerShell runtime, external parser DLL, virtual drive,
-or mounting service is required. An optional development diagnostic or
+No setup EXE, CMD, PowerShell runtime, virtual drive, or mounting service
+is required. The bundled optional wimlib DLLs enable eligible fast WIM edits;
+without them the native WIMGAPI engine remains available. An optional development diagnostic or
 repair script is not an installation dependency.
 
 F5 and associations
@@ -53,8 +54,9 @@ Editing and compatibility
   guarded profiles. Includes bounded physical Type-1, VAT, Sparable,
   hybrid MBR/GPT, RRIP/Joliet and Level-3 cases. Not a general remasterer.
 - WIM: supported standard unsplit indexes, add/replace/delete files and
-  directories and remove an index except the last. Native Windows WIMGAPI,
-  suitable privileges and NTFS staging are required. ESD/SWM read-only.
+  directories and remove an index except the last. Eligible ordinary files
+  use pinned wimlib 1.14.5; other supported edits use Windows WIMGAPI.
+  Suitable privileges and NTFS staging are required. ESD/SWM read-only.
   Large WIM operations may take time; cancellation and cleanup are guarded.
 - Virtual disks: supported bounded FAT write profiles; advanced NTFS/ext
   and other unsupported layouts are read-only. Do not assume every format
@@ -64,6 +66,7 @@ Editing and compatibility
   readback and BIOS/UEFI/Secure Boot where applicable. Individual WIM file
   extraction does not restore all alternate streams or reparse points.
 
-Details: PREVIEW.md, THIRD_PARTY_NOTICES.txt and LICENSE.
+Details: PREVIEW.md, THIRD_PARTY_NOTICES.txt, LICENSE, WIMLIB-NOTICES.txt
+and WIMLIB-REBUILD.md. The upstream source archive is included.
 Source and exact format limitations:
 https://github.com/sgennadi/ISO-WCX

@@ -1,11 +1,14 @@
-name: ISO-WCX Stable v0.21.2
+name: ISO-WCX Stable v0.21.3
 
 on:
   push:
-    branches: [main]
+    branches: [main, release/v0.21.3-staging]
     paths:
       - '.github/workflows/stable-release.yml'
       - 'RELEASE_NOTES.md'
+      - 'CMakeLists.txt'
+      - 'qa/package_stable_wim.py'
+      - 'tests/test_installer_zip.py'
       - 'pluginst.inf'
       - 'tools/validate-release-candidate.py'
       - 'tests/test_release_candidate.py'
@@ -38,12 +41,12 @@ concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
   # Publication is a separate, manually approved signed-release workflow.
-  group: iso-wcx-v0.21.2-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: iso-wcx-v0.21.3-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ISO_WCX_RELEASE_TAG: v0.21.2
-  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.2.zip
+  ISO_WCX_RELEASE_TAG: v0.21.3
+  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.3.zip
 
 jobs:
   diagnostics:
@@ -93,15 +96,54 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [Win32, x64]
+        include:
+          - arch: Win32
+            platform_arg: x86
+            suffix: wcx
+            upstream: i686
+            sha256: 3739eb2291b9a86d2fcc2914c4b2b53317c045de214782e46588ed8350371905
+          - arch: x64
+            platform_arg: x64
+            suffix: wcx64
+            upstream: x86_64
+            sha256: 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download pinned upstream source and binary for Stable candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'wimlib-direct'
+          New-Item -ItemType Directory $root | Out-Null
+          $base = 'https://wimlib.net/downloads/'
+          $archive = 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip'
+          $zip = Join-Path $root $archive
+          $src = Join-Path $root 'wimlib-1.14.5.tar.gz'
+          # Published checksums: https://wimlib.net/forums/viewtopic.php?p=2219
+          Invoke-WebRequest -Uri ($base + $archive) -OutFile $zip -TimeoutSec 120
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Upstream binary hash mismatch' }
+          Invoke-WebRequest -Uri ($base + 'wimlib-1.14.5.tar.gz') -OutFile $src -TimeoutSec 120
+          if ((Get-FileHash $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194') { throw 'Upstream source hash mismatch' }
+          Expand-Archive $zip (Join-Path $root 'bin')
+          tar -xzf $src -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed' }
+          $header = @(Get-ChildItem (Join-Path $root 'wimlib-1.14.5') -Filter wimlib.h -Recurse -File)
+          if ($header.Count -ne 1) { throw 'Ambiguous upstream header' }
+          $dll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'libwim-*.dll' -Recurse -File)
+          if ($dll.Count -ne 1) { throw 'Expected exactly one upstream libwim DLL' }
+          Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_HEADER=$($header[0].DirectoryName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_DLL=$($dll[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Configure Visual Studio 2026 with actual C++26 draft flags
         shell: pwsh
         env:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
-          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=26 "-DISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX=$env:RELEASE_PUBLIC_KEY"
+          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON -DISO_WCX_STABLE_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" "-DISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX=$env:RELEASE_PUBLIC_KEY"
           if ($LASTEXITCODE -ne 0) { throw 'CMake failed' }
           $cache = Get-Content build/CMakeCache.txt
           if ($cache -notcontains "ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX:STRING=$env:RELEASE_PUBLIC_KEY") { throw 'Release key cache mismatch' }
@@ -124,11 +166,55 @@ jobs:
       - name: Verify compiled Stable WCX version and installer identity
         shell: pwsh
         run: pwsh -NoProfile -File tests/test_rc_version.ps1 -Arch ${{ matrix.arch }} -ExpectedRC 0 -ExpectedBuild 0
-      - name: Upload tested WCX binaries
+      - name: Install exact optional DLL after native-only CTest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plugin = (Resolve-Path 'build/Release/ISO-WCX.${{ matrix.suffix }}').Path
+          $runtime = Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-${{ matrix.platform_arg }}.dll'
+          Copy-Item -LiteralPath $env:QA_DLL -Destination $runtime
+          "QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_RUNTIME=$runtime" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Compile matching WCX ABI driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $exe = Join-Path $env:QA_ROOT 'wcx-driver.exe'
+          $source = Join-Path $pwd 'qa\wimlib_wcx_driver.cpp'
+          $cmd = Join-Path $env:QA_ROOT 'compile-driver.cmd'
+          @(
+            '@echo off'
+            ('call "' + $vcvars + '" ${{ matrix.platform_arg }}')
+            'if errorlevel 1 exit /b 1'
+            ('cl /nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE "' + $source + '" /Fe:"' + $exe + '"')
+            'exit /b %errorlevel%'
+          ) | Set-Content $cmd -Encoding ascii
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'WCX driver compile failed' }
+      - name: Validate actual WCX exports and independent DISM readback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/wimlib_direct_probe.py (Join-Path $env:QA_ROOT 'wcx-driver.exe') $env:QA_PLUGIN (Join-Path $env:QA_ROOT 'fixture') --wcx
+          if ($LASTEXITCODE -ne 0) { throw 'Stable candidate WCX direct engine QA failed' }
+      - name: Stage tested binaries and exact upstream inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory stable-input | Out-Null
+          Copy-Item -LiteralPath $env:QA_PLUGIN -Destination stable-input/
+          Copy-Item -LiteralPath $env:QA_RUNTIME -Destination stable-input/
+          Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip') -Destination stable-input/
+          if ('${{ matrix.arch }}' -eq 'x64') { Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5.tar.gz') -Destination stable-input/ }
+      - name: Upload tested WCX binaries and pinned upstream inputs
         uses: actions/upload-artifact@v7
         with:
           name: stable-${{ matrix.arch }}
-          path: build/Release/ISO-WCX.wcx*
+          path: stable-input/
           if-no-files-found: error
           retention-days: 90
 
@@ -366,25 +452,12 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
-          python3 tests/test_release_metadata.py 0.21.2
-          grep -Fxq 'version=0.21.2' pluginst.inf
+          python3 tests/test_release_metadata.py 0.21.3
+          grep -Fxq 'version=0.21.3' pluginst.inf
           grep -Fq 'defaultextension=iso,udf,' pluginst.inf
           grep -Fq 'flp,bif,imz' pluginst.inf
-          grep -Fq 'VERSION 0.21.2' CMakeLists.txt
-          test -s binaries/ISO-WCX.wcx
-          test -s binaries/ISO-WCX.wcx64
-          if find binaries -maxdepth 1 -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.so*' -o -iname '*.dylib' \) | grep -q .; then
-            echo "Unexpected executable/shared library in stable installer" >&2
-            exit 1
-          fi
-          mkdir -p dist
-          cp binaries/ISO-WCX.wcx binaries/ISO-WCX.wcx64 dist/
-          cp pluginst.inf INSTALL_EN.txt INSTALL_RU.txt PREVIEW.md \
-             LICENSE THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md dist/
-          (cd dist && zip -9 "../${ISO_WCX_RELEASE_FILE}" \
-            pluginst.inf ISO-WCX.wcx ISO-WCX.wcx64 \
-            INSTALL_EN.txt INSTALL_RU.txt PREVIEW.md \
-            LICENSE THIRD_PARTY_NOTICES.txt RELEASE_NOTES.md CHANGELOG.md)
+          grep -Fq 'VERSION 0.21.3' CMakeLists.txt
+          python3 qa/package_stable_wim.py --inputs binaries --output "${ISO_WCX_RELEASE_FILE}"
           unzip -t "${ISO_WCX_RELEASE_FILE}"
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx'
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx64'
@@ -398,9 +471,9 @@ jobs:
       - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
-          name: ISO-WCX-Installable-v0.21.2-Stable
+          name: ISO-WCX-Installable-v0.21.3-Stable
           path: |
-            ISO-WCX-v0.21.2.zip
+            ISO-WCX-v0.21.3.zip
             SHA256SUMS.txt
             RELEASE_CANDIDATE.json
           if-no-files-found: error

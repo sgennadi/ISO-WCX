@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(ISO_WCX VERSION 0.21.2 LANGUAGES C CXX)
+project(ISO_WCX VERSION 0.21.3 LANGUAGES C CXX)
 
-# Stable source metadata is v0.21.2; next RC builds target the following patch.
+# Stable source metadata is v0.21.3; next RC builds target the following patch.
 # RC builds deliberately advertise the *next patch*, not the published stable.
 # CI passes one monotonically increasing workflow run number per build.
 set(ISO_WCX_RC_NUMBER "0" CACHE STRING "Release candidate number (0=Stable)")
@@ -40,7 +40,7 @@ else()
 endif()
 message(STATUS "ISO-WCX identity: ${ISO_WCX_VERSION_DISPLAY}")
 
-# Retain C++20 as a backward-compatible local default. Stable v0.21.2
+# Retain C++20 as a backward-compatible local default. Stable v0.21.3
 # explicitly enables tested Visual Studio 2026 C++26 draft for Win32/x64.
 # Total Commander WCX ABI and package filenames remain unchanged.
 set(ISO_WCX_CXX_STANDARD "20" CACHE STRING "ISO-WCX C++ standard: 20 or experimental 26")
@@ -330,20 +330,24 @@ target_link_libraries(iso_disc PUBLIC ${ISO_WCX_ZLIB_TARGET} ${ISO_WCX_BZIP2_TAR
 if(WIN32)
   target_sources(iso_disc PRIVATE src/wim_archive.cpp src/wim_edit.cpp src/wim_index_report.cpp)
   target_link_libraries(iso_disc PUBLIC advapi32 ole32 oleaut32 uuid bcrypt)
-  # Development-only direct-update lane. Keep ordinary and Stable builds
-  # independent of libwim until the complete integration/packaging audit.
-  option(ISO_WCX_EXPERIMENTAL_WIMLIB "Compile experimental WIM direct-update backend" OFF)
+  # Optional direct-update backend. Native-only remains the local default.
+  # Stable packaging explicitly enables it with pinned upstream inputs.
+  option(ISO_WCX_EXPERIMENTAL_WIMLIB "Compile optional WIM direct-update backend" OFF)
+  option(ISO_WCX_STABLE_WIMLIB "Explicitly enable the optional backend in a Stable-channel candidate" OFF)
+  if(ISO_WCX_STABLE_WIMLIB AND (NOT ISO_WCX_EXPERIMENTAL_WIMLIB OR NOT ISO_WCX_RC_NUMBER EQUAL 0))
+    message(FATAL_ERROR "Stable libwim selection requires RC=0 and the direct backend")
+  endif()
   set(ISO_WCX_WIMLIB_INCLUDE_DIR "" CACHE PATH "Directory containing the pinned wimlib 1.14.5 header")
   # Local source rebuilds may target a compatible modified library without
   # disabling DLL integrity checks. No runtime/environment hash override.
   set(ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 "" CACHE STRING
-      "Explicit SHA256 for a locally rebuilt compatible libwim DLL (RC only)")
+      "Explicit SHA256 for a locally rebuilt compatible libwim DLL")
   if(NOT ISO_WCX_EXPERIMENTAL_WIMLIB AND NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 STREQUAL "")
     message(FATAL_ERROR "Custom libwim hash requires ISO_WCX_EXPERIMENTAL_WIMLIB")
   endif()
   if(ISO_WCX_EXPERIMENTAL_WIMLIB)
-    if(ISO_WCX_RC_NUMBER EQUAL 0)
-      message(FATAL_ERROR "Experimental libwim requires an explicit RC build")
+    if(ISO_WCX_RC_NUMBER EQUAL 0 AND NOT ISO_WCX_STABLE_WIMLIB)
+      message(FATAL_ERROR "Stable libwim requires explicit candidate build option")
     endif()
     if(NOT EXISTS "${ISO_WCX_WIMLIB_INCLUDE_DIR}/wimlib.h")
       message(FATAL_ERROR "Supply the pinned upstream wimlib 1.14.5 header")

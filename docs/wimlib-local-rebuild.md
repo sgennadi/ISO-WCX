@@ -1,6 +1,6 @@
 # Fast WIM: local compatible library rebuild and release audit
 
-The optional direct WIM backend is currently **RC/QA only**. ISO-WCX is BSD-3-Clause;
+The optional direct WIM backend is included in the **v0.21.3 Stable-channel candidate**; publication is not yet approved. ISO-WCX is BSD-3-Clause;
 wimlib 1.14.5 library is LGPL-2.1-or-later according to the upstream release announcement:
 https://wimlib.net/forums/viewtopic.php?p=2219
 
@@ -14,7 +14,7 @@ https://wimlib.net/forums/viewtopic.php?p=2219
 
 ```powershell
 $hash = (Get-FileHash -LiteralPath 'C:\local\libwim-15.dll' -Algorithm SHA256).Hash
-cmake -S . -B build-local -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=1 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=C:\local\wimlib\include" "-DISO_WCX_WIMLIB_CUSTOM_DLL_SHA256=$hash"
+cmake -S . -B build-local -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=0 -DISO_WCX_BUILD_NUMBER=0 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON -DISO_WCX_STABLE_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=C:\local\wimlib\include" "-DISO_WCX_WIMLIB_CUSTOM_DLL_SHA256=$hash"
 cmake --build build-local --config Release --parallel 2
 Copy-Item -LiteralPath 'C:\local\libwim-15.dll' -Destination 'build-local\Release\ISO-WCX-libwim-x64.dll'
 ```
@@ -41,6 +41,4 @@ on disposable copies before deployment. Do not relabel custom builds as official
 - Keep official packages on the tested upstream pins. Never allow a runtime setting
   to authorize an arbitrary DLL in an elevated Total Commander process.
 
-The existing Stable installer intentionally excludes libwim; its publication gate
-is unchanged. This document and build option support the review, not a decision that
-the license or release approval has been completed.
+The intended v0.21.3 installer includes the optional DLLs and corresponding upstream source. The complete corresponding ISO-WCX source is available under its BSD license from the exact release tag/commit at https://github.com/sgennadi/ISO-WCX . Modification, rebuilding and reverse engineering for debugging modifications to the library are permitted subject to applicable licenses. The offline signing and publication gate is unchanged. This document supports the compliance review; it is not legal approval.

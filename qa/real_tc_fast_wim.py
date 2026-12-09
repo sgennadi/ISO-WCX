@@ -216,8 +216,8 @@ if __name__ == "__main__":
         raise SystemExit("Usage: real_tc_fast_wim.py TOTALCMD_EXE WORKSPACE FAST_PLUGIN_DIR [STABLE_PLUGIN_DIR]")
     exe, root, plugin = (Path(p).resolve() for p in sys.argv[1:4])
     baseline = Path(sys.argv[4]).resolve() if len(sys.argv) == 5 else None
-    if not re.fullmatch(r"0\.21\.3 RC1 B[1-9][0-9]{0,4}", os.environ.get("TC_QA_VERSION", "")):
-        raise SystemExit("BLOCKED: exact RC build identity required")
+    if not re.fullmatch(r"0\.21\.3(?: RC1 B[1-9][0-9]{0,4})?", os.environ.get("TC_QA_VERSION", "")):
+        raise SystemExit("BLOCKED: exact v0.21.3 build identity required")
     if baseline == plugin:
         raise SystemExit("BLOCKED: separate Stable and Fast plugin directories required")
     root.mkdir(parents=True, exist_ok=True)

@@ -30,6 +30,14 @@ STABLE_FILES = COMMON_FILES | {"RELEASE_NOTES.md", "CHANGELOG.md"}
 FILES = PREVIEW_FILES  # Retain the original Preview fixture alias.
 MACHINES = {"ISO-WCX.wcx": (0x014C, 0x010B),
             "ISO-WCX.wcx64": (0x8664, 0x020B)}
+FAST_MACHINES = {"ISO-WCX-libwim-x86.dll": (0x014C, 0x010B),
+                 "ISO-WCX-libwim-x64.dll": (0x8664, 0x020B)}
+FAST_PINS = {
+    "ISO-WCX-libwim-x86.dll": "a79b428fea9d1bded38a45eab854bd72f0a31fd878c0d3132cfdfd4899498053",
+    "ISO-WCX-libwim-x64.dll": "ba853ee1e3fc5f5798581f02e8e066ba07a0a2375f0bf444fe981431fd508495",
+    "wimlib-1.14.5.tar.gz": "84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194",
+}
+FAST_STABLE_FILES = STABLE_FILES | set(FAST_PINS) | {"WIMLIB-NOTICES.txt", "WIMLIB-REBUILD.md"}
 REQUIRED_EXTENSIONS = frozenset({"iso", "udf", "wim", "esd", "swm",
                                  "flp", "bif", "imz"})
 PREVIEW_EXTENSIONS = frozenset({"fdi", "hdi", "nhd"})
@@ -47,7 +55,7 @@ def check_pe(blob: bytes, name: str) -> None:
     assert size_optional >= 2 and offset + 24 + size_optional <= len(blob), (
         f"{name}: incomplete optional header")
     magic = struct.unpack_from("<H", blob, offset + 24)[0]
-    expected_machine, expected_magic = MACHINES[name]
+    expected_machine, expected_magic = (MACHINES | FAST_MACHINES)[name]
     assert machine == expected_machine and magic == expected_magic, (
         f"{name}: wrong architecture machine=0x{machine:04X} "
         f"optional=0x{magic:04X}")
@@ -77,7 +85,8 @@ def check_inf(payload: bytes, version: str, rc: int, build: int) -> None:
 
 def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
     assert rc >= 0 and build >= 0 and (rc > 0 or build == 0), "Invalid channel/build identity"
-    expected_files = PREVIEW_FILES if rc else STABLE_FILES
+    fast = not rc and version == '0.21.3'
+    expected_files = PREVIEW_FILES if rc else FAST_STABLE_FILES if fast else STABLE_FILES
     # Validate the actual distributable ZIP, not only uncompressed CI outputs.
     with zipfile.ZipFile(path) as package:
         entries = package.infolist()
@@ -96,6 +105,14 @@ def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
         assert package.testzip() is None, "ZIP CRC integrity verification failed"
         for name in MACHINES:
             check_pe(package.read(name), name)
+        if fast:
+            for name in FAST_MACHINES:
+                check_pe(package.read(name), name)
+            for name, expected in FAST_PINS.items():
+                assert hashlib.sha256(package.read(name)).hexdigest() == expected, (
+                    f"Untrusted Fast WIM dependency: {name}")
+            notices = package.read("WIMLIB-NOTICES.txt")
+            assert b"LGPL" in notices and b"COPYING" in notices, "Missing wimlib notices"
         check_inf(package.read("pluginst.inf"), version, rc, build)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return digest
@@ -179,7 +196,8 @@ def selftest() -> None:
 
         write_stable()
         assert len(verify(stable, version, 0, 0)) == 64
-        refuse("version mismatch", version_arg="0.21.3")
+        refuse("version mismatch", version_arg="0.21.4")
+        refuse("Unexpected installer files", version_arg="0.21.3")
         refuse("Invalid channel/build", build_arg=123)
         refuse("Unexpected installer files", rc_arg=1, build_arg=123)
         write_stable(STABLE_FILES - {"LICENSE"})
