@@ -864,6 +864,8 @@ public:
             const auto at=start+std::uint64_t(lba)*block;
             need(at<=limit && bytes<=limit-at,
                  "partition-offset extent exceeds its own volume");
+            need(!bytes || at>=start+16ull*block,
+                 "partition-offset extent overlaps its reserved system area");
             return at;
         };
         auto protect=[&](std::uint64_t at,std::uint64_t bytes) {
@@ -881,6 +883,19 @@ public:
             need(id && 33+id+(id%2==0?1u:0u)<=rec.size(),
                  "partition-offset directory identifier is truncated");
             (void)mirror(rec,2);(void)mirror(rec,10);
+        };
+        // The PVD root record is exactly 34 bytes. Validate the
+        // identifier locally rather than constructing an iterator range
+        // from an untrusted length (GCC 14 -Warray-bounds).
+        const auto record_identifier=[](const Bytes& rec) {
+            need(rec.size()>=34,"truncated partition-offset directory identifier");
+            const auto n=std::size_t(rec[32]);
+            need(n && n<=rec.size()-33,
+                 "partition-offset directory identifier exceeds record");
+            Bytes result;
+            result.reserve(n);
+            for(std::size_t i=0;i<n;++i)result.push_back(rec.at(33+i));
+            return result;
         };
         // Reject geometry-bearing SUSP extensions we cannot interpret.
         // Follow CE relative to THIS view and protect special/hard-linked
@@ -979,7 +994,7 @@ public:
                  bytes<=256ull*1024*1024-directory_bytes,
                  "partition-offset directory bounds exceed budget");
             directory_bytes+=bytes;
-            const Bytes id(rec.begin()+33,rec.begin()+33+rec[32]);
+            const auto id=record_identifier(rec);
             need(directories.emplace(at,Directory{parent_at,id}).second,
                  "partition-offset directory extent is cyclic or aliased");
             // Keep directories separate from other immutable metadata:
@@ -1003,7 +1018,7 @@ public:
                 check_record(child);
                 const auto len=std::uint64_t(le(child,10));
                 const auto where=extent(le(child,2),len);
-                const Bytes name(child.begin()+33,child.begin()+33+child[32]);
+                const auto name=record_identifier(child);
                 if(name.size()==1 && name[0]<=1) {
                     need(dots<2 && name[0]==dots && child[25]==2 &&
                          where==(dots==0?at:parent_at) &&
@@ -2338,7 +2353,7 @@ bool edit_iso_equal_length(
                 }
                 need(owner,"partition-offset size field has no record");
                 const auto field=owner->length_at;
-                need(field>=owner->parent_at &&
+                need(field>=16ull*block && field>=owner->parent_at &&
                      field-owner->parent_at<=owner->parent_bytes &&
                      8<=owner->parent_bytes-(field-owner->parent_at),
                      "partition-offset size field lies outside its parent");

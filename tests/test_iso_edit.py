@@ -1092,6 +1092,21 @@ def main(binary, reader=None):
         both(bad,at+2,61-16)
         image.write_bytes(bad)
         run('add','rr-file',False)
+        # A malformed relative root record must be refused before any
+        # iterator arithmetic or write. The PVD root record is 34 bytes.
+        bad=bytearray(offset)
+        bad[32*B+156+32]=2
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # Nonempty extents must not point into a view's reserved system
+        # area, even when both absolute and relative trees agree.
+        bad=bytearray(offset)
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=bad[pos]
+            both(bad,pos+2,31-base)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
         # A relative path table must refer to its actual directory.
         bad=bytearray(offset)
         struct.pack_into('>I',bad,49*B+2,43-16)
