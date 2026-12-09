@@ -224,10 +224,16 @@ int main() {
              "Secondary PVD raw signature omitted");
         need(additional.find("Offset-16 profile: descriptor/partition signature candidate only")!=std::string::npos,
              "Offset-16 candidate was not identified");
-        // Reproduce the reported Dell-style descriptor pattern: the
-        // supplementary descriptor remains at 33, but 32 is zero.
+        need(additional.find("Offset-16 LBA 32 corresponding first-set volume end byte (exclusive)=65536 ends_match_as_recorded=yes")!=std::string::npos,
+             "Equal primary volume ends not diagnosed");
+        need(additional.find("Offset-16 LBA 33 corresponding first-set volume end byte (exclusive)=65536 ends_match_as_recorded=no")!=std::string::npos,
+             "Different Joliet volume ends not diagnosed");
+        // Model the case where a supplementary descriptor remains at
+        // 33 and sector 32 is actually zero. The old field report alone
+        // cannot prove that the real Dell ISO lacks its secondary PVD.
         // A missing secondary primary must not be silently accepted.
         std::fill_n(bytes.begin()+32*sector,sector,0);
+        le32(bytes,33*sector+80,16);
         {
             std::ofstream out(image,std::ios::binary|std::ios::trunc);
             out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -240,6 +246,8 @@ int main() {
              "Incomplete offset profile not explained");
         need(incomplete.find("native offset-16 edit route not established")!=std::string::npos,
              "Incomplete offset profile misleadingly advertised");
+        need(incomplete.find("Offset-16 LBA 33 corresponding first-set volume end byte (exclusive)=65536 ends_match_as_recorded=yes")!=std::string::npos,
+             "Matching Joliet ends must remain visible despite missing PVD");
         {
             std::ifstream in(image,std::ios::binary);
             const std::vector<std::uint8_t> unchanged(

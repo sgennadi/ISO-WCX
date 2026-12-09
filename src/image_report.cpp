@@ -198,6 +198,7 @@ OpticalProbeInfo probe_optical(Report& report,
     report.append("VOLUME DESCRIPTORS (2048-byte sectors 16..63)");
     bool pvd=false,joliet=false,el_torito=false,nsr02=false,nsr03=false;
     std::uint32_t boot_catalog=0,declared_sectors=0;
+    std::uint32_t first_joliet_sectors=0;
     std::uint64_t first_terminator=0;
     unsigned additional_descriptors=0;
     for(std::uint64_t lba=first_descriptors;lba<last_descriptors;++lba){
@@ -229,6 +230,8 @@ OpticalProbeInfo probe_optical(Report& report,
             if(lba>=32)report.append_kv("Possible descriptor-set base LBA (unverified)",std::to_string(lba-16));
         }else if(type==2 && block[88]=='%' && block[89]=='/' &&
                  (block[90]=='@'||block[90]=='C'||block[90]=='E')) {
+            if(!first_terminator && !joliet)
+                first_joliet_sectors=le32(block.data()+80);
             joliet=true;
             report.append("LBA "+std::to_string(lba)+" Type=2 Joliet (UCS-2)");
             report.append_kv("Joliet volume sectors",std::to_string(le32(block.data()+80)));
@@ -282,6 +285,14 @@ OpticalProbeInfo probe_optical(Report& report,
                 const auto root=std::uint64_t(le32(block.data()+158));
                 const auto end=(16u+sectors)*sector_size;
                 const auto root_at=(16u+root)*sector_size;
+                const auto absolute_sectors=block[0]==1?declared_sectors:first_joliet_sectors;
+                // Equal numerical ends are evidence of a relative-address
+                // convention, not proof of directory or partition ownership.
+                if(absolute_sectors)
+                    report.append(label+" corresponding first-set volume end byte (exclusive)="+
+                        std::to_string(std::uint64_t(absolute_sectors)*sector_size)+
+                        " ends_match_as_recorded="+
+                        (16u+sectors==absolute_sectors?"yes":"no"));
                 report.append(label+" relative volume sectors="+std::to_string(sectors)+
                     " absolute end byte (exclusive)="+std::to_string(end)+
                     " absolute root byte="+std::to_string(root_at)+
