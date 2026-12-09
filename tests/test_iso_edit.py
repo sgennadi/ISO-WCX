@@ -81,6 +81,52 @@ def rrip_hybrid_fixture(*, joliet=False):
     return raw
 
 
+
+def partition_offset_fixture():
+    """Four distinct directory trees, shared payloads, relative MBR LBA 16."""
+    raw=rrip_hybrid_fixture(joliet=True)
+    raw.extend(bytes(120*B-len(raw)))
+    struct.pack_into('<II',raw,454,64,(100-16)*4)
+    raw[55*B:56*B]=raw[24*B:25*B]
+    raw[56*B:57*B]=raw[25*B:26*B]
+    raw[57*B:58*B]=raw[26*B:27*B]
+    struct.pack_into('<I',raw,17*B+71,55)
+    struct.pack_into('<I',raw,55*B+40,56)
+    struct.pack_into('<I',raw,55*B+104,57)
+    raw[60*B:60*B+5]=b'world'
+    raw[32*B:33*B]=raw[16*B:17*B]
+    raw[33*B:34*B]=raw[18*B:19*B]
+    raw[34*B:35*B]=raw[19*B:20*B]
+    sp=b'SP'+bytes((7,1,0xbe,0xef,0))
+    er=b'ER'+bytes((18,1,10,0,0,1))+b'RRIP_1991A'
+    for index,(vd,base,root,joliet,volume) in enumerate((
+        (16,0,40,False,100),(18,0,41,True,90),
+        (32,16,42,False,84),(33,16,43,True,74),
+    )):
+        both(raw,vd*B+80,volume)
+        raw[vd*B+156:vd*B+190]=iso_record(root-base,B,2,b'\0')
+        both(raw,vd*B+132,10)
+        table_l,table_m=44+2*index,45+2*index
+        struct.pack_into('<II',raw,vd*B+140,table_l-base,0)
+        struct.pack_into('>II',raw,vd*B+148,table_m-base,0)
+        raw[table_l*B:table_l*B+10]=struct.pack('<BBIH',1,0,root-base,1)+b'\0\0'
+        raw[table_m*B:table_m*B+10]=struct.pack('>BBIH',1,0,root-base,1)+b'\0\0'
+        dot=iso_record(root-base,B,2,b'\0')
+        if not joliet:
+            dot+=sp+er;dot[0]=len(dot)
+        directory=dot+iso_record(root-base,B,2,b'\1')
+        for name,lba,length in (('BIOS.IMG;1',56,B),('EFI.IMG;1',57,B),
+                                ('HELLO.TXT;1',60,5)):
+            ident=name.encode('utf-16-be' if joliet else 'ascii')
+            rec=iso_record(lba-base,length,0,ident)
+            if not joliet and lba==60:
+                nm=b'rr-file'
+                rec+=b'NM'+bytes((5+len(nm),1,0))+nm
+                rec[0]=len(rec)
+            directory+=rec
+        raw[root*B:root*B+len(directory)]=directory
+    return raw
+
 def emulated_boot_fixture(media=2, *, visible=True, valid=True):
     """An independent, bounded floppy/HDD file referenced by El Torito.
 
@@ -962,6 +1008,116 @@ def main(binary, reader=None):
             source.write_bytes(b'TOO SMALL')
             run('add','rr-file',False)
             assert not list(root.glob('.iso-wcx-edit-*'))
+        source.write_bytes(b'new content'*1000)
+
+        # Dell-style partition-offset descriptor set: first PVD/boot/SVD/
+        # terminator at 16..19 and a second PVD/SVD/terminator at 32..34.
+        # These additional views have different declared lengths. Do not
+        # authorize an ISO edit that would leave an unchecked view stale.
+        # This is a structural regression, not a copy of vendor payloads.
+        extra=rrip_hybrid_fixture(joliet=True)
+        extra.extend(bytes(120*B-len(extra)))
+        both(extra,16*B+80,100)
+        both(extra,18*B+80,90)
+        extra[32*B:33*B]=extra[16*B:17*B]
+        extra[33*B:34*B]=extra[18*B:19*B]
+        extra[34*B:35*B]=extra[19*B:20*B]
+        both(extra,32*B+80,84)
+        both(extra,33*B+80,74)
+        struct.pack_into('<II',extra,454,0,len(extra)//512)
+        image.write_bytes(extra)
+        source.write_bytes(b'RENEW')
+        for op,name in (('add','rr-file'),('add','NEW.TXT'),
+                        ('mkdir','NEW-DIR'),('delete','rr-file')):
+            args=[binary,str(image),op,name]
+            if op=='add':args.append(str(source))
+            result=subprocess.run(args,capture_output=True,text=True)
+            assert result.returncode!=0,(op,result.stdout,result.stderr)
+            assert 'additional ISO volume descriptor after first terminator at LBA 32' in (
+                result.stdout+result.stderr),(op,result.stdout,result.stderr)
+            assert image.read_bytes()==extra,'secondary descriptor refusal changed source'
+            assert not list(root.glob('.iso-wcx-edit-*'))
+        source.write_bytes(b'new content'*1000)
+
+        # A validated relative four-view layout shares only its file data.
+        offset=partition_offset_fixture()
+        image.write_bytes(offset)
+        source.write_bytes(b'RENEW')
+        run('add','rr-file')
+        expected=bytearray(offset)
+        expected[60*B:60*B+5]=b'RENEW'
+        assert image.read_bytes()==expected,'offset F5 modified metadata or boot bytes'
+        # Shrink the same file in all four views: no relocation and no
+        # erasure of the old tail, only four mirrored length fields.
+        source.write_bytes(b'abc')
+        run('add','rr-file')
+        expected[60*B:60*B+3]=b'abc'
+        for directory in (40,41,42,43):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+10,3)
+        assert image.read_bytes()==expected,'offset shrink changed unplanned bytes'
+        if reader:
+            out=root/'offset-shrink-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],
+                                  capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==b'abc'
+        # Same-size data write may remain possible when a different
+        # partition aliases directory metadata, but shrink must refuse.
+        bad=bytearray(offset)
+        bad[466]=0xef
+        struct.pack_into('<II',bad,470,42*4,4)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # Extra boot descriptor after the second terminator is unsupported.
+        bad=bytearray(offset)
+        bad[35*B:36*B]=bad[17*B:18*B]
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        image.write_bytes(offset)
+        source.write_bytes(b'RENEW')
+        for op,name in (('add','NEW.TXT'),('mkdir','NEW-DIR'),('delete','rr-file')):
+            run(op,name,False)
+        source.write_bytes(b'B'*B)
+        run('add','BIOS.IMG',False)
+        run('add','EFI.IMG',False)
+        source.write_bytes(b'larger replacement')
+        run('add','rr-file',False)
+        source.write_bytes(b'RENEW')
+        # Corrupt only the relative primary file mapping.
+        bad=bytearray(offset)
+        at=42*B
+        for _ in range(4):at+=bad[at]
+        both(bad,at+2,61-16)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # A malformed relative root record must be refused before any
+        # iterator arithmetic or write. The PVD root record is 34 bytes.
+        bad=bytearray(offset)
+        bad[32*B+156+32]=2
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # Nonempty extents must not point into a view's reserved system
+        # area, even when both absolute and relative trees agree.
+        bad=bytearray(offset)
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=bad[pos]
+            both(bad,pos+2,31-base)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # A relative path table must refer to its actual directory.
+        bad=bytearray(offset)
+        struct.pack_into('>I',bad,49*B+2,43-16)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # Proving the ISO container must never release another partition.
+        bad=bytearray(offset)
+        bad[466]=0xef
+        struct.pack_into('<II',bad,470,60*4,4)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
         source.write_bytes(b'new content'*1000)
 
         # A validated RRIP hybrid with tail capacity can now rebuild

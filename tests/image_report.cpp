@@ -185,6 +185,41 @@ int main() {
         const auto nonzero_report=iso_wcx::build_image_structure_report(image);
         need(nonzero_report.find("ISO trailer content: NONZERO")!=std::string::npos,
              "Nonzero trailing partition/boot data was not diagnosed");
+        // The field-report pattern has a second descriptor set after the
+        // first terminator. Export it without overwriting the first PVD
+        // size or presenting the extra set as a validated namespace.
+        bytes[32*sector]=0;
+        bytes[510]=0x55;bytes[511]=0xaa;bytes[450]=0x17;
+        le32(bytes,454,64);le32(bytes,458,100);
+        std::copy_n(bytes.begin()+16*sector,sector,bytes.begin()+32*sector);
+        std::copy_n(bytes.begin()+18*sector,sector,bytes.begin()+33*sector);
+        std::copy_n(bytes.begin()+19*sector,sector,bytes.begin()+34*sector);
+        le32(bytes,32*sector+80,16);
+        le32(bytes,33*sector+80,15);
+        {
+            std::ofstream out(image,std::ios::binary|std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto additional=iso_wcx::build_image_structure_report(image);
+        need(additional.find("MBR entry 1: type=0x17 start_512=64 count_512=100")!=std::string::npos,
+             "Partition offset missing from report");
+        need(additional.find("First ISO descriptor terminator LBA: 19")!=std::string::npos,
+             "First descriptor terminator missing");
+        need(additional.find("Additional ISO volume descriptors after first terminator: 2")!=std::string::npos,
+             "Additional descriptor set not identified");
+        need(additional.find("LBA 32 Type=1 Additional Primary Volume Descriptor")!=std::string::npos,
+             "Second PVD omitted");
+        need(additional.find("Possible descriptor-set base LBA (unverified): 16")!=std::string::npos,
+             "Possible partition-relative base omitted");
+        need(additional.find("PVD volume sectors: 32")!=std::string::npos,
+             "Original PVD size overwritten");
+        {
+            std::ifstream in(image,std::ios::binary);
+            const std::vector<std::uint8_t> unchanged(
+                (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
+            need(unchanged==bytes,"Additional descriptor report changed source");
+        }
         fs::remove_all(directory);
         std::cout<<"PASS: read-only UTF-8 ISO image structure, boot and tree metadata\n";
         return 0;
