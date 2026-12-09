@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 exe, root, archive, candidate_qa = (Path(p).resolve() for p in sys.argv[1:5])
@@ -107,6 +108,14 @@ def install():
     instance = CleanHost(exe, ROOT / "install-host", source, target)
     seen = set()
     phases = set()
+    confirmed_extensions = set()
+    quiet_since = None
+    with zipfile.ZipFile(archive) as z:
+        inf = parse_ini(z.read("pluginst.inf"))
+    extensions = {ext.strip().casefold() for ext in
+                  inf.get("plugininstall", "defaultextension").split(",")}
+    assert {"iso", "udf", "wim"} <= extensions
+    assert all(re.fullmatch(r"[a-z0-9]+", ext) for ext in extensions)
     arch = "x64" if exe.name.casefold() == "totalcmd64.exe" else "x86"
     selected = "ISO-WCX.wcx64" if arch == "x64" else "ISO-WCX.wcx"
     runtime = f"ISO-WCX-libwim-{arch}.dll"
@@ -122,18 +131,27 @@ def install():
         h.post(hwnd, 0x101, 0x0D)
 
         def done():
+            nonlocal quiet_since
             windows = instance.windows()
-            live = {(w.handle, w.class_name()) for w in windows}
-            seen.intersection_update(live)
-            for w in windows:
-                if w.handle == instance.main.handle or instance.transient_hint(w) or not w.is_enabled():
-                    continue
-                key = (w.handle, w.class_name())
-                if key in seen:
-                    continue
+            modal = [w for w in windows if w.handle != instance.main.handle
+                     and not instance.transient_hint(w) and w.is_enabled()]
+            if modal or not instance.main.is_enabled():
+                quiet_since = None
+            live = set()
+            for w in modal:
                 details = h.all_text(w)
                 low = details.casefold()
                 title = h.text_of(w).casefold()
+                visible = {h.text_of(c).casefold() for c in h.controls(w)
+                           if c.is_visible()}
+                assoc = w.class_name().casefold() == "tassociatedlg" and title == "associate"
+                # TC may reuse a handle for the next extension. Distinguish
+                # dialogs by the exact extension rather than handle alone.
+                ext_set = visible & extensions if assoc else set()
+                key = (w.handle, w.class_name(), tuple(sorted(ext_set)))
+                live.add(key)
+                if key in seen:
+                    continue
                 if ("archive contains" in low and "plugin" in low and
                         "iso-wcx" in low and "install" in low and
                         "confirm" not in phases):
@@ -160,24 +178,49 @@ def install():
                                            " controls=" + repr([(c.class_name(), h.text_of(c)) for c in h.controls(w) if c.is_visible()]))
                     click(w, {"OK"})
                     phases.add("directory")
-                elif ("directory" in phases and "packer" in low and
-                      ("iso-wcx" in low or "associate" in low) and
-                      ("plugin" in low or "extension" in low)):
-                    if not (dest / selected).is_file():
-                        raise RuntimeError("Configuration before expected plugin extraction")
+                elif "directory" in phases and assoc:
+                    expected_paths = {str(dest / n).casefold() for n in
+                                      ("ISO-WCX.wcx", "ISO-WCX.wcx64")}
+                    if (len(ext_set) != 1 or not (visible & expected_paths) or
+                            not (dest / selected).is_file() or not (dest / runtime).is_file()):
+                        raise RuntimeError("Unexpected WCX association: " + details)
+                    ext = next(iter(ext_set))
+                    if ext in confirmed_extensions:
+                        raise RuntimeError("Repeated association for " + ext + ": " + details)
                     click(w, {"OK"})
-                    phases.add("configuration")
+                    confirmed_extensions.add(ext)
+                    print("Confirmed INF extension:", ext, flush=True)
                 elif ("directory" in phases and "iso-wcx" in low and
                       ("successfully installed" in low or "installation successful" in low)):
                     click(w, {"OK"})
                 else:
                     raise RuntimeError("Unexpected INF dialog: " + w.class_name() + ": " + details)
                 seen.add(key)
-            return ({"confirm", "directory"} <= phases and
-                    (dest / selected).is_file() and (dest / runtime).is_file() and
-                    instance.main.is_enabled())
+            seen.intersection_update(live)
+            if modal or not instance.main.is_enabled():
+                return False
+            if not ({"confirm", "directory"} <= phases and
+                    (dest / selected).is_file() and (dest / runtime).is_file()):
+                quiet_since = None
+                return False
+            # Extraction is not installation completion. TC can return to
+            # the main window briefly between association prompts (x86).
+            # Require every expected persisted association or confirmed
+            # prompt, followed by a quiet interval, before closing TC.
+            try:
+                current = parse_ini(instance.ini.read_bytes())
+                persisted = {ext for ext in extensions
+                             if current.has_option("PackerPlugins", ext)}
+            except (OSError, UnicodeError, configparser.Error):
+                persisted = set()
+            if (confirmed_extensions | persisted) != extensions:
+                quiet_since = None
+                return False
+            if quiet_since is None:
+                quiet_since = time.monotonic()
+            return time.monotonic() - quiet_since >= 3.0
 
-        h.wait_for("real ZIP INF installation", done, 90)
+        h.wait_for("real ZIP INF installation and all extension prompts", done, 180)
         instance.save_evidence()
         # A graceful exit is mandatory so TC persists the actual registration.
         h.post(instance.main.handle, 0x10)
@@ -185,10 +228,12 @@ def install():
             raise RuntimeError("TC failed graceful exit after INF installation")
         raw = instance.ini.read_bytes()
         ini = parse_ini(raw)
-        for ext in ("iso", "udf", "wim"):
+        print("Persisted INI sections:", ini.sections(), flush=True)
+        for ext in sorted(extensions):
             val = ini.get("PackerPlugins", ext)
             caps, path = val.split(",", 1)
-            assert int(caps) & 159 == 159, (ext, caps)
+            if ext in {"iso", "udf", "wim"}:
+                assert int(caps) & 159 == 159, (ext, caps)
             path = re.sub(r"%COMMANDER_PATH%", lambda _: str(exe.parent), path.strip(), flags=re.I)
             actual = Path(path)
             if not actual.is_absolute():
