@@ -95,12 +95,24 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $pattern = '^(iso_transactional_edit|udf_bridge_same_length_edit|universal_iso_udf_boot_preserving_edit|udf_stage_clone_sparse_parity|udf_type1_native_resize_delete|udf_type1_atomic_batch_create|udf_type1_atomic_mixed_batch|universal_optical_protected_region_guard|iso_extent_index_exhaustive_parity|optical_clone_unaligned_tail|iso_wim_source_ntfs_identity_and_mutation_guard|wim_panel_metadata_cache_identity_and_invalidation|iso_panel_metadata_cache_identity_and_invalidation|wcx_iso_f5_padded_add_replace_delete|wcx_readonly_udf_bridge_f5_reopen_extract)$'
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
+          $env:ISO_WCX_QA_EXPECT_ASYNC = '1'
           ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
-          if ($LASTEXITCODE -ne 0) { throw 'ISO/UDF regression failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Default async ISO/UDF regression failed' }
           $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
           ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
           if ($LASTEXITCODE -ne 0) { throw 'Forced buffered ISO regression failed' }
           Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          $env:ISO_WCX_OPTICAL_ASYNC_VERIFY = '0'
+          $env:ISO_WCX_QA_EXPECT_ASYNC = '0'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
+          if ($LASTEXITCODE -ne 0) { throw 'Forced serial optical regression failed' }
+          $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Forced serial buffered ISO regression failed' }
+          Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY
+          Remove-Item Env:ISO_WCX_QA_EXPECT_ASYNC
       - name: Compile matching WCX ABI driver
         shell: pwsh
         run: |

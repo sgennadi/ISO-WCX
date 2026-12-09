@@ -3,6 +3,7 @@
 // Native WCX edit transactions use this to preserve immutable structures
 // regardless of whether their editable filesystem is ISO9660 or UDF.
 #include "iso_wcx/archive_edit.hpp"
+#include "iso_wcx/optical_async_verify.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +67,15 @@ private:
                     -merged.back().first;
             } else merged.emplace_back(begin,length);
         }
+#ifdef _WIN32
+        // Default Windows backend; set ISO_WCX_OPTICAL_ASYNC_VERIFY=0 to use serial.
+        // The same merged byte ranges, exact comparison and cancellation
+        // contract apply to both paths. Fall back only on reader setup;
+        // any read failure or mismatch after submission remains fatal.
+        if(optical_async_detail::enabled() &&
+           optical_async_detail::verify(original,staged,merged,progress))
+            return;
+#endif
         std::ifstream source(original,std::ios::binary);
         std::ifstream copy(staged,std::ios::binary);
         if(!source||!copy)

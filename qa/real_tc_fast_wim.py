@@ -110,7 +110,7 @@ def wim_case(exe, base, plugin, baseline=None):
     h = None
     fast = True
 
-    def fast_operation(label, command, operation, dialog, name=None):
+    def fast_operation(label, command, operation, *, dialog, name=None):
         h.operation_label = label
         h.seen_edit = False
         prior = len(h.events())
@@ -172,14 +172,14 @@ def wim_case(exe, base, plugin, baseline=None):
             h.startup()
             h.choose_image2()
             h.select_file(1, payload.name)
-            fast_operation("add", "cm_Copy", "pack", "copy")
+            fast_operation("add", "cm_Copy", "pack", dialog="copy")
             verify(True)
             payload.write_bytes(b"Large WIM index2 replacement")
             h.select_file(1, payload.name)
-            fast_operation("replace", "cm_Copy", "pack", "copy")
+            fast_operation("replace", "cm_Copy", "pack", dialog="copy")
             verify(True)
             h.select_file(2, payload.name)
-            fast_operation("delete", "cm_Delete", "delete", payload.name)
+            fast_operation("delete", "cm_Delete", "delete", dialog="delete", name=payload.name)
             verify(False)
             assert not list(base.glob(".iso-wcx-edit-*"))
             h.save_evidence()
@@ -216,8 +216,8 @@ if __name__ == "__main__":
         raise SystemExit("Usage: real_tc_fast_wim.py TOTALCMD_EXE WORKSPACE FAST_PLUGIN_DIR [STABLE_PLUGIN_DIR]")
     exe, root, plugin = (Path(p).resolve() for p in sys.argv[1:4])
     baseline = Path(sys.argv[4]).resolve() if len(sys.argv) == 5 else None
-    if not re.fullmatch(r"0\.21\.3 RC1 B[1-9][0-9]{0,4}", os.environ.get("TC_QA_VERSION", "")):
-        raise SystemExit("BLOCKED: exact RC build identity required")
+    if not re.fullmatch(r"0\.21\.3(?: RC1 B[1-9][0-9]{0,4})?", os.environ.get("TC_QA_VERSION", "")):
+        raise SystemExit("BLOCKED: exact v0.21.3 build identity required")
     if baseline == plugin:
         raise SystemExit("BLOCKED: separate Stable and Fast plugin directories required")
     root.mkdir(parents=True, exist_ok=True)

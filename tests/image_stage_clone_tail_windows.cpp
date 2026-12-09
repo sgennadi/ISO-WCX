@@ -33,7 +33,7 @@ int main() {
     try {
         require(fs::create_directory(root),"create fixture directory");
         const auto source=root/"source.iso",stage=root/"stage.iso";
-        constexpr std::size_t prefix=2*iso_wcx::detail::image_clone_alignment;
+        constexpr std::size_t prefix=2*iso_wcx::image_stage_detail::clone_alignment;
         unsigned cloned=0;
         for(const std::size_t tail:{0u,1u,2048u,65535u}) {
             const std::string original=std::string(prefix,'A')+std::string(tail,'B');
@@ -46,12 +46,12 @@ int main() {
                     OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
                 require(in.value!=INVALID_HANDLE_VALUE && out.value!=INVALID_HANDLE_VALUE,
                     "open native fixture handles");
-                require(iso_wcx::detail::copy_image_stage_tail(in.value,out.value,prefix,
-                    static_cast<DWORD>(tail)),"copy aligned-prefix tail");
-                require(!iso_wcx::detail::copy_image_stage_tail(in.value,out.value,prefix,65536),
+                require(iso_wcx::image_stage_detail::copy_clone_tail(in.value,out.value,prefix,
+                    prefix+tail),"copy aligned-prefix tail");
+                require(!iso_wcx::image_stage_detail::copy_clone_tail(in.value,out.value,prefix,prefix+65536u),
                     "reject oversized tail");
-                require(!iso_wcx::detail::copy_image_stage_tail(in.value,out.value,
-                    prefix+tail,1),"reject truncated tail");
+                require(!iso_wcx::image_stage_detail::copy_clone_tail(in.value,out.value,
+                    prefix+tail,prefix+tail+1),"reject truncated tail");
             }
             require(get(stage)==std::string(prefix,'C')+std::string(tail,'B'),
                 "tail changed prefix or copied wrong bytes");

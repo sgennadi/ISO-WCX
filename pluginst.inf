@@ -1,6 +1,6 @@
 [plugininstall]
-description=ISO-WCX v0.21.2 Stable: Transactional ISO/UDF and WIM, signed updates, VS2026 C++26
-version=0.21.2
+description=ISO-WCX v0.21.3 Stable: Fast ISO/UDF and WIM, authenticated updates, VS2026 C++26
+version=0.21.3
 type=wcx
 file=ISO-WCX.wcx
 defaultdir=ISO-WCX

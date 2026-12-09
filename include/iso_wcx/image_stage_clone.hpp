@@ -36,22 +36,25 @@ inline bool image_stage_clone_disabled(const char* name) {
 }
 
 #ifdef _WIN32
-namespace detail {
-inline constexpr std::uint64_t image_clone_alignment=64u*1024u;
-inline bool copy_image_stage_tail(HANDLE source,HANDLE dest,
-                                  std::uint64_t offset,DWORD bytes) {
-    if(bytes==0)return true;
-    if(bytes>=image_clone_alignment ||
-       offset>static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())-bytes)
+namespace image_stage_detail {
+inline constexpr std::uint64_t clone_alignment=64u*1024u;
+inline bool copy_clone_tail(HANDLE source,HANDLE dest,
+                            std::uint64_t prefix,std::uint64_t size) {
+    if(prefix>size || size-prefix>=clone_alignment ||
+       size>static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()))
         return false;
+    if(prefix==size)return true;
     LARGE_INTEGER position{};
-    position.QuadPart=static_cast<LONGLONG>(offset);
-    std::array<unsigned char,image_clone_alignment> buffer{};
-    DWORD read=0,written=0;
-    return SetFilePointerEx(source,position,nullptr,FILE_BEGIN)!=0 &&
-           SetFilePointerEx(dest,position,nullptr,FILE_BEGIN)!=0 &&
-           ReadFile(source,buffer.data(),bytes,&read,nullptr)!=0 && read==bytes &&
-           WriteFile(dest,buffer.data(),bytes,&written,nullptr)!=0 && written==bytes;
+    position.QuadPart=static_cast<LONGLONG>(prefix);
+    if(!SetFilePointerEx(source,position,nullptr,FILE_BEGIN) ||
+       !SetFilePointerEx(dest,position,nullptr,FILE_BEGIN))return false;
+    std::array<unsigned char,static_cast<std::size_t>(clone_alignment)> buffer{};
+    const DWORD wanted=static_cast<DWORD>(size-prefix);
+    DWORD received=0,written=0;
+    return ReadFile(source,buffer.data(),wanted,&received,nullptr)!=0 &&
+           received==wanted &&
+           WriteFile(dest,buffer.data(),wanted,&written,nullptr)!=0 &&
+           written==wanted;
 }
 }
 #endif
@@ -59,7 +62,8 @@ inline bool copy_image_stage_tail(HANDLE source,HANDLE dest,
 // Only clone into a newly created private sibling. Never use hardlinks.
 // Failed clones are removed before the caller's conventional copy fallback.
 // A caller must still verify the source identity and validate the stage.
-// Windows clones an aligned prefix and copies any short tail normally.
+// Windows clones the aligned prefix and copies the exact final partial
+// cluster. The source is never opened writable.
 inline bool try_clone_image_stage(const std::filesystem::path& original,
                                  const std::filesystem::path& staged,
                                  std::uint64_t size) {
@@ -87,8 +91,9 @@ inline bool try_clone_image_stage(const std::filesystem::path& original,
     return false;
 #elif defined(_WIN32)
     // ReFS and supported NTFS block cloning require aligned offsets and
-    // lengths. Copy a short unaligned tail after the aligned prefix.
-    constexpr auto alignment=detail::image_clone_alignment;
+    // lengths. A conservative 64 KiB multiple covers standard cluster
+    // sizes; unsupported geometry retains the conventional fallback.
+    constexpr auto alignment=image_stage_detail::clone_alignment;
     constexpr std::uint64_t chunk=64u*1024u*1024u;
     if(size<alignment ||
        size>static_cast<std::uint64_t>(
@@ -131,13 +136,13 @@ inline bool try_clone_image_stage(const std::filesystem::path& original,
                                &returned,nullptr)!=0;
         offset+=length;
     }
-    if(cloned)cloned=detail::copy_image_stage_tail(source,dest,prefix,
-        static_cast<DWORD>(size-prefix));
+    if(cloned)cloned=image_stage_detail::copy_clone_tail(source,dest,prefix,size);
     const bool closed_dest=CloseHandle(dest)!=0;
     CloseHandle(source);
-    if(cloned && closed_dest &&
-       std::filesystem::file_size(staged)==size)return true;
     std::error_code ec;
+    if(cloned && closed_dest &&
+       std::filesystem::file_size(staged,ec)==size && !ec)return true;
+    ec.clear();
     std::filesystem::remove(staged,ec);
     if(ec)throw std::runtime_error("cannot discard incomplete image block-clone stage");
     return false;

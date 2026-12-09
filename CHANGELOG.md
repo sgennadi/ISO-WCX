@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.21.3 — candidate — Fast ISO/UDF and WIM
+
+- Default Windows asynchronous exact protected-byte verification, serial fallback, and single-pass ISO staging.
+- Guarded metadata caches and bounded extent ownership lookup.
+- Optional pinned wimlib direct updates for eligible ordinary files across WIM indexes; native fallback and transactional readback.
+- One combined installer with upstream DLLs, corresponding source and notices. ESD/SWM remain read-only.
+- Retain signed publication gate and full native regression matrix.
+
 ## v0.21.2 — candidate — transactional ISO/UDF, WIM cleanup and authenticated updates
 
 - Expand guarded native ISO/UDF transactions for validated physical Type-1,

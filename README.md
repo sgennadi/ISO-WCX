@@ -1,6 +1,6 @@
 # ISO-WCX
 
-**ISO-WCX v0.21.2 — transactional ISO/UDF and WIM, signed updates and VS2026 C++26 draft** — a native Total Commander WCX
+**ISO-WCX v0.21.3 — Fast ISO/WIM candidate, authenticated updates and VS2026 C++26 draft** — a native Total Commander WCX
 plugin for optical ISO/UDF, WIM/ESD/SWM and virtual HDD images.
 Core browsing/extraction and packaging are verified in Windows x86/x64 and
 Linux CI. **Advanced readers and write modes explicitly marked experimental
@@ -10,9 +10,9 @@ remain limited; this is not full NTFS/ext4/UDF compatibility.**
 
 1. Open the [latest Stable release](https://github.com/sgennadi/ISO-WCX/releases/latest).
 2. Download the combined ZIP from the published release and open it in Total Commander.
-   The v0.21.2 package is named **ISO-WCX-v0.21.2.zip**; a source branch or CI
+   The intended v0.21.3 package is **ISO-WCX-v0.21.3.zip**; a source branch or CI
    candidate is not a published release.
-3. Let `pluginst.inf` install `ISO-WCX.wcx` (32-bit) and `ISO-WCX.wcx64` (64-bit).
+3. Let `pluginst.inf` install both WCX architectures and their optional pinned wimlib DLLs.
 4. Restart Total Commander and open a supported image with Ctrl+PgDn.
 
 Development builds remain available through the [Preview workflow](https://github.com/sgennadi/ISO-WCX/actions/workflows/wcx-preview.yml).
@@ -189,7 +189,7 @@ restart TC. This updater is not present in the original v0.18.0 Stable build.
 
 | Format/layout | Coverage |
 | --- | --- |
-| WIM / ESD / SWM on Windows | Browse/extract multiple `imageN/` indexes with system WIMGAPI (XPRESS/LZX/LZMS as supported by Windows), including complete split SWM sets validated by GUID and sequence. **Edit:** standard unsplit WIM only, using Windows WIMGAPI and an NTFS staging workspace with elevated privileges; ESD/SWM read-only. No external utility or extra DLL. |
+| WIM / ESD / SWM on Windows | Browse/extract multiple `imageN/` indexes with system WIMGAPI (XPRESS/LZX/LZMS as supported by Windows), including complete split SWM sets validated by GUID and sequence. **Edit:** standard unsplit WIM only; eligible ordinary-file edits use optional pinned wimlib 1.14.5, otherwise native Windows WIMGAPI. NTFS staging and suitable privileges are required; ESD/SWM read-only. No external executable or mount service. |
 | ISO 9660 / Joliet | Browse/extract Unicode names, multi-extent and interleaved files; fallback from corrupt Joliet. Released Stable editing is restricted to validated layouts. **Development Preview:** guarded ISO9660/Joliet edits and selected hybrid/Level-3/RRIP/ISO-UDF Bridge transactions, with protected boot/partition ranges and independently checked optical/UDF namespaces. Unsupported variants are refused. See [Bridge profiles](docs/udf-bridge-edit.md). |
 | Rock Ridge | RRIP NM/CE and relocated CL directories; PX read-only and TF modification timestamps; no symlink/device extraction |
 | Raw BIN/IMG | CD Mode 1 / Mode 2 Form 1 (2352-byte), XA Form 1 (2336-byte); automatic probing limited to single-track images |
