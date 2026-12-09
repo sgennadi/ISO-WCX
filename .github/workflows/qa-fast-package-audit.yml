@@ -1,0 +1,70 @@
+name: Independent Fast WIM package audit (QA only)
+on:
+  push:
+    branches: [feature/wimlib-release-audit-20261209]
+    paths:
+      - 'qa/verify_fast_wim_package.py'
+      - '.github/workflows/qa-fast-package-audit.yml'
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful integrated Fast WCX QA run
+        required: true
+        default: '48152048013'
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify candidate source and build provenance
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run_id || '48152048013' }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[1-9][0-9]{0,19}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" \
+            '.workflow_id == 442881137 and .repository.full_name == $repo and
+             .head_repository.full_name == $repo and
+             .head_branch == "feature/wim-cache-hardening-20261207" and
+             .status == "completed" and .conclusion == "success" and .event == "push"' run.json
+          commit="$(jq -r '.head_sha' run.json)"
+          build="$(jq -r '.run_number' run.json)"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$build" =~ ^[1-9][0-9]{0,4}$ ]]
+          printf 'run=%s\ncommit=%s\nbuild=%s\n' "$BUILD_RUN" "$commit" "$build" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.candidate.outputs.commit }}
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fast-wim-input-*
+          run-id: ${{ steps.candidate.outputs.run }}
+          github-token: ${{ github.token }}
+          path: inputs
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-v0.21.3-RC1-B${{ steps.candidate.outputs.build }}-FAST-QA-ONLY
+          run-id: ${{ steps.candidate.outputs.run }}
+          github-token: ${{ github.token }}
+          path: package
+      - name: Compare package to exact tested binaries, source, licenses and upstream pins
+        run: |
+          set -euo pipefail
+          python3 -m py_compile qa/verify_fast_wim_package.py
+          python3 -u qa/verify_fast_wim_package.py \
+            --package "package/ISO-WCX-v0.21.3-RC1-B${{ steps.candidate.outputs.build }}-FAST-QA-ONLY.zip" \
+            --inputs inputs --source candidate-source \
+            --build "${{ steps.candidate.outputs.build }}" --mutations
+          echo 'Independent QA package audit only; not approved for Stable publication.'
