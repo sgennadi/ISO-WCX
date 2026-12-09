@@ -235,8 +235,8 @@ OpticalProbeInfo probe_optical(Report& report,
     report.append_kv("Additional ISO volume descriptors after first terminator",
                      std::to_string(additional_descriptors));
     if(additional_descriptors && nonzero)
-        report.append("- Additional hybrid descriptor set: exact-size replacement is conditional "
-                      "on the native MBR partition-offset ownership proof; metadata edits refused.");
+        report.append("- Additional hybrid descriptor set: equal-size F5 or bounded shrink is conditional "
+                      "on native MBR partition-offset ownership proof; growth and namespace edits refused.");
     report.append_kv("ISO9660 PVD present",pvd?"yes":"no");
     report.append_kv("Joliet present",joliet?"yes":"no");
     report.append_kv("El Torito boot descriptor",el_torito?"yes":"no");
@@ -454,9 +454,9 @@ std::string build_image_structure_report(const std::filesystem::path& image){
         report.append("ROCK RIDGE EDIT PREFLIGHT (READ ONLY)");
         report.append_kv("RRIP/SUSP namespace","detected");
         if(optical.hybrid_system_area && optical.additional_descriptor_set) {
-            report.append("- Exact-size F5: conditional for the validated MBR partition-offset 16 profile; "
-                          "all absolute/relative namespaces, SUSP, path tables and boot ranges must agree");
-            report.append("- F5 add/resize, F7 and Delete: not supported for additional descriptor sets");
+            report.append("- Equal-size F5 / shrink: conditional for the MBR partition-offset 16 profile; "
+                          "all namespaces, size-field ownership, SUSP, path tables and boot ranges must agree");
+            report.append("- F5 add/grow, F7 and Delete: not supported for additional descriptor sets");
         } else if(optical.hybrid_system_area && !optical.udf_signature) {
             report.append("- Existing regular files: exact-size F5 payload "
                           "replacement may be available after independent "

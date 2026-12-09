@@ -1047,6 +1047,36 @@ def main(binary, reader=None):
         expected=bytearray(offset)
         expected[60*B:60*B+5]=b'RENEW'
         assert image.read_bytes()==expected,'offset F5 modified metadata or boot bytes'
+        # Shrink the same file in all four views: no relocation and no
+        # erasure of the old tail, only four mirrored length fields.
+        source.write_bytes(b'abc')
+        run('add','rr-file')
+        expected[60*B:60*B+3]=b'abc'
+        for directory in (40,41,42,43):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+10,3)
+        assert image.read_bytes()==expected,'offset shrink changed unplanned bytes'
+        if reader:
+            out=root/'offset-shrink-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],
+                                  capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==b'abc'
+        # Same-size data write may remain possible when a different
+        # partition aliases directory metadata, but shrink must refuse.
+        bad=bytearray(offset)
+        bad[466]=0xef
+        struct.pack_into('<II',bad,470,42*4,4)
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        # Extra boot descriptor after the second terminator is unsupported.
+        bad=bytearray(offset)
+        bad[35*B:36*B]=bad[17*B:18*B]
+        image.write_bytes(bad)
+        run('add','rr-file',False)
+        image.write_bytes(offset)
+        source.write_bytes(b'RENEW')
         for op,name in (('add','NEW.TXT'),('mkdir','NEW-DIR'),('delete','rr-file')):
             run(op,name,False)
         source.write_bytes(b'B'*B)

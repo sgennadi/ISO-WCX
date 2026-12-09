@@ -419,3 +419,17 @@ partition-offset remastering remain refused. The synthetic fixture
 exercises successful payload-only replacement and rollback on malformed
 mapping/path tables and independent partition overlap. No actual Dell
 image or firmware boot test has been performed.
+
+### Bounded partition-offset shrink
+
+A nonempty existing regular file may also be shortened without relocation.
+The independent traversal records each physical both-endian size field and
+parent directory extent. Each field must belong exclusively to that parent
+and must not overlap a path table, continuation, boot resource, other
+partition or file payload. All two/four fields and the shorter payload are
+staged together; the original file tail is left intact. Independent staged
+reparse compares every record location, directory and payload mapping,
+then overlay verification proves all non-planned bytes are unchanged.
+Additional descriptors outside the recognized sequence are refused.
+Growth, creation, directory operations and deletion remain unsupported.
+The synthetic test covers byte-exact shrink and metadata partition overlap.
