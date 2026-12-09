@@ -1,7 +1,7 @@
 name: Real Total Commander 11.58.1 acceptance (QA only)
 on:
   push:
-    branches: [feature/wim-cache-hardening-20261207]
+    branches: [feature/wimlib-release-audit-20261209]
     paths:
       - '.github/workflows/qa-real-tc.yml'
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
             sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
             exe: TOTALCMD64.EXE
     steps:
-      # Checkout the current acceptance harness; test the exact pinned B45
+      # Checkout the current acceptance harness; test the exact pinned B48
       # package independently verified below, not a newly compiled binary.
       - uses: actions/checkout@v7
         with:
@@ -57,20 +57,20 @@ jobs:
           '@
           if (-not [DesktopProbe]::IsAvailable()) { throw 'BLOCKED: input desktop unavailable' }
           Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
-      - name: Verify exact successful B45 CI provenance
+      - name: Verify exact successful B48 CI provenance
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/48152048013" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne 'da8d7b88c47492f914435f7bc00b63534c54445b' -or $r.workflow_id -ne 442881137) {
-            throw 'B45 provenance or successful QA missing'
+          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/48233913109" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne 'a690383e00d8aee3822e1c9ed3f102ce72477b53' -or $r.workflow_id -ne 442881137) {
+            throw 'B48 provenance or successful QA missing'
           }
       - uses: actions/download-artifact@v8
         with:
-          name: ISO-WCX-v0.21.3-RC1-B45-FAST-QA-ONLY
-          run-id: 48152048013
+          name: ISO-WCX-v0.21.3-RC1-B48-FAST-QA-ONLY
+          run-id: 48233913109
           github-token: ${{ github.token }}
           path: qa-download
       - uses: actions/setup-python@v6
@@ -83,7 +83,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-real-tc'
           New-Item -ItemType Directory -Path $root | Out-Null
           $plugin = Join-Path $root 'plugin'
-          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.3-RC1-B45-FAST-QA-ONLY.zip').Path
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.3-RC1-B48-FAST-QA-ONLY.zip').Path
           python -c "import hashlib,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.namelist(); assert len(names)==len(set(names)); manifest=dict((n,h) for h,n in (line.split('  ',1) for line in z.read('SHA256SUMS.txt').decode().splitlines())); assert set(names)==set(manifest)|{'SHA256SUMS.txt'}; assert all(hashlib.sha256(z.read(n)).hexdigest()==h for n,h in manifest.items()); print('QA ZIP manifest PASS')" $archive
           if ($LASTEXITCODE -ne 0) { throw 'QA ZIP integrity failed' }
           Expand-Archive -LiteralPath $archive -DestinationPath $plugin
@@ -91,8 +91,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
           "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "TC_QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "TC_QA_VERSION=0.21.3 RC1 B45" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "ISO_WCX_OPTICAL_ASYNC_VERIFY=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_VERSION=0.21.3 RC1 B48" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          # B48 defaults to async. Ensure no inherited override.
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
       - name: Extract official signed Total Commander into isolated workspace
         shell: pwsh
         run: |
@@ -136,7 +137,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: real-tc-B45-${{ matrix.arch }}-evidence
+          name: real-tc-B48-${{ matrix.arch }}-evidence
           path: |
             ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
             ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
