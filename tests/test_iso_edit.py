@@ -964,6 +964,35 @@ def main(binary, reader=None):
             assert not list(root.glob('.iso-wcx-edit-*'))
         source.write_bytes(b'new content'*1000)
 
+        # Dell-style partition-offset descriptor set: first PVD/boot/SVD/
+        # terminator at 16..19 and a second PVD/SVD/terminator at 32..34.
+        # These additional views have different declared lengths. Do not
+        # authorize an ISO edit that would leave an unchecked view stale.
+        # This is a structural regression, not a copy of vendor payloads.
+        extra=rrip_hybrid_fixture(joliet=True)
+        extra.extend(bytes(120*B-len(extra)))
+        both(extra,16*B+80,100)
+        both(extra,18*B+80,90)
+        extra[32*B:33*B]=extra[16*B:17*B]
+        extra[33*B:34*B]=extra[18*B:19*B]
+        extra[34*B:35*B]=extra[19*B:20*B]
+        both(extra,32*B+80,84)
+        both(extra,33*B+80,74)
+        struct.pack_into('<II',extra,454,0,len(extra)//512)
+        image.write_bytes(extra)
+        source.write_bytes(b'RENEW')
+        for op,name in (('add','rr-file'),('add','NEW.TXT'),
+                        ('mkdir','NEW-DIR'),('delete','rr-file')):
+            args=[binary,str(image),op,name]
+            if op=='add':args.append(str(source))
+            result=subprocess.run(args,capture_output=True,text=True)
+            assert result.returncode!=0,(op,result.stdout,result.stderr)
+            assert 'additional ISO volume descriptor after first terminator at LBA 32' in (
+                result.stdout+result.stderr),(op,result.stdout,result.stderr)
+            assert image.read_bytes()==extra,'secondary descriptor refusal changed source'
+            assert not list(root.glob('.iso-wcx-edit-*'))
+        source.write_bytes(b'new content'*1000)
+
         # A validated RRIP hybrid with tail capacity can now rebuild
         # directories without dropping its alternate NM names.
         for kind in ('MBR','GPT'):

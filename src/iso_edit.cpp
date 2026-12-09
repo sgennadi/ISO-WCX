@@ -387,6 +387,23 @@ public:
             descriptors.emplace_back(lba,std::move(b));
         }
         need(end&&!primary.empty(),"missing ISO primary/terminator");
+        // A partition-offset master can advertise a second descriptor set
+        // after the first terminator (for example PVD/SVD at LBA 32/33).
+        // Parsing only the first set cannot prove ownership of the second
+        // namespace's metadata or keep its paths synchronized. Reject before
+        // any staging, including equal-length payload edits, until its
+        // relative/absolute LBA convention has been independently validated.
+        // This bounded scan deliberately applies to hybrid media only.
+        if(hybrid_system_area) {
+            for(std::uint64_t lba=std::uint64_t(terminator_lba)+1;
+                lba<std::min<std::uint64_t>(sectors,64u);++lba) {
+                const auto vd=read(lba*block,7);
+                if(vd[6]==1 && std::memcmp(vd.data()+1,"CD001",5)==0 &&
+                   (vd[0]==1 || vd[0]==2))
+                    throw EditUnsupported("additional ISO volume descriptor after first terminator at LBA "+
+                        std::to_string(lba)+"; partition-offset namespace validation required");
+            }
+        }
         // Detect UDF anchors relative to the logical volume as well as the
         // physical file end. ISO/UDF bridges may have zero padding after the
         // actual ECMA-167 anchor, and cannot use the plain ISO rebuild path.

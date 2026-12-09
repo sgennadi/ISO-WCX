@@ -379,3 +379,25 @@ metadata always keep the stricter safeguards.
 
 Do **not** publish this preview as Stable until Windows x86/x64 and
 real-image verification are green.
+
+## Dell-style additional descriptor set (field report, 2026-12-09)
+
+The supplied read-only report describes a 2,992,308,224-byte RRIP/Joliet
+bootable ISO, PVD 1,460,924 blocks, Joliet 1,450,684 blocks, additional
+Joliet at LBA 33 (1,450,668 blocks), terminators at LBA 19 and 34, and a
+164-block zero trailer. The 20 MiB EFI extent starts at block 1,450,684
+and ends at the PVD boundary. A 16-block partition offset is plausible,
+but neither the actual MBR/GPT geometry nor the additional PVD/root/path
+tables was present in the old report. No original ISO was supplied.
+
+The report now identifies later PVD/SVD candidates, their geometry and
+MBR entry offsets; it also exports the first-set literal Joliet tree
+instead of repeating the selected Rock Ridge tree. The existing guarded
+hybrid RRIP writer is conditional, not universally disabled. Hybrid
+images with an additional volume descriptor after the first terminator
+now fail before staging, including equal-size F5. The original writer
+only parsed the first set, which is insufficient for ownership proof or
+synchronized remastering. A subsequent implementation must independently
+validate the second namespace's addressing and synchronize all metadata
+before enabling writes. The regression fixture tests refusal and byte-
+identical rollback; it does not establish Dell media bootability.

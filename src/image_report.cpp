@@ -123,6 +123,7 @@ struct OpticalProbeInfo {
     bool udf_signature=false;
     bool boot_descriptor=false;
     bool hybrid_system_area=false;
+    bool additional_descriptor_set=false;
 };
 OpticalProbeInfo probe_optical(Report& report,
         const std::filesystem::path& image,std::uint64_t size) {
@@ -152,9 +153,38 @@ OpticalProbeInfo probe_optical(Report& report,
                      checked==32768u?(nonzero?"yes":"no"):"unknown");
     report.append_kv("2048-byte alignment",
                      size%sector_size==0?"yes":"no");
+    if(nonzero && read_at(input,size,0,block)) {
+        report.append("HYBRID SYSTEM AREA (read-only signature/geometry probe)");
+        const bool mbr=block[510]==0x55 && block[511]==0xaa;
+        report.append_kv("MBR signature",mbr?"present":"not detected");
+        report.append_kv("GPT header signature at byte 512",
+            std::string_view(reinterpret_cast<const char*>(block.data()+512),8)=="EFI PART"?
+                "present (not CRC-validated)":"not detected");
+        if(mbr) {
+            constexpr char hex[]="0123456789ABCDEF";
+            for(unsigned i=0;i<4;++i) {
+                const auto at=446u+i*16u;
+                const auto type=block[at+4];
+                const auto start=std::uint64_t(le32(block.data()+at+8));
+                const auto count=std::uint64_t(le32(block.data()+at+12));
+                if(!type && !start && !count)continue;
+                std::string type_hex="0x";
+                type_hex+=hex[type>>4];type_hex+=hex[type&15];
+                report.append("MBR entry "+std::to_string(i+1)+
+                    ": type="+type_hex+" start_512="+std::to_string(start)+
+                    " count_512="+std::to_string(count)+
+                    " start_byte="+std::to_string(start*512u)+
+                    " end_byte_exclusive="+std::to_string((start+count)*512u)+
+                    " in_image="+((count && start<size/512u && count<=size/512u-start)?
+                                  "yes":"no"));
+            }
+        }
+    }
     report.append("VOLUME DESCRIPTORS (2048-byte sectors 16..63)");
     bool pvd=false,joliet=false,el_torito=false,nsr02=false,nsr03=false;
     std::uint32_t boot_catalog=0,declared_sectors=0;
+    std::uint64_t first_terminator=0;
+    unsigned additional_descriptors=0;
     for(std::uint64_t lba=first_descriptors;lba<last_descriptors;++lba){
         if(!read_at(input,size,lba*sector_size,block))break;
         const auto udf_id=std::string_view(
@@ -163,6 +193,11 @@ OpticalProbeInfo probe_optical(Report& report,
         if(udf_id=="NSR03")nsr03=true;
         if(!has_disc_signature(block))continue;
         const auto type=block[0];
+        if(first_terminator && (type==1 || type==2)) {
+            ++additional_descriptors;
+            report.append("Additional volume descriptor after first terminator: LBA "+
+                          std::to_string(lba));
+        }
         if(type==1 && !pvd) {
             pvd=true;
             report.append("LBA "+std::to_string(lba)+" Type=1 Primary Volume Descriptor");
@@ -172,11 +207,17 @@ OpticalProbeInfo probe_optical(Report& report,
             report.append_kv("PVD logical block bytes",std::to_string(le16(block.data()+128)));
             report.append_kv("PVD sectors match physical ISO",
                              le32(block.data()+80)==size/sector_size?"yes":"no");
+        }else if(type==1) {
+            report.append("LBA "+std::to_string(lba)+" Type=1 Additional Primary Volume Descriptor");
+            report.append_kv("Additional PVD volume sectors",std::to_string(le32(block.data()+80)));
+            report.append_kv("Additional PVD root LBA (as recorded)",std::to_string(le32(block.data()+158)));
+            if(lba>=32)report.append_kv("Possible descriptor-set base LBA (unverified)",std::to_string(lba-16));
         }else if(type==2 && block[88]=='%' && block[89]=='/' &&
                  (block[90]=='@'||block[90]=='C'||block[90]=='E')) {
             joliet=true;
             report.append("LBA "+std::to_string(lba)+" Type=2 Joliet (UCS-2)");
             report.append_kv("Joliet volume sectors",std::to_string(le32(block.data()+80)));
+            report.append_kv("Joliet root LBA (as recorded)",std::to_string(le32(block.data()+158)));
         }else if(type==0 && !el_torito &&
                  std::string_view(reinterpret_cast<const char*>(block.data()+7),23)==
                      "EL TORITO SPECIFICATION") {
@@ -185,9 +226,17 @@ OpticalProbeInfo probe_optical(Report& report,
             report.append("LBA "+std::to_string(lba)+" Type=0 El Torito boot descriptor");
             report.append_kv("El Torito boot catalog LBA",std::to_string(boot_catalog));
         }else if(type==255){
+            if(!first_terminator)first_terminator=lba;
             report.append("LBA "+std::to_string(lba)+" Type=255 Terminator");
         }
     }
+    if(first_terminator)
+        report.append_kv("First ISO descriptor terminator LBA",std::to_string(first_terminator));
+    report.append_kv("Additional ISO volume descriptors after first terminator",
+                     std::to_string(additional_descriptors));
+    if(additional_descriptors && nonzero)
+        report.append("- Additional hybrid descriptor set: partition-offset/absolute namespace "
+                      "validation required; native edits refused before staging.");
     report.append_kv("ISO9660 PVD present",pvd?"yes":"no");
     report.append_kv("Joliet present",joliet?"yes":"no");
     report.append_kv("El Torito boot descriptor",el_torito?"yes":"no");
@@ -287,7 +336,7 @@ OpticalProbeInfo probe_optical(Report& report,
                           "unknown/unbounded ranges reject writes");
     }
     report.append("- This is NOT a write-permission check. Readability does not imply safe deletion");
-    return {pvd,joliet,nsr02||nsr03||candidate_anchor,el_torito,nonzero};
+    return {pvd,joliet,nsr02||nsr03||candidate_anchor,el_torito,nonzero,additional_descriptors!=0};
 }
 // The extent positions exposed by the common Disc API refer to the decoder's
 // backing stream. In a compressed image they are NOT necessarily byte offsets
@@ -404,17 +453,27 @@ std::string build_image_structure_report(const std::filesystem::path& image){
         report.append("");
         report.append("ROCK RIDGE EDIT PREFLIGHT (READ ONLY)");
         report.append_kv("RRIP/SUSP namespace","detected");
-        if(optical.hybrid_system_area && !optical.udf_signature)
+        if(optical.hybrid_system_area && optical.additional_descriptor_set) {
+            report.append("- F5/F7/Delete: refused for additional hybrid descriptor sets until "
+                          "all partition-relative/absolute namespaces and boot ranges are validated");
+        } else if(optical.hybrid_system_area && !optical.udf_signature) {
             report.append("- Existing regular files: exact-size F5 payload "
                           "replacement may be available after independent "
                           "extent and El Torito/MBR validation");
-        report.append("- Add new files/F7/Delete: disabled on Rock Ridge "
-                      "hybrid ISO until a boot-preserving RRIP/ISO/Joliet "
-                      "metadata writer is available");
+            report.append("- Add new files/F7/Delete/resize: conditional native RRIP hybrid "
+                          "remastering may be available after strict paired-tree, "
+                          "SUSP, partition, allocation and boot-range validation");
+        } else if(!optical.udf_signature) {
+            report.append("- Add new files/F7/Delete/resize: conditional RRIP "
+                          "remastering after native metadata validation");
+        } else {
+            report.append("- ISO/UDF Bridge: use its separately validated synchronized "
+                          "writer; readability is not write authorization");
+        }
         report.append("- Never convert Rock Ridge names, PX/CE or POSIX "
                       "metadata to plain ISO9660 for a successful F5");
-        report.append("- A successful same-length edit still requires a "
-                      "separate boot test on BIOS/UEFI or virtual firmware");
+        report.append("- A successful edit still requires a separate boot test "
+                      "on BIOS/UEFI or virtual firmware");
     }
     // ISO/UDF Bridge discs may be selected by the ISO namespace even
     // though the UDF Type-1 writer is the F5 metadata route. Include
@@ -472,7 +531,7 @@ std::string build_image_structure_report(const std::filesystem::path& image){
     // Joliet takes priority over the ISO9660 PVD in non-UDF optical images.
     const bool udf_selected=disc.format().rfind("UDF",0)==0;
     if(optical.iso_primary && (optical.joliet||udf_selected) &&
-       !report.truncated()) {
+       disc.format()!="Rock Ridge" && !report.truncated()) {
         report.append("");
         report.append("SECONDARY ISO9660 PRIMARY NAMESPACE (independent parser)");
         try {
@@ -484,6 +543,20 @@ std::string build_image_structure_report(const std::filesystem::path& image){
         }catch(const std::exception& ex){
             report.append("ISO9660 primary namespace could not be read: "+
                           safe_text(ex.what()));
+        }
+    }
+    if(optical.joliet && disc.format()=="Rock Ridge" && !report.truncated()) {
+        report.append("");
+        report.append("SECONDARY JOLIET NAMESPACE (independent parser, first descriptor set)");
+        try {
+            const auto alternative=inspect_iso_namespace(image,false,true);
+            if(alternative.format!="Joliet")
+                throw std::runtime_error("requested Joliet view was not selected");
+            report.append_kv("Joliet parser format",safe_text(alternative.format));
+            report.append_kv("Joliet entries listed",std::to_string(alternative.items.size()));
+            append_tree(report,alternative.items);
+        }catch(const std::exception& ex){
+            report.append("Joliet namespace could not be read: "+safe_text(ex.what()));
         }
     }
     if(optical.joliet && udf_selected && !report.truncated()) {
