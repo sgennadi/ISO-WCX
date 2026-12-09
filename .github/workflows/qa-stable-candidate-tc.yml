@@ -1,4 +1,4 @@
-name: Exact v0.21.3 INF install only (QA)
+name: Exact integrated v0.21.3 real TC acceptance (QA)
 on:
   push:
     branches: [release/v0.21.3-staging]
@@ -15,7 +15,7 @@ jobs:
   gui:
     name: Actual TC INF installation - ${{ matrix.arch }}
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: 4fe85b54ec4b28ca3ae59ee8059940b70e0ec11f
+          ref: 6cb65ed247217beaf82e25ac1e9eca3dac859655
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -66,7 +66,7 @@ jobs:
           '@
           if (-not [DesktopProbe]::IsAvailable()) { throw 'BLOCKED: input desktop unavailable' }
           Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
-      - name: Verify exact successful staging CI provenance
+      - name: Verify exact successful integrated PR CI provenance
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,18 +74,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $workflow = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/stable-release.yml" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or -not $workflow.id) { throw 'Stable workflow identity unavailable' }
-          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/48239673885" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne '4fe85b54ec4b28ca3ae59ee8059940b70e0ec11f' -or $r.workflow_id -ne $workflow.id -or $r.head_branch -ne 'release/v0.21.3-staging') {
-            throw 'Exact staging candidate provenance or successful build missing'
+          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/48259473489" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne '6cb65ed247217beaf82e25ac1e9eca3dac859655' -or $r.workflow_id -ne $workflow.id -or $r.head_branch -ne 'fix/security-wim-cleanup-diagnostics-20261121' -or $r.event -ne 'pull_request') {
+            throw 'Exact integrated PR candidate provenance or successful build missing'
           }
-          $artifact = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/16254664598" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'ISO-WCX-Installable-v0.21.3-Stable' -or $artifact.workflow_run.id -ne 48239673885 -or $artifact.digest -ne 'sha256:faf3c32aaa777838ee2478f4d315739d892a6e9a44d11095cd3fdaf330088500') {
-            throw 'Exact staging artifact provenance missing'
+          $artifact = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/16263818524" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'ISO-WCX-Installable-v0.21.3-Stable' -or $artifact.workflow_run.id -ne 48259473489 -or $artifact.digest -ne 'sha256:eb27959ab95dfd4f755013257fea8a9ea615dddabb0f08f13b2d26d3b8c883da') {
+            throw 'Exact integrated artifact provenance missing'
           }
       - uses: actions/download-artifact@v8
         with:
           name: ISO-WCX-Installable-v0.21.3-Stable
-          run-id: 48239673885
+          run-id: 48259473489
           github-token: ${{ github.token }}
           path: qa-download
       - uses: actions/setup-python@v6
@@ -99,15 +99,18 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           $plugin = Join-Path $root 'plugin'
           $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.3.zip').Path
-          $expected = 'ce5cccdbe57ebe074c793f89e2c5bf1afd96e3dfe09b52ad3a1d97b1a462859e'
+          $expected = '2bc44ad3edbfaa879b4fcceff571f6b8dca0dd238f3cd0d44b2805c66773962a'
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Exact inner ZIP SHA256 mismatch' }
           $manifest = @(Get-Content -LiteralPath 'qa-download/SHA256SUMS.txt')
           if ($manifest.Count -ne 1 -or $manifest[0] -cne "$expected  ISO-WCX-v0.21.3.zip") { throw 'Unexpected manifest' }
           $candidate = Get-Content -Raw -LiteralPath 'qa-download/RELEASE_CANDIDATE.json' | ConvertFrom-Json
-          if ($candidate.tag -cne 'v0.21.3' -or $candidate.commit -cne '4fe85b54ec4b28ca3ae59ee8059940b70e0ec11f' -or $candidate.public_key_hex -cne '') { throw 'Unexpected candidate metadata' }
+          if ($candidate.tag -cne 'v0.21.3' -or $candidate.commit -cne 'cdd988b352d99b62da95e4e7bed81ec69182f1ec' -or $candidate.public_key_hex -cne '') { throw 'Unexpected candidate metadata' }
+          # GitHub's synthetic merge commit and the reviewed PR head have the same tree.
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -cne '14e4a8ab1f91dd776de3f984ed9812415f41fc1f') { throw 'Candidate source tree mismatch' }
           python tests/test_installer_zip.py $archive 0.21.3 0 0
           if ($LASTEXITCODE -ne 0) { throw 'Stable ZIP validation failed' }
-          Write-Host 'Exact unsigned staging candidate ZIP verified for disposable GUI QA only'
+          Write-Host 'Exact unsigned integrated candidate ZIP verified for disposable GUI QA only'
           Expand-Archive -LiteralPath $archive -DestinationPath $plugin
           python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
           if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
@@ -150,6 +153,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'INF test syntax failure' }
           python -u qa-harness/qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.3.zip').Path (Resolve-Path 'qa').Path
           if ($LASTEXITCODE -ne 0) { throw 'Exact candidate INF acceptance failed or blocked' }
+      - name: Actual x64 TC large WIM on the same verified ZIP
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/real_tc_fast_wim.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'large') $env:TC_QA_PLUGIN
+          if ($LASTEXITCODE -ne 0) { throw 'Exact integrated candidate large WIM acceptance failed or blocked' }
       - name: Retain synthetic GUI evidence only
         if: always()
         uses: actions/upload-artifact@v7

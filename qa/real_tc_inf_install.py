@@ -23,7 +23,7 @@ ROOT = root
 ROOT.mkdir()
 assert os.environ.get("TC_QA_VERSION") == "0.21.3"
 assert archive.name == "ISO-WCX-v0.21.3.zip"
-assert h.digest(archive) == "ce5cccdbe57ebe074c793f89e2c5bf1afd96e3dfe09b52ad3a1d97b1a462859e"
+assert h.digest(archive) == "2bc44ad3edbfaa879b4fcceff571f6b8dca0dd238f3cd0d44b2805c66773962a"
 assert ROOT.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
 assert exe.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
 
@@ -304,6 +304,8 @@ def installed_host(exe, root, plugin, source, target):
 
 h.Host = installed_host
 h.iso_case(exe, ROOT / "ISO", installed)
+h.boot_iso_case(exe, ROOT / "ISO-BOOT", installed)
+h.bridge_case(exe, ROOT / "ISO-UDF-BRIDGE", installed)
 h.wim_case(exe, ROOT / "WIM", installed)
 
 # Require the actual TC capability mask after the first genuine WCX
