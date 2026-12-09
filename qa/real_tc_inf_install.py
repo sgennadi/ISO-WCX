@@ -55,10 +55,30 @@ class CleanHost(h.Host):
 
 
 def parse_ini(raw):
-    text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig", errors="strict")
+    # TC's ordinary INI can use the Windows ANSI code page, including
+    # localized default toolbar paths. Respect BOMs, otherwise use ACP.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw.decode("utf-8-sig")
+    else:
+        text = raw.decode("mbcs", errors="strict")
     ini = configparser.RawConfigParser(strict=False)
     ini.read_string(text)
     return ini
+
+
+def selftest_ini():
+    payload = "[PackerPlugins]\r\niso=159,C:\\ISO-WCX\\ISO-WCX.wcx\r\n[Configuration]\r\ncomment=ä\r\n"
+    for encoded in (payload.encode("utf-16"), payload.encode("utf-8-sig"),
+                    payload.encode("mbcs")):
+        ini = parse_ini(encoded)
+        assert ini.get("PackerPlugins", "iso") == r"159,C:\ISO-WCX\ISO-WCX.wcx"
+        assert ini.get("Configuration", "comment") == "ä"
+    print("PASS: INI encoding fixtures: ANSI, UTF-16, UTF-8 BOM", flush=True)
+
+
+selftest_ini()
 
 
 def click(w, labels):
