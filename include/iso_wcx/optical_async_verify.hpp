@@ -46,14 +46,24 @@ public:
     }
     Reader(const Reader&)=delete;
     Reader& operator=(const Reader&)=delete;
-    ~Reader() noexcept {
+    ~Reader() noexcept { close(); }
+    // Idempotent cleanup on normal completion and all error paths.
+    // Drain the request before releasing its event or backing buffer.
+    void close() noexcept {
         if(pending_) {
             CancelIoEx(file_,&request_);
             DWORD ignored=0;
             GetOverlappedResult(file_,&request_,&ignored,TRUE);
+            pending_=false;
         }
-        if(event_)CloseHandle(event_);
-        if(file_!=INVALID_HANDLE_VALUE)CloseHandle(file_);
+        if(event_) {
+            CloseHandle(event_);
+            event_=nullptr;
+        }
+        if(file_!=INVALID_HANDLE_VALUE) {
+            CloseHandle(file_);
+            file_=INVALID_HANDLE_VALUE;
+        }
     }
     bool valid() const noexcept {
         return file_!=INVALID_HANDLE_VALUE && event_!=nullptr;
@@ -98,24 +108,38 @@ inline bool verify(const std::filesystem::path& original,
     // always drain before the backing memory is released during unwinding.
     std::vector<char> a(buffer_size),b(buffer_size);
     Reader source(original),copy(staged);
-    if(!source.valid() || !copy.valid())return false;
-    for(const auto& [begin,length]:merged) {
-        auto offset=begin,remaining=length;
-        while(remaining) {
-            if(progress && !progress())throw EditCancelled();
-            const DWORD amount=static_cast<DWORD>(
-                std::min<std::uint64_t>(remaining,buffer_size));
-            source.submit(offset,a.data(),amount);
-            copy.submit(offset,b.data(),amount);
-            source.complete(amount);
-            copy.complete(amount);
-            if(std::memcmp(a.data(),b.data(),amount)!=0)
-                throw EditUnsupported(
-                    "staged writer changed protected ISO/El Torito data");
-            offset+=amount;
-            remaining-=amount;
-        }
+    if(!source.valid() || !copy.valid()) {
+        copy.close();
+        source.close();
+        return false;
     }
+    try {
+        for(const auto& [begin,length]:merged) {
+            auto offset=begin,remaining=length;
+            while(remaining) {
+                if(progress && !progress())throw EditCancelled();
+                const DWORD amount=static_cast<DWORD>(
+                    std::min<std::uint64_t>(remaining,buffer_size));
+                source.submit(offset,a.data(),amount);
+                copy.submit(offset,b.data(),amount);
+                source.complete(amount);
+                copy.complete(amount);
+                if(std::memcmp(a.data(),b.data(),amount)!=0)
+                    throw EditUnsupported(
+                        "staged writer changed protected ISO/El Torito data");
+                offset+=amount;
+                remaining-=amount;
+            }
+        }
+    } catch(...) {
+        // Explicit close before rethrow: Windows ASan reproduced leaked
+        // handles when relying solely on compiler-generated unwinding.
+        copy.close();
+        source.close();
+        throw;
+    }
+    copy.close();
+    source.close();
     return true;
 }
 } // namespace iso_wcx::optical_async_detail

@@ -136,6 +136,19 @@ int main() {
         probe_exclusive(staged,"cancellation");
         std::cerr<<"OPTICAL_ASAN_PHASE: cancellation\n"<<std::flush;
         require(refused,"cancellation ignored");
+        // The verifier must also release its handles when a caller-provided
+        // progress callback throws rather than returning false.
+        refused=false;
+        try{guard.verify(original,staged,[]{
+                throw std::runtime_error("fixture callback exception");
+                return true;
+            });}
+        catch(const std::runtime_error& e){
+            refused=std::string(e.what())=="fixture callback exception";
+        }
+        require(refused,"progress exception not preserved");
+        probe_exclusive(original,"callback exception");
+        probe_exclusive(staged,"callback exception");
 
         altered.pop_back();
         put(staged,altered);
@@ -323,7 +336,23 @@ int main() {
                      plan,[&]{return ++ticks<4;});}
             catch(const iso_wcx::EditCancelled&){stopped=true;}
             require(stopped,"overlay verification ignored cancellation");
+            // Cancellation while reading a replacement and arbitrary callback
+            // exceptions must close source, stage and replacement alike.
+            ticks=0;
+            bool callback_failed=false;
+            try{iso_wcx::verify_optical_overlay(src,stage,baseline.size(),
+                     plan,[&]{
+                         if(++ticks==4)throw std::runtime_error("overlay callback exception");
+                         return true;
+                     });}
+            catch(const std::runtime_error& e){
+                callback_failed=std::string(e.what())=="overlay callback exception";
+            }
+            require(callback_failed,"overlay callback exception not preserved");
             verify(plan);
+            probe_exclusive(src,"overlay exception cleanup");
+            probe_exclusive(stage,"overlay exception cleanup");
+            probe_exclusive(payload,"overlay exception cleanup");
             // An empty replacement plan must compare the entire original.
             const std::vector<iso_wcx::OpticalOverlay> empty;
             reject(empty);

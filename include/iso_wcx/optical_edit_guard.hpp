@@ -76,13 +76,13 @@ private:
            optical_async_detail::verify(original,staged,merged,progress))
             return;
 #endif
-        std::ifstream source(original,std::ios::binary);
-        std::ifstream copy(staged,std::ios::binary);
-        if(!source||!copy)
-            throw EditUnsupported("cannot reopen staged optical image");
-        // Close both streams before propagating verification errors. This also
-        // makes file lifetime deterministic in Windows ASan exception paths.
+        std::ifstream source,copy;
+        // Keep open, verification and cleanup in the same explicit scope.
         try {
+            source.open(original,std::ios::binary);
+            copy.open(staged,std::ios::binary);
+            if(!source||!copy)
+                throw EditUnsupported("cannot reopen staged optical image");
             // Do not allocate multi-megabyte buffers on the Win32 WCX call
             // stack. Windows worker threads often have 1 MiB reserved stack;
             // two 1 MiB std::array buffers caused STATUS_STACK_OVERFLOW in CI.
@@ -122,12 +122,12 @@ private:
                 }
             }
         } catch(...) {
-            source.close();
-            copy.close();
+            if(copy.is_open())copy.close();
+            if(source.is_open())source.close();
             throw;
         }
-        source.close();
         copy.close();
+        source.close();
     }
 
     std::uint64_t size_;
@@ -163,64 +163,81 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
             throw EditUnsupported("invalid optical overlay verification plan");
         end=overlay.at+overlay.bytes;
     }
-    std::ifstream source(original,std::ios::binary),copy(staged,std::ios::binary);
-    if(!source||!copy)throw EditUnsupported("cannot reopen staged optical image");
-    constexpr std::uint64_t chunk=4u*1024u*1024u;
-    const auto capacity=static_cast<std::size_t>(std::min(size,chunk));
-    std::vector<char> expected(capacity),actual(capacity);
-    const auto tick=[&] {
-        if(progress && !progress())throw EditCancelled();
+    // All three streams exist outside the guarded scope. Explicitly close
+    // them on cancellation, mismatch, failed opens or allocation failures,
+    // including Windows sanitizer builds where unwinding leaked handles.
+    std::ifstream source,copy,replacement;
+    const auto close_streams=[&] {
+        if(replacement.is_open())replacement.close();
+        if(copy.is_open())copy.close();
+        if(source.is_open())source.close();
     };
-    const auto compare_stream=[&](std::istream& input,std::uint64_t length,
-                                  const char* mismatch) {
-        while(length) {
-            tick();
-            const auto amount=static_cast<std::streamsize>(
-                std::min<std::uint64_t>(length,capacity));
-            input.read(expected.data(),amount);
-            copy.read(actual.data(),amount);
-            if(!input||!copy||input.gcount()!=amount||copy.gcount()!=amount||
-               std::memcmp(expected.data(),actual.data(),
-                           static_cast<std::size_t>(amount))!=0)
-                throw EditUnsupported(mismatch);
-            length-=static_cast<std::uint64_t>(amount);
-        }
-    };
-    const auto compare_gap=[&](std::uint64_t at,std::uint64_t length) {
-        if(!length)return;
-        source.seekg(static_cast<std::streamoff>(at));
-        if(!source)throw EditUnsupported("cannot seek protected optical extent");
-        compare_stream(source,length,"staged writer changed protected ISO/El Torito data");
-    };
-    std::uint64_t cursor=0;
-    for(const auto& overlay:overlays) {
-        compare_gap(cursor,overlay.at-cursor);
-        if(overlay.source) {
-            std::ifstream replacement(*overlay.source,std::ios::binary);
-            if(!replacement)throw EditUnsupported("cannot reopen ISO replacement source");
-            compare_stream(replacement,overlay.bytes,
-                           "staged hybrid file differs from its F5 source");
-            // Also reject a source that grew after the staging pass.
-            if(replacement.peek()!=std::char_traits<char>::eof() || replacement.bad())
-                throw EditUnsupported("ISO replacement source grew or became unreadable");
-        } else {
-            auto field=overlay.field;
-            while(!field.empty()) {
+    try {
+        source.open(original,std::ios::binary);
+        copy.open(staged,std::ios::binary);
+        if(!source||!copy)throw EditUnsupported("cannot reopen staged optical image");
+        constexpr std::uint64_t chunk=4u*1024u*1024u;
+        const auto capacity=static_cast<std::size_t>(std::min(size,chunk));
+        std::vector<char> expected(capacity),actual(capacity);
+        const auto tick=[&] {
+            if(progress && !progress())throw EditCancelled();
+        };
+        const auto compare_stream=[&](std::istream& input,std::uint64_t length,
+                                      const char* mismatch) {
+            while(length) {
                 tick();
-                const auto amount=std::min(field.size(),capacity);
-                copy.read(actual.data(),static_cast<std::streamsize>(amount));
-                if(!copy || copy.gcount()!=static_cast<std::streamsize>(amount) ||
-                   std::memcmp(actual.data(),field.data(),amount)!=0)
-                    throw EditUnsupported("staged ISO directory size field differs from plan");
-                field=field.subspan(amount);
+                const auto amount=static_cast<std::streamsize>(
+                    std::min<std::uint64_t>(length,capacity));
+                input.read(expected.data(),amount);
+                copy.read(actual.data(),amount);
+                if(!input||!copy||input.gcount()!=amount||copy.gcount()!=amount||
+                   std::memcmp(expected.data(),actual.data(),
+                               static_cast<std::size_t>(amount))!=0)
+                    throw EditUnsupported(mismatch);
+                length-=static_cast<std::uint64_t>(amount);
             }
+        };
+        const auto compare_gap=[&](std::uint64_t at,std::uint64_t length) {
+            if(!length)return;
+            source.seekg(static_cast<std::streamoff>(at));
+            if(!source)throw EditUnsupported("cannot seek protected optical extent");
+            compare_stream(source,length,"staged writer changed protected ISO/El Torito data");
+        };
+        std::uint64_t cursor=0;
+        for(const auto& overlay:overlays) {
+            compare_gap(cursor,overlay.at-cursor);
+            if(overlay.source) {
+                replacement.clear();
+                replacement.open(*overlay.source,std::ios::binary);
+                if(!replacement)throw EditUnsupported("cannot reopen ISO replacement source");
+                compare_stream(replacement,overlay.bytes,
+                               "staged hybrid file differs from its F5 source");
+                // Also reject a source that grew after the staging pass.
+                if(replacement.peek()!=std::char_traits<char>::eof() || replacement.bad())
+                    throw EditUnsupported("ISO replacement source grew or became unreadable");
+                replacement.close();
+            } else {
+                auto field=overlay.field;
+                while(!field.empty()) {
+                    tick();
+                    const auto amount=std::min(field.size(),capacity);
+                    copy.read(actual.data(),static_cast<std::streamsize>(amount));
+                    if(!copy || copy.gcount()!=static_cast<std::streamsize>(amount) ||
+                       std::memcmp(actual.data(),field.data(),amount)!=0)
+                        throw EditUnsupported("staged ISO directory size field differs from plan");
+                    field=field.subspan(amount);
+                }
+            }
+            cursor=overlay.at+overlay.bytes;
         }
-        cursor=overlay.at+overlay.bytes;
+        compare_gap(cursor,size-cursor);
+        if(copy.peek()!=std::char_traits<char>::eof() || copy.bad())
+            throw EditUnsupported("staged optical size differs from original");
+    } catch(...) {
+        close_streams();
+        throw;
     }
-    compare_gap(cursor,size-cursor);
-    if(copy.peek()!=std::char_traits<char>::eof() || copy.bad())
-        throw EditUnsupported("staged optical size differs from original");
-    // RAII closes all verification streams before the transaction rename.
+    close_streams();
 }
 
 } // namespace iso_wcx
