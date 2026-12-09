@@ -18,7 +18,7 @@ import zipfile
 
 PINS = {
     "wimlib-1.14.5-windows-i686-bin.zip": "3739eb2291b9a86d2fcc2914c4b2b53317c045de214782e46588ed8350371905",
-    "wimlib-1.14.5-windows-x86_64-bin.zip": "2f446d6fa3866582175f1a22a7be198eeee0aec7ba5b4e04ad25c99eae2d265",
+    "wimlib-1.14.5-windows-x86_64-bin.zip": "2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265",
     "wimlib-1.14.5.tar.gz": "84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194",
 }
 RUNTIMES = {
@@ -62,6 +62,8 @@ def add(expected, name, data):
     expected[name] = data
 
 def expected_members(inputs, source, build):
+    require(all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (*PINS.values(), *RUNTIMES.values())),
+            "invalid configured SHA256 pin")
     require(1 <= build <= 65535, "invalid build number")
     expected = {}
     for arch, machine, plugin, upstream in (
@@ -73,7 +75,7 @@ def expected_members(inputs, source, build):
         add(expected, plugin, data)
         filename = f"wimlib-1.14.5-windows-{upstream}-bin.zip"
         data = (inputs / filename).read_bytes()
-        require(sha(data) == PINS[filename], "upstream binary archive pin mismatch")
+        require(sha(data) == PINS[filename], "upstream binary archive pin mismatch: " + filename + "; actual=" + sha(data))
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             names = z.namelist()
             dlls = [n for n in names if PurePosixPath(n).name.lower() == "libwim-15.dll"]
