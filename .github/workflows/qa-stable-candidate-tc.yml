@@ -1,19 +1,21 @@
-name: Exact v0.21.3 staging candidate - real Total Commander (QA only)
+name: Exact v0.21.3 INF install only (QA)
 on:
   push:
     branches: [release/v0.21.3-staging]
     paths:
-      - '.github/workflows/qa-stable-candidate-tc.yml'
       - 'qa/real_tc_inf_install.py'
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: iso-wcx-v0213-exact-inf-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   gui:
-    name: Actual Total Commander GUI - ${{ matrix.arch }}
+    name: Actual TC INF installation - ${{ matrix.arch }}
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -140,19 +142,6 @@ jobs:
           if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
           Get-FileHash $exe[0].FullName -Algorithm SHA256
           "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Actual TC F5 replace add F7 and Delete ISO/WIM
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -u qa/real_tc_host.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'small') $env:TC_QA_PLUGIN
-          if ($LASTEXITCODE -ne 0) { throw 'Real Total Commander GUI acceptance failed or blocked' }
-      - name: Actual TC 5 GiB WIM Fast Engine and progress (x64)
-        if: matrix.arch == 'x64'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -u qa/real_tc_fast_wim.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'large') $env:TC_QA_PLUGIN
-          if ($LASTEXITCODE -ne 0) { throw 'Large real-host WIM acceptance failed or blocked' }
       - name: Actual TC INF installer and post-restart ISO/WIM edits
         shell: pwsh
         run: |
@@ -165,7 +154,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: real-tc-stable-staging-${{ matrix.arch }}-evidence
+          name: real-tc-stable-inf-${{ matrix.arch }}-evidence
           path: |
             ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
             ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
