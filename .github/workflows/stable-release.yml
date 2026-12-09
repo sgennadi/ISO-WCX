@@ -444,9 +444,43 @@ jobs:
             ./build-qemu/dynamic_vhd_read_fixture \
             ./build-qemu/archive_edit_fixture
 
+  optical-partition-offset:
+    needs: diagnostics
+    name: Stable independent partition-offset ISO and real BIOS/UEFI optical boot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install independent mastering and boot tools (CI only)
+        run: |
+          bash .github/scripts/prepare-ubuntu-apt.sh
+          sudo apt-get install -y xorriso grub-common grub-pc-bin grub-efi-amd64-bin dosfstools mtools qemu-system-x86 ovmf
+      - name: Build strict native editor and report fixtures
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DISO_WCX_CXX_STANDARD=20
+          cmake --build build --target archive_edit_fixture disc_inspect image_structure_report_tests --parallel 2
+      - name: Require all three registered optical regressions
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --show-only=json-v1 > "$RUNNER_TEMP/optical-tests.json"
+          python3 - "$RUNNER_TEMP/optical-tests.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          expected = {"iso_transactional_edit", "independent_xorriso_partition_offset_edit",
+                      "image_structure_metadata_export_read_only"}
+          actual = {t["name"] for t in json.loads(Path(sys.argv[1]).read_text())["tests"]}
+          missing = expected - actual
+          if missing:
+              raise SystemExit("Missing mandatory optical regressions: " + ", ".join(sorted(missing)))
+          PY
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(iso_transactional_edit|independent_xorriso_partition_offset_edit|image_structure_metadata_export_read_only)$'
+      - name: Boot original and edited images under SeaBIOS and OVMF
+        run: python3 tests/test_partition_offset_boot.py build/archive_edit_fixture "$(command -v xorriso)"
+
   package:
     name: Verify Stable installable ZIP
-    needs: [diagnostics, windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd]
+    needs: [diagnostics, windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd, optical-partition-offset]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
