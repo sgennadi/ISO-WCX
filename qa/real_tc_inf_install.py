@@ -98,8 +98,11 @@ def install():
     target = ROOT / "empty"
     source.mkdir()
     target.mkdir()
-    dest = ROOT / "installed" / "ISO-WCX"
-    dest.parent.mkdir()
+    # Test the real INF default, without changing the destination in the
+    # dialog. The official TC executable is in the isolated runner tree.
+    dest = exe.parent / "plugins" / "wcx" / "ISO-WCX"
+    assert dest.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
+    assert not dest.exists(), "Installer destination is not fresh"
     shutil.copyfile(archive, source / archive.name)
     instance = CleanHost(exe, ROOT / "install-host", source, target)
     seen = set()
@@ -137,26 +140,26 @@ def install():
                     click(w, {"Yes"})
                     phases.add("confirm")
                 elif "confirm" in phases and "directory" not in phases:
-                    edits = [c for c in h.controls(w)
-                             if "edit" in c.class_name().lower() and
-                             c.is_visible() and c.is_enabled()]
-                    # The normal installer directory prompt must explicitly
-                    # propose this plugin. Do not confirm unrelated dialogs.
-                    expected_default = exe.parent / "plugins" / "wcx" / "ISO-WCX"
+                    # TCheckEditBox itself contains "edit" in its class
+                    # name. Never count the top-level dialog as its own
+                    # input. The observed path must be the exact safe default.
+                    matching = []
+                    for c in h.controls(w):
+                        if c.handle == w.handle or not c.is_visible() or not c.is_enabled():
+                            continue
+                        value = h.text_of(c)
+                        if value and value.casefold() == str(dest).casefold():
+                            matching.append(c)
                     is_verified_tc_directory_dialog = (
                         w.class_name().casefold() == "tcheckeditbox" and
                         title.startswith("iso-wcx v0.21.3 stable:") and
-                        "&confirm overwrites" in low and len(edits) == 1 and
-                        Path(h.text_of(edits[0])).resolve() == expected_default.resolve())
-                    if is_verified_tc_directory_dialog:
-                        edits[0].set_edit_text(str(dest))
-                        if Path(h.text_of(edits[0])).resolve() != dest:
-                            raise RuntimeError("Installer destination did not round-trip")
-                        click(w, {"OK"})
-                        phases.add("directory")
-                    else:
+                        "&confirm overwrites" in low and bool(matching) and
+                        not dest.exists())
+                    if not is_verified_tc_directory_dialog:
                         raise RuntimeError("Unrecognized install destination: " + details +
                                            " controls=" + repr([(c.class_name(), h.text_of(c)) for c in h.controls(w) if c.is_visible()]))
+                    click(w, {"OK"})
+                    phases.add("directory")
                 elif ("directory" in phases and "packer" in low and
                       ("iso-wcx" in low or "associate" in low) and
                       ("plugin" in low or "extension" in low)):
