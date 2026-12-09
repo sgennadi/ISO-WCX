@@ -220,6 +220,32 @@ int main() {
                 (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
             need(unchanged==bytes,"Additional descriptor report changed source");
         }
+        need(additional.find("Offset-16 LBA 32: type=1 CD001=yes version=1")!=std::string::npos,
+             "Secondary PVD raw signature omitted");
+        need(additional.find("Offset-16 profile: descriptor/partition signature candidate only")!=std::string::npos,
+             "Offset-16 candidate was not identified");
+        // Reproduce the reported Dell-style descriptor pattern: the
+        // supplementary descriptor remains at 33, but 32 is zero.
+        // A missing secondary primary must not be silently accepted.
+        std::fill_n(bytes.begin()+32*sector,sector,0);
+        {
+            std::ofstream out(image,std::ios::binary|std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto incomplete=iso_wcx::build_image_structure_report(image);
+        need(incomplete.find("Offset-16 LBA 32: type=0 CD001=no version=0 all_zero=yes")!=std::string::npos,
+             "Missing secondary PVD not diagnosed");
+        need(incomplete.find("Offset-16 profile: incomplete; valid secondary PVD at LBA 32 missing")!=std::string::npos,
+             "Incomplete offset profile not explained");
+        need(incomplete.find("native offset-16 edit route not established")!=std::string::npos,
+             "Incomplete offset profile misleadingly advertised");
+        {
+            std::ifstream in(image,std::ios::binary);
+            const std::vector<std::uint8_t> unchanged(
+                (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
+            need(unchanged==bytes,"Incomplete descriptor report changed source");
+        }
         fs::remove_all(directory);
         std::cout<<"PASS: read-only UTF-8 ISO image structure, boot and tree metadata\n";
         return 0;
