@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(ISO_WCX VERSION 0.21.1 LANGUAGES C CXX)
+project(ISO_WCX VERSION 0.21.3 LANGUAGES C CXX)
 
-# Stable source metadata is v0.21.1; next RC builds target the following patch.
+# Stable source metadata is v0.21.3; next RC builds target the following patch.
 # RC builds deliberately advertise the *next patch*, not the published stable.
 # CI passes one monotonically increasing workflow run number per build.
 set(ISO_WCX_RC_NUMBER "0" CACHE STRING "Release candidate number (0=Stable)")
@@ -40,7 +40,7 @@ else()
 endif()
 message(STATUS "ISO-WCX identity: ${ISO_WCX_VERSION_DISPLAY}")
 
-# Retain C++20 as a backward-compatible local default. Stable v0.21.1
+# Retain C++20 as a backward-compatible local default. Stable v0.21.3
 # explicitly enables tested Visual Studio 2026 C++26 draft for Win32/x64.
 # Total Commander WCX ABI and package filenames remain unchanged.
 set(ISO_WCX_CXX_STANDARD "20" CACHE STRING "ISO-WCX C++ standard: 20 or experimental 26")
@@ -102,6 +102,42 @@ if(ISO_WCX_CXX_STANDARD STREQUAL "26")
   message(STATUS "ISO-WCX experimental C++26 dialect enabled (not a release ABI change)")
 endif()
 
+# Public key is nonsecret and must be independently provisioned by the
+# release maintainer. No default/test key is shipped with the updater.
+set(ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX "" CACHE STRING
+    "Trusted release P-256 public key as 128 hex digits (X||Y)")
+if(NOT ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX STREQUAL "")
+  # CMake's regex engine does not support interval quantifiers such as {128}.
+  string(LENGTH "${ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX}" ISO_WCX_RELEASE_P256_PUBLIC_KEY_LENGTH)
+  if(NOT ISO_WCX_RELEASE_P256_PUBLIC_KEY_LENGTH EQUAL 128 OR
+     NOT ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX MATCHES "^[0-9a-fA-F]+$")
+    message(FATAL_ERROR "ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX must be exactly 128 hex digits")
+  endif()
+endif()
+if(WIN32)
+  add_compile_definitions(
+    ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX="${ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX}")
+endif()
+
+# Harden all in-process Windows parser code and statically linked dependencies.
+# CFG and CET compatibility are link-time opt-ins; /Qspectre requires an
+# installed Spectre-mitigated toolset and is not silently assumed available.
+option(ISO_WCX_ENABLE_SPECTRE "Enable MSVC Spectre mitigations when toolset is installed" OFF)
+option(ISO_WCX_ENABLE_CFG "Enable MSVC Control Flow Guard (disable for ASan)" ON)
+if(MSVC)
+  # Ensure C++ stack unwinding in every target, including test executables.\n  # Without /EHsc, exceptions can skip stream and fixture destructors.\n  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")\n  add_compile_options(/sdl)
+  if(ISO_WCX_ENABLE_CFG)
+    add_compile_options(/guard:cf)
+    add_link_options(/guard:cf)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_link_options(/CETCOMPAT)
+    endif()
+  endif()
+  if(ISO_WCX_ENABLE_SPECTRE)
+    add_compile_options(/Qspectre)
+  endif()
+endif()
+
 # The Windows builder uses a pinned static zlib, so WCX does not depend on an
 # external DLL. Linux uses the system package when it is available.
 if(WIN32)
@@ -126,10 +162,17 @@ endif()
 
 # bzip2 ISZ support: compiled statically for all platforms.
 # Pin official 1.0.8 source by digest; do not ship DLLs or EXEs.
+# Sourceware can return HTTP 200 with an incomplete body (curl error 18).
+# CMake tries these mirrors in order; every archive must match the same
+# upstream digest before extraction, regardless of download source.
 include(FetchContent)
 FetchContent_Declare(iso_wcx_bzip2
-    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
-    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269)
+    URL
+        https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+        https://gstreamer.freedesktop.org/src/mirror/bzip2/bzip2-1.0.8.tar.gz
+        https://mirrors.edge.kernel.org/sourceware/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    TLS_VERIFY TRUE)
   FetchContent_GetProperties(iso_wcx_bzip2)
   if(NOT iso_wcx_bzip2_POPULATED)
     FetchContent_Populate(iso_wcx_bzip2)
@@ -143,6 +186,12 @@ FetchContent_Declare(iso_wcx_bzip2
     "${iso_wcx_bzip2_SOURCE_DIR}/decompress.c"
     "${iso_wcx_bzip2_SOURCE_DIR}/bzlib.c")
   target_include_directories(iso_wcx_bzip2 PUBLIC "${iso_wcx_bzip2_SOURCE_DIR}")
+  # Upstream bzip2 1.0.8 uses historical CRT APIs; MSVC /sdl promotes
+  # C4996 warnings to errors. Suppress only for this pinned third-party
+  # target, preserving /sdl and /guard:cf for the project itself.
+  if(MSVC)
+    target_compile_definitions(iso_wcx_bzip2 PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+  endif()
 set(ISO_WCX_BZIP2_TARGET iso_wcx_bzip2)
 
 # Native CHD v5 decoder: all codec and container libraries are statically
@@ -184,6 +233,10 @@ if(BUILD_TESTING)
   add_test(NAME udf_type1_native_resize_delete
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_udf_edit.py"
       "$<TARGET_FILE:archive_edit_fixture>" "$<TARGET_FILE:disc_inspect>")
+  # Includes the full sequential VAT MBR/GPT/Joliet transaction matrix.
+  # The instrumented Windows x64 run exceeded the ASan job's 180s default.
+  # Keep every case and sanitizer check enabled with a bounded test budget.
+  set_tests_properties(udf_type1_native_resize_delete PROPERTIES TIMEOUT 600)
   add_test(NAME udf_type1_space_bitmap_allocator
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_udf_allocator.py"
       "$<TARGET_FILE:archive_edit_fixture>" "$<TARGET_FILE:disc_inspect>")
@@ -277,6 +330,56 @@ target_link_libraries(iso_disc PUBLIC ${ISO_WCX_ZLIB_TARGET} ${ISO_WCX_BZIP2_TAR
 if(WIN32)
   target_sources(iso_disc PRIVATE src/wim_archive.cpp src/wim_edit.cpp src/wim_index_report.cpp)
   target_link_libraries(iso_disc PUBLIC advapi32 ole32 oleaut32 uuid bcrypt)
+  # Optional direct-update backend. Native-only remains the local default.
+  # Stable packaging explicitly enables it with pinned upstream inputs.
+  option(ISO_WCX_EXPERIMENTAL_WIMLIB "Compile optional WIM direct-update backend" OFF)
+  option(ISO_WCX_STABLE_WIMLIB "Explicitly enable the optional backend in a Stable-channel candidate" OFF)
+  if(ISO_WCX_STABLE_WIMLIB AND (NOT ISO_WCX_EXPERIMENTAL_WIMLIB OR NOT ISO_WCX_RC_NUMBER EQUAL 0))
+    message(FATAL_ERROR "Stable libwim selection requires RC=0 and the direct backend")
+  endif()
+  set(ISO_WCX_WIMLIB_INCLUDE_DIR "" CACHE PATH "Directory containing the pinned wimlib 1.14.5 header")
+  # Local source rebuilds may target a compatible modified library without
+  # disabling DLL integrity checks. No runtime/environment hash override.
+  set(ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 "" CACHE STRING
+      "Explicit SHA256 for a locally rebuilt compatible libwim DLL")
+  if(NOT ISO_WCX_EXPERIMENTAL_WIMLIB AND NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 STREQUAL "")
+    message(FATAL_ERROR "Custom libwim hash requires ISO_WCX_EXPERIMENTAL_WIMLIB")
+  endif()
+  if(ISO_WCX_EXPERIMENTAL_WIMLIB)
+    if(ISO_WCX_RC_NUMBER EQUAL 0 AND NOT ISO_WCX_STABLE_WIMLIB)
+      message(FATAL_ERROR "Stable libwim requires explicit candidate build option")
+    endif()
+    if(NOT EXISTS "${ISO_WCX_WIMLIB_INCLUDE_DIR}/wimlib.h")
+      message(FATAL_ERROR "Supply the pinned upstream wimlib 1.14.5 header")
+    endif()
+    file(STRINGS "${ISO_WCX_WIMLIB_INCLUDE_DIR}/wimlib.h" _wimlib_version_lines
+         REGEX "^#define[ \t]+WIMLIB_(MAJOR|MINOR|PATCH)_VERSION[ \t]+[0-9]+")
+    foreach(_field IN ITEMS MAJOR MINOR PATCH)
+      unset(_wimlib_${_field})
+      foreach(_line IN LISTS _wimlib_version_lines)
+        if(_line MATCHES "^#define[ \t]+WIMLIB_${_field}_VERSION[ \t]+([0-9]+)")
+          set(_wimlib_${_field} "${CMAKE_MATCH_1}")
+        endif()
+      endforeach()
+    endforeach()
+    if(NOT "${_wimlib_MAJOR}.${_wimlib_MINOR}.${_wimlib_PATCH}" STREQUAL "1.14.5")
+      message(FATAL_ERROR "Unsupported libwim header ABI; expected 1.14.5")
+    endif()
+    target_include_directories(iso_disc PRIVATE "${ISO_WCX_WIMLIB_INCLUDE_DIR}")
+    target_compile_definitions(iso_disc PRIVATE ISO_WCX_EXPERIMENTAL_WIMLIB=1)
+    if(NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 STREQUAL "")
+      string(LENGTH "${ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256}" _wimlib_hash_length)
+      if(NOT _wimlib_hash_length EQUAL 64 OR
+         NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 MATCHES "^[0-9a-fA-F]+$")
+        message(FATAL_ERROR "Custom libwim SHA256 must be exactly 64 hexadecimal characters")
+      endif()
+      string(TOLOWER "${ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256}" _wimlib_hash)
+      target_compile_definitions(iso_disc PRIVATE
+        ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256="${_wimlib_hash}")
+      message(STATUS "Local libwim DLL pin enabled; this is not a distributable official binary")
+    endif()
+    message(STATUS "Experimental WIM direct-update compilation lane enabled")
+  endif()
 endif()
 target_include_directories(iso_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 if(BUILD_TESTING)
@@ -289,6 +392,18 @@ if(BUILD_TESTING)
   target_include_directories(optical_edit_guard_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME universal_optical_protected_region_guard
            COMMAND optical_edit_guard_tests)
+  if(WIN32)
+    add_executable(image_stage_clone_tail_tests tests/image_stage_clone_tail_windows.cpp)
+    target_include_directories(image_stage_clone_tail_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(image_stage_clone_tail_tests PRIVATE cxx_std_20)
+    add_test(NAME optical_clone_unaligned_tail COMMAND image_stage_clone_tail_tests)
+  endif()
+  add_executable(optical_extent_index_tests tests/optical_extent_index.cpp)
+  target_include_directories(optical_extent_index_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_features(optical_extent_index_tests PRIVATE cxx_std_20)
+  add_test(NAME iso_extent_index_exhaustive_parity
+           COMMAND optical_extent_index_tests)
+  set_tests_properties(iso_extent_index_exhaustive_parity PROPERTIES TIMEOUT 120)
 endif()
 target_compile_features(iso_disc PUBLIC cxx_std_20)
 if(MSVC)
@@ -524,6 +639,39 @@ if(WIN32)
     add_executable(wcx_packed_smoke tests/wcx_packed_smoke.cpp)
     add_executable(wcx_wim_smoke tests/wcx_wim_smoke.cpp)
     target_link_libraries(wcx_wim_smoke PRIVATE iso_disc advapi32)
+    add_executable(wim_panel_cache_windows_tests tests/wim_panel_cache_windows.cpp)
+    target_link_libraries(wim_panel_cache_windows_tests PRIVATE iso_disc)
+    add_test(NAME wim_panel_metadata_cache_identity_and_invalidation
+      COMMAND wim_panel_cache_windows_tests)
+    set_tests_properties(wim_panel_metadata_cache_identity_and_invalidation
+      PROPERTIES TIMEOUT 120)
+    add_executable(iso_panel_cache_windows_tests tests/iso_panel_cache_windows.cpp)
+    target_link_libraries(iso_panel_cache_windows_tests PRIVATE iso_disc)
+    add_test(NAME iso_panel_metadata_cache_identity_and_invalidation
+      COMMAND iso_panel_cache_windows_tests)
+    set_tests_properties(iso_panel_metadata_cache_identity_and_invalidation
+      PROPERTIES TIMEOUT 120)
+    # Dedicated desktop regression: force the legacy window in this test
+    # executable only. A CTest timeout makes any destructor hang a failure.
+    add_executable(wim_open_indicator_windows_tests
+      tests/wim_open_indicator_windows.cpp src/wim_open_indicator.cpp)
+    target_include_directories(wim_open_indicator_windows_tests PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_definitions(wim_open_indicator_windows_tests PRIVATE
+      WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+      ISO_WCX_TEST_FORCE_WIM_FALLBACK=1
+      ISO_WCX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+      ISO_WCX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+      ISO_WCX_VERSION_PATCH=${ISO_WCX_EFFECTIVE_PATCH}
+      ISO_WCX_RC_NUMBER=${ISO_WCX_RC_NUMBER}
+      ISO_WCX_BUILD_NUMBER=${ISO_WCX_BUILD_NUMBER})
+    target_link_libraries(wim_open_indicator_windows_tests PRIVATE user32 gdi32 Threads::Threads)
+    if(MSVC)
+      target_compile_options(wim_open_indicator_windows_tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME wim_open_indicator_fallback_window_shutdown
+      COMMAND wim_open_indicator_windows_tests)
+    set_tests_properties(wim_open_indicator_fallback_window_shutdown PROPERTIES TIMEOUT 50)
     # Independent Windows Imaging API capture -> read-only WIM resource
     # audit. XPRESS and LZX are generated by the actual OS rather than
     # handwritten container records; no source WIM is modified.
@@ -574,6 +722,12 @@ if(WIN32)
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wcx_iso_edit.py"
               "$<TARGET_FILE:ISO-WCX>" "$<TARGET_FILE:wcx_iso_edit_runner>")
     set_tests_properties(wcx_iso_f5_padded_add_replace_delete PROPERTIES TIMEOUT 90)
+    # Test the exact WCX DLL ABI on Windows, not just the core editor.
+    add_test(NAME wcx_readonly_udf_bridge_f5_reopen_extract
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wcx_readonly_udf_bridge.py"
+              "$<TARGET_FILE:ISO-WCX>" "$<TARGET_FILE:wcx_iso_edit_runner>"
+              "$<TARGET_FILE:wcx_packed_smoke>" "$<TARGET_FILE:disc_inspect>")
+    set_tests_properties(wcx_readonly_udf_bridge_f5_reopen_extract PROPERTIES TIMEOUT 180)
     add_test(NAME wcx_load_list_extract COMMAND wcx_smoke "$<TARGET_FILE:ISO-WCX>")
   endif()
 endif()
@@ -731,6 +885,17 @@ if(BUILD_TESTING)
     add_test(NAME disc_descriptor_mutations
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mutations.py" "$<TARGET_FILE:disc_inspect>")
   endif()
+endif()
+
+# Validate the pinned-key verification primitive against a locally generated
+# ephemeral P-256 key; no private signing key is committed or published.
+if(BUILD_TESTING AND WIN32)
+  add_executable(signed_update_windows_tests tests/signed_update_windows.cpp)
+  target_include_directories(signed_update_windows_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(signed_update_windows_tests PRIVATE bcrypt)
+  add_test(NAME signed_update_bcrypt_valid_and_tampered
+    COMMAND signed_update_windows_tests)
 endif()
 
 # Retain the small standalone safe binary-reader regression test from main.

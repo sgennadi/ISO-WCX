@@ -65,12 +65,10 @@ WimOpenIndicator::WimOpenIndicator(
 WimOpenIndicator::~WimOpenIndicator() noexcept {
     if(stop_event_)SetEvent(stop_event_);
     if(const HWND dialog=dialog_.load(std::memory_order_acquire)) {
-        // Legacy fallback owns a normal window; TaskDialog uses a private
-        // cancellation message. In both cases the stop event means *close*,
-        // not a new user cancellation request.
-        if(fallback_window_.load(std::memory_order_acquire))
-            PostMessageW(dialog,WM_CLOSE,0,0);
-        else
+        // The fallback message pump waits directly on stop_event_ and
+        // does not depend on a cross-thread WM_CLOSE being delivered.
+        // TaskDialog also observes stop_event_ in its timer callback.
+        if(!fallback_window_.load(std::memory_order_acquire))
             PostMessageW(dialog,TDM_CLICK_BUTTON,IDCANCEL,0);
     }
     if(thread_.joinable())thread_.join();
@@ -275,6 +273,9 @@ void WimOpenIndicator::run_fallback() noexcept {
     try {
         // Per-instance class names avoid stale WNDPROC pointers when
         // Total Commander unloads/reloads the WCX DLL.
+        // Perform potentially throwing string allocations before
+        // registering the class or creating any HWND/GDI resources.
+        const auto initial_text=status_text();
         const HINSTANCE instance=GetModuleHandleW(nullptr);
         const std::wstring class_name=L"ISO_WCX_WimProgress_"+std::to_wstring(
             reinterpret_cast<std::uintptr_t>(this));
@@ -307,7 +308,7 @@ void WimOpenIndicator::run_fallback() noexcept {
             scale(18),scale(16),scale(500),scale(42),
             window,reinterpret_cast<HMENU>(1000),instance,nullptr);
         const HWND status=CreateWindowExW(0,L"STATIC",
-            status_text().c_str(),WS_CHILD|WS_VISIBLE|SS_LEFT,
+            initial_text.c_str(),WS_CHILD|WS_VISIBLE|SS_LEFT,
             scale(18),scale(66),scale(500),scale(58),
             window,reinterpret_cast<HMENU>(1001),instance,nullptr);
         const HWND cancel=CreateWindowExW(0,L"BUTTON",
@@ -333,14 +334,34 @@ void WimOpenIndicator::run_fallback() noexcept {
         if(stopped(stop_event_)) {
             DestroyWindow(window);
         }else{
-            SetTimer(window,1u,150,nullptr);
             ShowWindow(window,SW_SHOW);
             UpdateWindow(window);
-            MSG msg{};
-            while(GetMessageW(&msg,nullptr,0,0)>0) {
-                if(!IsDialogMessageW(window,&msg)) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            // A normal GetMessage loop can block if PostMessage fails
+            // (for example, a full queue). Waiting on the stop event as
+            // well as queued input guarantees an independent exit path.
+            // The finite wait drives animation even if SetTimer would
+            // fail; it is not used as a timeout for WIMGAPI itself.
+            bool quit=false;
+            while(!quit && !stopped(stop_event_) && IsWindow(window)) {
+                const DWORD wake=MsgWaitForMultipleObjectsEx(
+                    1,&stop_event_,150,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if(wake==WAIT_OBJECT_0)break;
+                if(wake==WAIT_TIMEOUT) {
+                    SendMessageW(window,WM_TIMER,1u,0);
+                    continue;
+                }
+                if(wake!=WAIT_OBJECT_0+1)break;
+                MSG msg{};
+                while(!stopped(stop_event_) && IsWindow(window) &&
+                      PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                    if(msg.message==WM_QUIT) {
+                        quit=true;
+                        break;
+                    }
+                    if(!IsDialogMessageW(window,&msg)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
         }
@@ -360,6 +381,12 @@ void WimOpenIndicator::run() noexcept {
         // Fast WIM opens should not flash any dialog. Slow WIM loads show
         // a real indeterminate indicator, regardless of comctl32 version.
         if(WaitForSingleObject(stop_event_,450)!=WAIT_TIMEOUT)return;
+#ifdef ISO_WCX_TEST_FORCE_WIM_FALLBACK
+        // Only the dedicated regression executable defines this symbol.
+        // Exercise the real legacy window even on comctl32 v6 hosts.
+        run_fallback();
+        return;
+#endif
         HMODULE controls=GetModuleHandleW(L"comctl32.dll");
         const bool loaded=controls==nullptr;
         if(!controls)controls=LoadLibraryW(L"comctl32.dll");

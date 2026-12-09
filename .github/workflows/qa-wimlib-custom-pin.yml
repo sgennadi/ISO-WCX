@@ -1,0 +1,174 @@
+name: Custom wimlib pin and source inventory QA
+on:
+  push:
+    branches: [feature/wimlib-release-audit-20261209]
+    paths: ['.github/workflows/qa-wimlib-custom-pin.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-pin:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            platform: Win32
+            suffix: wcx
+            upstream: i686
+            sha256: 3739eb2291b9a86d2fcc2914c4b2b53317c045de214782e46588ed8350371905
+          - arch: x64
+            platform: x64
+            suffix: wcx64
+            upstream: x86_64
+            sha256: 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download pinned upstream source and binary for QA only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'wimlib-direct'
+          New-Item -ItemType Directory $root | Out-Null
+          $base = 'https://wimlib.net/downloads/'
+          $archive = 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip'
+          $zip = Join-Path $root $archive
+          $src = Join-Path $root 'wimlib-1.14.5.tar.gz'
+          # Published checksums: https://wimlib.net/forums/viewtopic.php?p=2219
+          Invoke-WebRequest -Uri ($base + $archive) -OutFile $zip -TimeoutSec 120
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Upstream binary hash mismatch' }
+          Invoke-WebRequest -Uri ($base + 'wimlib-1.14.5.tar.gz') -OutFile $src -TimeoutSec 120
+          if ((Get-FileHash $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194') { throw 'Upstream source hash mismatch' }
+          Expand-Archive $zip (Join-Path $root 'bin')
+          tar -xzf $src -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed' }
+          $header = @(Get-ChildItem (Join-Path $root 'wimlib-1.14.5') -Filter wimlib.h -Recurse -File)
+          if ($header.Count -ne 1) { throw 'Ambiguous upstream header' }
+          $dll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'libwim-*.dll' -Recurse -File)
+          if ($dll.Count -ne 1) { throw 'Expected exactly one upstream libwim DLL' }
+          Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_HEADER=$($header[0].DirectoryName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_DLL=$($dll[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Inventory pinned source and binary notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inventory = Join-Path $pwd 'wimlib-source-inventory.txt'
+          @(
+            'Source archive and binary archive SHA256 (already checked against upstream)'
+            (Get-ChildItem $env:QA_ROOT -File | Get-FileHash -Algorithm SHA256 | Format-List | Out-String)
+            'Binary package files'
+            (Get-ChildItem (Join-Path $env:QA_ROOT 'bin') -Recurse -File | Select-Object -ExpandProperty FullName | Out-String)
+            'Source license and build files'
+            (Get-ChildItem (Join-Path $env:QA_ROOT 'wimlib-1.14.5') -Recurse -File | Where-Object { $_.Name -match '^(COPYING|LICENSE|NOTICE|README|configure|Makefile|BUILD)' } | Select-Object -ExpandProperty FullName | Out-String)
+          ) | Set-Content -Encoding utf8 $inventory
+          Get-Content $inventory
+      - name: Construct harmless different-hash fixture and compile explicit local pin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # This is a PE overlay-only test, not a modified-source wimlib build.
+          # The original pinned upstream executable code is unchanged.
+          $custom = Join-Path $env:QA_ROOT 'custom-fixture.dll'
+          Copy-Item $env:QA_DLL $custom
+          $stream = [IO.File]::Open($custom,[IO.FileMode]::Append,[IO.FileAccess]::Write)
+          try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes('ISO-WCX local SHA256 pin QA only')
+            $stream.Write($bytes,0,$bytes.Length)
+          } finally { $stream.Dispose() }
+          $hash = (Get-FileHash $custom -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -eq (Get-FileHash $env:QA_DLL -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Fixture must differ from upstream hash' }
+          cmake -S . -B build-local -G "Visual Studio 18 2026" -A ${{ matrix.platform }} -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=1 -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" "-DISO_WCX_WIMLIB_CUSTOM_DLL_SHA256=$hash" -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'Custom pin configure failed' }
+          cmake --build build-local --config Release --target ISO-WCX --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Custom pin build failed' }
+          $plugin = (Resolve-Path 'build-local/Release/ISO-WCX.${{ matrix.suffix }}').Path
+          "QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_CUSTOM=$custom" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_RUNTIME=$(Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-${{ matrix.arch }}.dll')" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Compile matching WCX ABI driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $exe = Join-Path $env:QA_ROOT 'wcx-driver.exe'
+          $source = Join-Path $pwd 'qa\wimlib_wcx_driver.cpp'
+          $cmd = Join-Path $env:QA_ROOT 'compile-driver.cmd'
+          @(
+            '@echo off'
+            ('call "' + $vcvars + '" ${{ matrix.arch }}')
+            'if errorlevel 1 exit /b 1'
+            ('cl /nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE "' + $source + '" /Fe:"' + $exe + '"')
+            'exit /b %errorlevel%'
+          ) | Set-Content $cmd -Encoding ascii
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'WCX driver compile failed' }
+      - name: Verify custom pin accepts only matching bytes and preserves native fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:QA_ROOT 'pin-fixture'
+          $driver = Join-Path $env:QA_ROOT 'wcx-driver.exe'
+          $src1 = Join-Path $root 'one'
+          $src2 = Join-Path $root 'two'
+          New-Item -ItemType Directory -Path $src1,$src2 | Out-Null
+          [IO.File]::WriteAllText((Join-Path $src1 'HELLO.TXT'),'index-one')
+          [IO.File]::WriteAllText((Join-Path $src2 'HELLO.TXT'),'index-two')
+          [IO.File]::WriteAllText((Join-Path $root 'payload.txt'),'custom-pin')
+          $image = Join-Path $root 'fixture.wim'
+          function Dism-Checked {
+            & dism.exe /English @args
+            if ($LASTEXITCODE -ne 0) { throw 'DISM failed' }
+          }
+          Dism-Checked /Capture-Image "/ImageFile:$image" "/CaptureDir:$src1" /Name:One /Compress:fast /CheckIntegrity
+          Dism-Checked /Append-Image "/ImageFile:$image" "/CaptureDir:$src2" /Name:Two /CheckIntegrity
+          function Check-Indexes([bool]$present) {
+            foreach ($index in 1,2) {
+              $dest = Join-Path $root "apply-$index"
+              New-Item -ItemType Directory -Path $dest | Out-Null
+              Dism-Checked /Apply-Image "/ImageFile:$image" "/Index:$index" "/ApplyDir:$dest" /CheckIntegrity
+              $expected = if ($index -eq 1) {'index-one'} else {'index-two'}
+              if ([IO.File]::ReadAllText((Join-Path $dest 'HELLO.TXT')) -ne $expected) { throw 'Unrelated index data changed' }
+              $edit = Join-Path $dest 'EDIT.TXT'
+              if ((Test-Path $edit) -ne ($present -and $index -eq 2)) { throw 'Wrong edit presence' }
+              if ((Test-Path $edit) -and [IO.File]::ReadAllText($edit) -ne 'custom-pin') { throw 'Wrong edit payload' }
+              Remove-Item -LiteralPath $dest -Recurse -Force
+            }
+          }
+          function Invoke-Edit([string]$action) {
+            & $driver $root $env:QA_PLUGIN $action
+            if ($LASTEXITCODE -ne 0) { throw "Unexpected dispatch: $action" }
+          }
+          Copy-Item -LiteralPath $env:QA_CUSTOM -Destination $env:QA_RUNTIME
+          Invoke-Edit add
+          Check-Indexes $true
+          $before = (Get-FileHash $image -Algorithm SHA256).Hash
+          Invoke-Edit cancel
+          if ((Get-FileHash $image -Algorithm SHA256).Hash -ne $before) { throw 'Cancelled edit changed original' }
+          Copy-Item -LiteralPath $env:QA_DLL -Destination $env:QA_RUNTIME -Force
+          Invoke-Edit native-delete
+          Check-Indexes $false
+          Copy-Item -LiteralPath $env:QA_CUSTOM -Destination $env:QA_RUNTIME -Force
+          Invoke-Edit add
+          Check-Indexes $true
+          [IO.File]::WriteAllText($env:QA_RUNTIME,'Invalid DLL')
+          Invoke-Edit native-delete
+          Check-Indexes $false
+          Write-Host 'PASS matching local pin, cancellation, original mismatched DLL and invalid DLL native fallback; independent DISM'
+      - name: Retain license inventory (not a compliance determination)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wimlib-source-inventory-${{ matrix.arch }}
+          path: wimlib-source-inventory.txt
+          if-no-files-found: warn
+          retention-days: 30

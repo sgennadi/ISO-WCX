@@ -1,6 +1,7 @@
 #ifdef _WIN32
 #include "iso_wcx/archive_edit.hpp"
 #include "iso_wcx/edit_transaction.hpp"
+#include "iso_wcx/cleanup_failure.hpp"
 #include "iso_wcx/wim_archive.hpp"
 #include "iso_wcx/wim_parts.hpp"
 #include "iso_wcx/wim_scratch_diagnostics.hpp"
@@ -11,6 +12,7 @@
 #include <msxml6.h>
 #include <aclapi.h>
 #include <vector>
+#include <memory>
 #include <map>
 #include <mutex>
 #include <set>
@@ -23,6 +25,11 @@
 #include <utility>
 #include <cstdint>
 #include <exception>
+#ifdef ISO_WCX_EXPERIMENTAL_WIMLIB
+#include <wincrypt.h>
+#include <wimlib.h>
+#include <string_view>
+#endif
 
 namespace iso_wcx { namespace {
 void checked(bool ok,const char* what){if(!ok)throw std::runtime_error(std::string(what)+" (Win32 "+std::to_string(GetLastError())+")");}
@@ -202,7 +209,7 @@ void preserve_metadata(HMODULE m,HANDLE old_image,HANDLE new_image){
     Bstr text;hr(new_doc->get_xml(&text.p));std::wstring xml=L"\xfeff";xml.append(text.p,SysStringLen(text.p));
     checked(api<BOOL(WINAPI*)(HANDLE,void*,DWORD)>(m,"WIMSetImageInformation")(new_image,xml.data(),static_cast<DWORD>((xml.size()+1)*sizeof(wchar_t))),"write WIM XML");
 }
-std::filesystem::path relative_path(const std::string& text){return std::filesystem::u8path(edit_path(text));}
+std::filesystem::path relative_path(const std::string& text){const auto utf8=edit_path(text);return std::filesystem::path(std::u8string(utf8.begin(),utf8.end()));}
 void no_reparse(const std::filesystem::path& root,const std::filesystem::path& relative){
     auto path=root;for(const auto& part:relative){path/=part;DWORD attr=GetFileAttributesW(path.c_str());if(attr==INVALID_FILE_ATTRIBUTES){auto err=GetLastError();checked(err==ERROR_FILE_NOT_FOUND||err==ERROR_PATH_NOT_FOUND,"cannot inspect WIM edit path");continue;}if(attr&FILE_ATTRIBUTE_REPARSE_POINT)throw EditUnsupported("editing through WIM reparse points is not supported");}
 }
@@ -688,11 +695,347 @@ struct WimWorkspaceCleanup {
         // token and retry ACL-aware cleanup of this one private workspace.
         // Never delete unrelated/older .iso-wcx-edit-* directories.
         for(unsigned attempt=0;attempt<4;++attempt) {
-            try {remove_tree(folder,{},true);return;}catch(...){}
+            try {remove_tree(folder,{},true);cleanup_diagnostics::reset();return;}catch(...) { cleanup_diagnostics::note(cleanup_diagnostics::Stage::wim_workspace,std::current_exception(),attempt+1); }
             if(attempt<3)Sleep(150u*(attempt+1u));
         }
     }
 };
+
+#ifdef ISO_WCX_EXPERIMENTAL_WIMLIB
+// Optional RC-only backend. Never search PATH or the current directory.
+// Official builds pin upstream binaries verified by direct-probe CI.
+// A local source rebuild may explicitly pin its compatible modified DLL.
+struct DirectFile {
+    HANDLE h=INVALID_HANDLE_VALUE;
+    explicit DirectFile(const std::filesystem::path& p) {
+        h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+            OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    }
+    ~DirectFile(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+    DirectFile(const DirectFile&)=delete;
+    bool ordinary() const {
+        BY_HANDLE_FILE_INFORMATION i{};
+        return h!=INVALID_HANDLE_VALUE && GetFileInformationByHandle(h,&i) &&
+            !(i.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|
+                FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_DEVICE));
+    }
+    bool pinned_dll() const {
+        if(!ordinary())return false;
+        LARGE_INTEGER size{};
+        if(!GetFileSizeEx(h,&size)||size.QuadPart<=0||size.QuadPart>64*1024*1024)
+            return false;
+        HCRYPTPROV provider=0;
+        if(!CryptAcquireContextW(&provider,nullptr,nullptr,PROV_RSA_AES,
+                                  CRYPT_VERIFYCONTEXT))return false;
+        struct Provider {HCRYPTPROV h;~Provider(){CryptReleaseContext(h,0);}} p{provider};
+        HCRYPTHASH hash=0;
+        if(!CryptCreateHash(provider,CALG_SHA_256,0,0,&hash))return false;
+        struct Hash {HCRYPTHASH h;~Hash(){CryptDestroyHash(h);}} g{hash};
+        std::array<BYTE,65536> data{};
+        DWORD n=0;
+        do {
+            if(!ReadFile(h,data.data(),static_cast<DWORD>(data.size()),&n,nullptr)||
+               (n && !CryptHashData(hash,data.data(),n,0)))return false;
+        }while(n);
+        std::array<BYTE,32> digest{};
+        n=static_cast<DWORD>(digest.size());
+        if(!CryptGetHashParam(hash,HP_HASHVAL,digest.data(),&n,0)||n!=digest.size())
+            return false;
+#ifdef ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256
+        constexpr char expected[]=ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256;
+        static_assert(sizeof(expected)==65,"custom libwim pin must be 64 hex characters");
+#else
+        const char* expected=sizeof(void*)==4?
+            "a79b428fea9d1bded38a45eab854bd72f0a31fd878c0d3132cfdfd4899498053":
+            "ba853ee1e3fc5f5798581f02e8e066ba07a0a2375f0bf444fe981431fd508495";
+#endif
+        constexpr char hex[]="0123456789abcdef";
+        for(std::size_t i=0;i<digest.size();++i)
+            if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])
+                return false;
+        return true;
+    }
+};
+std::filesystem::path direct_dll_path() {
+    static const char anchor=0;
+    HMODULE self=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&anchor),&self))return {};
+    std::wstring name(32768,L'\0');
+    auto n=GetModuleFileNameW(self,name.data(),static_cast<DWORD>(name.size()));
+    if(!n||n>=name.size())return {};
+    name.resize(n);
+    return std::filesystem::path(name).parent_path()/
+        (sizeof(void*)==4?L"ISO-WCX-libwim-x86.dll":L"ISO-WCX-libwim-x64.dll");
+}
+struct DirectModule {
+    HMODULE h=nullptr;
+    ~DirectModule(){if(h)FreeLibrary(h);}
+};
+struct DirectApi {
+    DirectModule dll;
+    bool ready=false;
+    decltype(&wimlib_global_init) init=nullptr;
+    decltype(&wimlib_global_cleanup) cleanup=nullptr;
+    decltype(&wimlib_open_wim) open=nullptr;
+    decltype(&wimlib_free) free_wim=nullptr;
+    decltype(&wimlib_update_image) update=nullptr;
+    decltype(&wimlib_overwrite) overwrite=nullptr;
+    decltype(&wimlib_register_progress_function) progress=nullptr;
+    decltype(&wimlib_get_wim_info) info=nullptr;
+    decltype(&wimlib_iterate_dir_tree) iterate=nullptr;
+    explicit DirectApi(const std::filesystem::path& path) {
+        if(GetModuleHandleW(path.filename().c_str()))return;
+        dll.h=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if(!dll.h)return;
+        std::wstring loaded(32768,L'\0');
+        auto n=GetModuleFileNameW(dll.h,loaded.data(),static_cast<DWORD>(loaded.size()));
+        if(!n||n>=loaded.size())return;
+        loaded.resize(n);
+        std::error_code ec;
+        if(!std::filesystem::equivalent(path,std::filesystem::path(loaded),ec)||ec)return;
+#define DIRECT_BIND(member, symbol) \
+    member=reinterpret_cast<decltype(member)>(GetProcAddress(dll.h,#symbol)); \
+    if(!member)return
+        DIRECT_BIND(init,wimlib_global_init);
+        DIRECT_BIND(cleanup,wimlib_global_cleanup);
+        DIRECT_BIND(open,wimlib_open_wim);
+        DIRECT_BIND(free_wim,wimlib_free);
+        DIRECT_BIND(update,wimlib_update_image);
+        DIRECT_BIND(overwrite,wimlib_overwrite);
+        DIRECT_BIND(progress,wimlib_register_progress_function);
+        DIRECT_BIND(info,wimlib_get_wim_info);
+        DIRECT_BIND(iterate,wimlib_iterate_dir_tree);
+#undef DIRECT_BIND
+        // The surrounding transaction already owns a thread imaging token.
+        ready=init(WIMLIB_INIT_FLAG_DONT_ACQUIRE_PRIVILEGES|
+                   WIMLIB_INIT_FLAG_DEFAULT_CASE_INSENSITIVE)==0;
+    }
+    ~DirectApi(){if(ready)cleanup();}
+    DirectApi(const DirectApi&)=delete;
+};
+void direct_check(int rc,const char* label) {
+    if(rc==WIMLIB_ERR_ABORTED_BY_PROGRESS)throw EditCancelled();
+    if(rc)throw std::runtime_error(std::string(label)+" (libwim "+std::to_string(rc)+")");
+}
+struct DirectWim {
+    DirectApi& a; WIMStruct* p=nullptr;
+    DirectWim(DirectApi& api,const std::filesystem::path& path,int flags):a(api){
+        const int rc=a.open(path.c_str(),flags,&p);
+        if(rc){if(p)a.free_wim(p);direct_check(rc,"open direct WIM");}
+        if(!p)throw std::runtime_error("empty direct WIM handle");
+    }
+    ~DirectWim(){if(p)a.free_wim(p);}
+    DirectWim(const DirectWim&)=delete;
+};
+struct DirectEntry {
+    std::wstring_view path;
+    bool seen=false,exact=false,short_name=false;
+    DWORD attrs=0,links=0,streams=0;
+    static int visit(const struct wimlib_dir_entry* d,void* context) noexcept {
+        auto& x=*static_cast<DirectEntry*>(context);
+        if(!d||!d->full_path||x.seen)return 1;
+        x.seen=true;x.exact=x.path==d->full_path;
+        x.attrs=d->attributes;x.links=d->num_links;x.streams=d->num_named_streams;
+        x.short_name=d->dos_name && *d->dos_name;
+        return 0;
+    }
+};
+bool direct_lookup(DirectWim& w,int index,const std::wstring& path,DirectEntry& entry) {
+    entry.path=path;
+    const int rc=w.a.iterate(w.p,index,path.c_str(),
+        WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED,&DirectEntry::visit,&entry);
+    if(rc==WIMLIB_ERR_PATH_DOES_NOT_EXIST)return false;
+    direct_check(rc,"inspect direct WIM entry");
+    if(!entry.seen)throw EditUnsupported("missing direct WIM entry");
+    return true;
+}
+struct DirectAlias {
+    std::wstring_view name;
+    bool found=false;
+    static int visit(const struct wimlib_dir_entry* d,void* context) noexcept {
+        auto& x=*static_cast<DirectAlias*>(context);
+        if(!d)return 1;
+        for(const auto* candidate:{d->filename,d->dos_name}) {
+            if(!candidate)continue;
+            const auto cmp=CompareStringOrdinal(x.name.data(),
+                static_cast<int>(x.name.size()),candidate,-1,TRUE);
+            if(!cmp)return 1;
+            if(cmp==CSTR_EQUAL)x.found=true;
+        }
+        return 0;
+    }
+};
+bool direct_target(DirectWim& w,int index,const std::wstring& target,bool remove) {
+    std::wstring parent=L"\\";
+    for(auto slash=target.find(L'\\',1);slash!=std::wstring::npos;
+        slash=target.find(L'\\',slash+1)) {
+        parent=target.substr(0,slash);
+        DirectEntry entry{};
+        if(!direct_lookup(w,index,parent,entry)||!entry.exact||
+           !(entry.attrs&FILE_ATTRIBUTE_DIRECTORY)||
+           entry.attrs&FILE_ATTRIBUTE_REPARSE_POINT)return false;
+    }
+    DirectEntry entry{};
+    if(direct_lookup(w,index,target,entry))
+        return entry.exact && !entry.short_name && entry.links==1 && !entry.streams &&
+            !(entry.attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|
+                           FILE_ATTRIBUTE_ENCRYPTED|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_DEVICE));
+    if(remove)return false;
+    // Check DOS aliases as well as long names before creating a new entry.
+    DirectAlias alias{std::wstring_view(target).substr(target.find_last_of(L'\\')+1)};
+    direct_check(w.a.iterate(w.p,index,parent.c_str(),WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN,
+                            &DirectAlias::visit,&alias),"inspect direct WIM aliases");
+    return !alias.found;
+}
+enum wimlib_progress_status direct_progress(enum wimlib_progress_msg message,
+        union wimlib_progress_info* data,void* context) noexcept {
+    auto& cb=*static_cast<Callback*>(context);
+    try {
+        std::lock_guard lock(cb.mutex);
+        unsigned percent=cb.phase_start;
+        if(message==WIMLIB_PROGRESS_MSG_WRITE_STREAMS && data &&
+           data->write_streams.total_bytes) {
+            percent+=static_cast<unsigned>(static_cast<long double>(cb.phase_span)*
+                std::min(data->write_streams.completed_bytes,data->write_streams.total_bytes)/
+                data->write_streams.total_bytes);
+        }
+        cb.notify_locked(percent);
+    }catch(...){cb.cancelled.store(true);}
+    return cb.cancelled.load()?WIMLIB_PROGRESS_STATUS_ABORT:WIMLIB_PROGRESS_STATUS_CONTINUE;
+}
+bool try_direct_wim(const std::filesystem::path& original,EditTransaction& tx,
+        const std::map<unsigned,std::vector<ArchiveChange>>& edits,
+        unsigned images,unsigned boot,Callback& cb) {
+    // All touched indexes must pass the same ordinary-file preflight
+    // BEFORE the single private copy. No image index is added or removed.
+    // The 256-command cap applies to the entire transaction.
+    std::size_t count=0;
+    for(const auto& [index,changes]:edits) {
+        if(!index || index>images || changes.size()>256-count)return false;
+        count+=changes.size();
+    }
+    if(!count)return false;
+    static std::mutex global;
+    std::unique_lock lock(global,std::try_to_lock);
+    if(!lock.owns_lock())return false;
+    const auto dll=direct_dll_path();
+    if(dll.empty())return false;
+    DirectFile dll_guard(dll);
+    if(!dll_guard.pinned_dll())return false;
+    DirectApi a(dll);
+    if(!a.ready)return false;
+    std::vector<std::unique_ptr<DirectFile>> source_guards;
+    struct CommandPlan {
+        unsigned index;
+        bool remove;
+        std::wstring local,target;
+    };
+    std::vector<CommandPlan> plan;
+    source_guards.reserve(count);
+    plan.reserve(count);
+    for(const auto& [index,changes]:edits)for(const auto& change:changes) {
+        cb.tick();
+        if(change.directory)return false;
+        const auto source=change.remove?std::filesystem::path{}:
+            std::filesystem::absolute(change.source);
+        if(!change.remove) {
+            auto guard=std::make_unique<DirectFile>(source);
+            if(!guard->ordinary())return false;
+            no_reparse(source.root_path(),source.relative_path());
+            WIN32_FIND_STREAM_DATA stream{};
+            const HANDLE find=FindFirstStreamW(source.c_str(),FindStreamInfoStandard,&stream,0);
+            if(find==INVALID_HANDLE_VALUE)return false;
+            const bool only_default=std::wstring_view(stream.cStreamName)==L"::$DATA";
+            const BOOL more=FindNextStreamW(find,&stream);
+            const DWORD error=GetLastError();FindClose(find);
+            if(!only_default||more||error!=ERROR_HANDLE_EOF)return false;
+            source_guards.push_back(std::move(guard));
+        }
+        auto target=L"\\"+relative_path(change.path).wstring();
+        std::replace(target.begin(),target.end(),L'/',L'\\');
+        plan.push_back({index,change.remove,source.wstring(),std::move(target)});
+    }
+    struct wimlib_wim_info before{};
+    {
+        DirectWim w(a,original,WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT);
+        direct_check(a.info(w.p,&before),"read direct WIM info");
+        if(before.image_count!=images||before.boot_index!=boot||
+           before.total_parts!=1||before.pipable||before.metadata_only||
+           before.resource_only||before.is_marked_readonly||before.write_in_progress)
+            return false;
+        for(const auto& entry:plan) {
+            cb.tick();
+            if(!direct_target(w,static_cast<int>(entry.index),entry.target,entry.remove))
+                return false;
+        }
+    }
+    tx.assert_source_unchanged();
+    // After this point all errors/cancellation roll back; NEVER retry with
+    // another writer using a partially modified stage.
+    cb.begin_stage(L"Fast WIM: copy private archive",6,50);
+    CopyContext copy{cb,6,50};
+    if(!CopyFileExW(original.c_str(),tx.output.c_str(),&CopyContext::on_progress,
+                    &copy,nullptr,COPY_FILE_FAIL_IF_EXISTS)) {
+        if(cb.cancelled.load())throw EditCancelled();
+        checked(false,"copy private direct WIM");
+    }
+    tx.assert_source_unchanged();
+    {
+        DirectWim w(a,tx.output,WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT|WIMLIB_OPEN_FLAG_WRITE_ACCESS);
+        a.progress(w.p,&direct_progress,&cb);
+        // Group commands by index while retaining their original order.
+        // A single overwrite commits all metadata/resource changes to the
+        // isolated WIM, rather than doing a full archive copy per index.
+        cb.begin_stage(L"Fast WIM: update metadata",56,5);
+        for(std::size_t first=0;first<plan.size();) {
+            std::size_t last=first+1;
+            while(last<plan.size() && plan[last].index==plan[first].index)++last;
+            std::vector<struct wimlib_update_command> commands(last-first);
+            for(std::size_t i=first;i<last;++i) {
+                auto& entry=plan[i];
+                auto& cmd=commands[i-first];
+                if(entry.remove) {
+                    cmd.op=WIMLIB_UPDATE_OP_DELETE;
+                    cmd.delete_.wim_path=entry.target.data();
+                }else {
+                    cmd.op=WIMLIB_UPDATE_OP_ADD;
+                    cmd.add.fs_source_path=entry.local.data();
+                    cmd.add.wim_target_path=entry.target.data();
+                    cmd.add.add_flags=WIMLIB_ADD_FLAG_STRICT_ACLS|
+                        WIMLIB_ADD_FLAG_NORPFIX|WIMLIB_ADD_FLAG_NO_UNSUPPORTED_EXCLUDE;
+                }
+            }
+            cb.tick();
+            direct_check(a.update(w.p,static_cast<int>(plan[first].index),
+                commands.data(),commands.size(),WIMLIB_UPDATE_FLAG_SEND_PROGRESS),
+                "direct WIM update");
+            cb.tick();
+            first=last;
+        }
+        cb.begin_stage(L"Fast WIM: append resources",61,21);
+        // Default overwrite retains integrity table if present; no
+        // REBUILD/RECOMPRESS, and the original file is never opened writable.
+        direct_check(a.overwrite(w.p,0,0),"direct WIM overwrite");
+        cb.tick();
+    }
+    {
+        DirectWim w(a,tx.output,WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT);
+        struct wimlib_wim_info after{};
+        direct_check(a.info(w.p,&after),"reopen direct WIM");
+        if(after.image_count!=before.image_count||after.boot_index!=before.boot_index||
+           after.has_integrity_table!=before.has_integrity_table||
+           after.compression_type!=before.compression_type||
+           after.chunk_size!=before.chunk_size||after.wim_version!=before.wim_version||
+           std::memcmp(after.guid,before.guid,sizeof(before.guid))!=0)
+            throw EditUnsupported("direct WIM changed archive identity or configuration");
+    }
+    tx.assert_source_unchanged();
+    // Common independent WIMGAPI path/content verification and commit below.
+    return true;
+}
+#endif
 }
 void edit_wim(const std::filesystem::path& path,const std::vector<ArchiveChange>& changes,
               const EditProgress& progress,const WimEditStatus& status){
@@ -837,7 +1180,12 @@ void edit_wim(const std::filesystem::path& path,const std::vector<ArchiveChange>
     auto create=api<HANDLE(WINAPI*)(PCWSTR,DWORD,DWORD,DWORD,DWORD,PDWORD)>(m,"WIMCreateFile");auto close=api<Close>(m,"WIMCloseHandle");auto temp=api<BOOL(WINAPI*)(HANDLE,PCWSTR)>(m,"WIMSetTemporaryPath");auto load=api<HANDLE(WINAPI*)(HANDLE,DWORD)>(m,"WIMLoadImage");
     Callback callback{progress,status};
     report(L"Open WIM indexes",5);
-    {
+    bool direct=false;
+#ifdef ISO_WCX_EXPERIMENTAL_WIMLIB
+    if(deleted.empty() && !edits.empty())
+        direct=try_direct_wim(path,tx,edits,images,boot,callback);
+#endif
+    if(!direct) {
         Handle source(create(path.c_str(),GENERIC_READ,OPEN_EXISTING,2,0,nullptr),close);
         const DWORD flags=wim_detail::u32(header,16);const DWORD compression=(flags&0x40000)?2u:(flags&0x20000)?1u:0u;
         if(replace_last_only){
@@ -896,7 +1244,7 @@ void edit_wim(const std::filesystem::path& path,const std::vector<ArchiveChange>
                 std::filesystem::path path;
                 bool complete=false;
                 ~Cleanup() noexcept {
-                    if(!complete)try{remove_tree(path,{},true);}catch(...){}
+                    if(!complete)try{remove_tree(path,{},true);}catch(...) { cleanup_diagnostics::note(cleanup_diagnostics::Stage::wim_expanded,std::current_exception()); }
                 }
             } cleanup{expanded};
             // Loaded/captured WIMGAPI handles must close BEFORE scratch deletion.
@@ -951,6 +1299,7 @@ void edit_wim(const std::filesystem::path& path,const std::vector<ArchiveChange>
             }catch(const EditCancelled&) {
                 throw;
             }catch(const std::exception&) {
+                cleanup_diagnostics::note(cleanup_diagnostics::Stage::wim_expanded,std::current_exception());
                 // Private folder remains under the guarded transaction root.
                 // Never commit while any of its contents survive.
             }

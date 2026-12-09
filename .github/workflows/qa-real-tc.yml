@@ -1,0 +1,146 @@
+name: Real Total Commander 11.58.1 acceptance (QA only)
+on:
+  push:
+    branches: [feature/wimlib-release-audit-20261209]
+    paths:
+      - '.github/workflows/qa-real-tc.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gui:
+    name: Actual Total Commander GUI - ${{ matrix.arch }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
+    steps:
+      # Checkout the current acceptance harness; test the exact pinned B48
+      # package independently verified below, not a newly compiled binary.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require a real interactive Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $session = (Get-Process -Id $PID).SessionId
+          Write-Host "Process session=$session UserInteractive=$([Environment]::UserInteractive)"
+          if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: runner has no interactive desktop; GUI acceptance not performed'
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopProbe {
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern bool CloseDesktop(IntPtr desktop);
+              public static bool IsAvailable() {
+                  IntPtr d = OpenInputDesktop(0, false, 1);
+                  if (d == IntPtr.Zero) return false;
+                  return CloseDesktop(d);
+              }
+          }
+          '@
+          if (-not [DesktopProbe]::IsAvailable()) { throw 'BLOCKED: input desktop unavailable' }
+          Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
+      - name: Verify exact successful B48 CI provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/48233913109" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne 'a690383e00d8aee3822e1c9ed3f102ce72477b53' -or $r.workflow_id -ne 442881137) {
+            throw 'B48 provenance or successful QA missing'
+          }
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-v0.21.3-RC1-B48-FAST-QA-ONLY
+          run-id: 48233913109
+          github-token: ${{ github.token }}
+          path: qa-download
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify packaged files and install GUI test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $plugin = Join-Path $root 'plugin'
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.3-RC1-B48-FAST-QA-ONLY.zip').Path
+          python -c "import hashlib,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.namelist(); assert len(names)==len(set(names)); manifest=dict((n,h) for h,n in (line.split('  ',1) for line in z.read('SHA256SUMS.txt').decode().splitlines())); assert set(names)==set(manifest)|{'SHA256SUMS.txt'}; assert all(hashlib.sha256(z.read(n)).hexdigest()==h for n,h in manifest.items()); print('QA ZIP manifest PASS')" $archive
+          if ($LASTEXITCODE -ne 0) { throw 'QA ZIP integrity failed' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $plugin
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_VERSION=0.21.3 RC1 B48" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          # B48 defaults to async. Ensure no inherited override.
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual TC F5 replace add F7 and Delete ISO/WIM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/real_tc_host.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'small') $env:TC_QA_PLUGIN
+          if ($LASTEXITCODE -ne 0) { throw 'Real Total Commander GUI acceptance failed or blocked' }
+      - name: Actual TC 5 GiB WIM Fast Engine and progress (x64)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/real_tc_fast_wim.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'large') $env:TC_QA_PLUGIN
+          if ($LASTEXITCODE -ne 0) { throw 'Large real-host WIM acceptance failed or blocked' }
+      - name: Retain synthetic GUI evidence only
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-tc-B48-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
+            ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
+            ${{ runner.temp }}/iso-wcx-real-tc/**/benchmark.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,76 @@
+name: Bridge and native UDF paired performance
+on:
+  push:
+    branches: [feature/optical-clone-tail-20261207]
+    paths:
+      - '.github/workflows/qa-udf-paired.yml'
+      - 'qa/benchmark_udf_paired.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 93ee0d41272165f10eee1369322b655815d994e0
+          path: source-b35
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 8bfea9987c0769f952968977177de9c295d235f8
+          path: source-b36
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: bbefc7a8fd761feeef978f88b2d4d37ee826529f
+          path: source-b37
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate benchmark source
+        run: python -m py_compile qa/benchmark_udf_paired.py
+      - name: Build pinned optical-only comparison DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'udf-paired'
+          New-Item -ItemType Directory $root | Out-Null
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $expected = @{35='93ee0d41272165f10eee1369322b655815d994e0';36='8bfea9987c0769f952968977177de9c295d235f8';37='bbefc7a8fd761feeef978f88b2d4d37ee826529f'}
+          foreach ($n in 35,36,37) {
+            $source = "source-b$n"
+            $build = Join-Path $root "build-b$n"
+            $actual = (git -C $source rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $expected[$n]) { throw 'Wrong source commit' }
+            cmake -S $source -B $build -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 "-DISO_WCX_BUILD_NUMBER=$n" -DISO_WCX_EXPERIMENTAL_WIMLIB=OFF -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+            if ($LASTEXITCODE -ne 0) { throw "Configuration failed B$n" }
+            cmake --build $build --config Release --target ISO-WCX wcx_iso_edit_runner disc_inspect --parallel 2
+            if ($LASTEXITCODE -ne 0) { throw "Build failed B$n" }
+            Get-FileHash (Join-Path $build 'Release/ISO-WCX.wcx64') -Algorithm SHA256
+          }
+      - name: Paired bridge and 1000-file UDF comparisons
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $b35 = Join-Path $env:QA_ROOT 'build-b35/Release/ISO-WCX.wcx64'
+          $b36 = Join-Path $env:QA_ROOT 'build-b36/Release/ISO-WCX.wcx64'
+          $b37 = Join-Path $env:QA_ROOT 'build-b37/Release/ISO-WCX.wcx64'
+          $runner = Join-Path $env:QA_ROOT 'build-b37/Release/wcx_iso_edit_runner.exe'
+          $inspector = Join-Path $env:QA_ROOT 'build-b37/Release/disc_inspect.exe'
+          python -u qa/benchmark_udf_paired.py $b35 $b36 $b37 $runner $inspector (Join-Path $env:QA_ROOT 'paired') (Join-Path $pwd 'udf-paired.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Paired comparison failed' }
+      - name: Retain benchmark
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bridge-native-udf-B35-B36-B37-x64
+          path: udf-paired.json
+          if-no-files-found: warn
+          retention-days: 30

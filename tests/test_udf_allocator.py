@@ -309,11 +309,52 @@ def fragmented_large_file(editor, inspector, root):
           'last-run in-place growth, overflow rollback and shrink', flush=True)
 
 
+def mixed_readback_buffers(editor,inspector,root):
+    """One verification session handles mixed inline, external and empty files."""
+    image=root/'mixed-readback.udf'
+    image.write_bytes(bitmap_image())
+    payloads={
+        'A-EXTERNAL.BIN':bytes(range(256))*40+b'END',
+        'B-INLINE.BIN':b'small',
+        'C-EMPTY.BIN':b'',
+        'D-EXTERNAL.BIN':bytes(range(255,-1,-1))*81+b'!',
+        'E-ONE.BIN':b'X',
+    }
+    sources={}
+    args=[image,'batch']
+    for name,data in payloads.items():
+        source=root/f'mixed-{name}'
+        source.write_bytes(data)
+        sources[name]=source
+        args.extend(('add',name,source))
+    run(editor,*args)
+    target=root/'mixed-readback-created'
+    run(inspector,image,'--extract',target)
+    for name,data in payloads.items():
+        assert (target/name).read_bytes()==data
+    assert (target/'hello').read_bytes()==b'world'
+    # Existing-only replacement reuses a single reader for nonmonotonic
+    # on-disk extents and checks zero-length content without stale buffers.
+    for name,data in list(payloads.items()):
+        payloads[name]=data[::-1]
+        sources[name].write_bytes(payloads[name])
+    args=[image,'batch']
+    for name in reversed(list(payloads)):
+        args.extend(('add',name,sources[name]))
+    run(editor,*args)
+    target=root/'mixed-readback-replaced'
+    run(inspector,image,'--extract',target)
+    for name,data in payloads.items():
+        assert (target/name).read_bytes()==data
+    assert (target/'hello').read_bytes()==b'world'
+    assert not list(root.glob('.iso-wcx-edit-*'))
+
 def main(editor,inspector):
     with tempfile.TemporaryDirectory(prefix='iso-wcx-udf-allocator-') as temp:
         root=pathlib.Path(temp)
         external_directory_spill(editor,inspector,root)
         fragmented_large_file(editor,inspector,root)
+        mixed_readback_buffers(editor,inspector,root)
         image=root/'test.udf'
         source=root/'new.dat'
         cases=[

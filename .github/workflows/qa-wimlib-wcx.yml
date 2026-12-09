@@ -1,0 +1,187 @@
+name: Universal Fast Edit integrated WCX QA
+on:
+  push:
+    branches: [feature/fast-edit-engine-v0213-20261206, feature/iso-panel-metadata-cache-20261207, feature/wim-cache-hardening-20261207, feature/optical-clone-tail-20261207]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'qa/wimlib_wcx_driver.cpp'
+      - 'qa/wimlib_direct_probe.py'
+      - 'qa/real_tc_fast_wim.py'
+      - 'qa/real_tc_host.py'
+      - 'qa/tc_journal.py'
+      - 'qa/test_tc_journal.py'
+      - 'qa/package_fast_wim.py'
+      - 'pluginst-preview.inf.in'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.txt'
+      - '.github/workflows/qa-wimlib-wcx.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wim-integrated-wcx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  integrated:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            platform: Win32
+            suffix: wcx
+            upstream: i686
+            sha256: 3739eb2291b9a86d2fcc2914c4b2b53317c045de214782e46588ed8350371905
+          - arch: x64
+            platform: x64
+            suffix: wcx64
+            upstream: x86_64
+            sha256: 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check real-host acceptance scripts
+        run: |
+          python -m py_compile qa/real_tc_fast_wim.py qa/real_tc_host.py qa/package_fast_wim.py qa/tc_journal.py qa/test_tc_journal.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python qa/test_tc_journal.py
+      - name: Download pinned upstream source and binary for QA only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'wimlib-direct'
+          New-Item -ItemType Directory $root | Out-Null
+          $base = 'https://wimlib.net/downloads/'
+          $archive = 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip'
+          $zip = Join-Path $root $archive
+          $src = Join-Path $root 'wimlib-1.14.5.tar.gz'
+          # Published checksums: https://wimlib.net/forums/viewtopic.php?p=2219
+          Invoke-WebRequest -Uri ($base + $archive) -OutFile $zip -TimeoutSec 120
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Upstream binary hash mismatch' }
+          Invoke-WebRequest -Uri ($base + 'wimlib-1.14.5.tar.gz') -OutFile $src -TimeoutSec 120
+          if ((Get-FileHash $src -Algorithm SHA256).Hash.ToLowerInvariant() -ne '84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194') { throw 'Upstream source hash mismatch' }
+          Expand-Archive $zip (Join-Path $root 'bin')
+          tar -xzf $src -C $root
+          if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed' }
+          $header = @(Get-ChildItem (Join-Path $root 'wimlib-1.14.5') -Filter wimlib.h -Recurse -File)
+          if ($header.Count -ne 1) { throw 'Ambiguous upstream header' }
+          $dll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'libwim-*.dll' -Recurse -File)
+          if ($dll.Count -ne 1) { throw 'Expected exactly one upstream libwim DLL' }
+          Get-FileHash $dll[0].FullName -Algorithm SHA256
+          "QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_HEADER=$($header[0].DirectoryName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "QA_DLL=$($dll[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build actual RC WCX with optional backend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build-fast -G "Visual Studio 18 2026" -A ${{ matrix.platform }} -DISO_WCX_CXX_STANDARD=26 -DISO_WCX_RC_NUMBER=1 -DISO_WCX_BUILD_NUMBER=${{ github.run_number }} -DISO_WCX_EXPERIMENTAL_WIMLIB=ON "-DISO_WCX_WIMLIB_INCLUDE_DIR=$env:QA_HEADER" -DBUILD_TESTING=ON -DISO_WCX_BUILD_DEV_TOOLS=ON
+          if ($LASTEXITCODE -ne 0) { throw 'WCX configuration failed' }
+          cmake --build build-fast --config Release --target ISO-WCX archive_edit_fixture disc_inspect wcx_iso_edit_runner wcx_packed_smoke optical_edit_guard_tests optical_extent_index_tests image_stage_clone_tail_tests edit_transaction_source_identity_tests wim_panel_cache_windows_tests iso_panel_cache_windows_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
+          $plugin = (Resolve-Path 'build-fast/Release/ISO-WCX.${{ matrix.suffix }}').Path
+          $runtime = Join-Path (Split-Path $plugin) 'ISO-WCX-libwim-${{ matrix.arch }}.dll'
+          Copy-Item $env:QA_DLL $runtime
+          "QA_PLUGIN=$plugin" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: ISO and UDF regression including actual WCX ABI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pattern = '^(iso_transactional_edit|udf_bridge_same_length_edit|universal_iso_udf_boot_preserving_edit|udf_stage_clone_sparse_parity|udf_type1_native_resize_delete|udf_type1_atomic_batch_create|udf_type1_atomic_mixed_batch|universal_optical_protected_region_guard|iso_extent_index_exhaustive_parity|optical_clone_unaligned_tail|iso_wim_source_ntfs_identity_and_mutation_guard|wim_panel_metadata_cache_identity_and_invalidation|iso_panel_metadata_cache_identity_and_invalidation|wcx_iso_f5_padded_add_replace_delete|wcx_readonly_udf_bridge_f5_reopen_extract)$'
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
+          $env:ISO_WCX_QA_EXPECT_ASYNC = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
+          if ($LASTEXITCODE -ne 0) { throw 'Default async ISO/UDF regression failed' }
+          $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Forced buffered ISO regression failed' }
+          Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          $env:ISO_WCX_OPTICAL_ASYNC_VERIFY = '0'
+          $env:ISO_WCX_QA_EXPECT_ASYNC = '0'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R $pattern
+          if ($LASTEXITCODE -ne 0) { throw 'Forced serial optical regression failed' }
+          $env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE = '1'
+          ctest --test-dir build-fast -C Release --no-tests=error --output-on-failure -R '^(iso_transactional_edit|udf_bridge_same_length_edit|wcx_iso_f5_padded_add_replace_delete)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Forced serial buffered ISO regression failed' }
+          Remove-Item Env:ISO_WCX_ISO_FORCE_BUFFERED_STAGE
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY
+          Remove-Item Env:ISO_WCX_QA_EXPECT_ASYNC
+      - name: Compile matching WCX ABI driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $exe = Join-Path $env:QA_ROOT 'wcx-driver.exe'
+          $source = Join-Path $pwd 'qa\wimlib_wcx_driver.cpp'
+          $cmd = Join-Path $env:QA_ROOT 'compile-driver.cmd'
+          @(
+            '@echo off'
+            ('call "' + $vcvars + '" ${{ matrix.arch }}')
+            'if errorlevel 1 exit /b 1'
+            ('cl /nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE "' + $source + '" /Fe:"' + $exe + '"')
+            'exit /b %errorlevel%'
+          ) | Set-Content $cmd -Encoding ascii
+          cmd.exe /d /c $cmd
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'WCX driver compile failed' }
+      - name: Validate actual WCX exports and independent DISM readback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -u qa/wimlib_direct_probe.py (Join-Path $env:QA_ROOT 'wcx-driver.exe') $env:QA_PLUGIN (Join-Path $env:QA_ROOT 'fixture') --wcx
+          if ($LASTEXITCODE -ne 0) { throw 'Integrated WCX direct engine QA failed' }
+      - name: Verify exact RC version resources
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/test_rc_version.ps1 -Arch ${{ matrix.platform }} -ExpectedBuild ${{ github.run_number }} -ExpectedRC 1 -BuildDirectory build-fast
+      - name: Stage only tested WCX and pinned upstream inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory qa-input | Out-Null
+          Copy-Item -LiteralPath $env:QA_PLUGIN -Destination qa-input/
+          Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5-windows-${{ matrix.upstream }}-bin.zip') -Destination qa-input/
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            Copy-Item -LiteralPath (Join-Path $env:QA_ROOT 'wimlib-1.14.5.tar.gz') -Destination qa-input/
+          }
+      - name: Retain exact QA build inputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: fast-wim-input-${{ matrix.arch }}
+          path: qa-input/
+          if-no-files-found: error
+          retention-days: 3
+  package:
+    name: Combined ISO UDF WIM QA package (not a release)
+    needs: integrated
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fast-wim-input-*
+          path: inputs
+          merge-multiple: true
+      - name: Build and verify experimental QA ZIP
+        run: |
+          set -euo pipefail
+          python -u qa/package_fast_wim.py --x86 inputs/ISO-WCX.wcx --x64 inputs/ISO-WCX.wcx64 --upstream inputs --build "${{ github.run_number }}" --output "ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY.zip"
+      - name: Upload QA-only ZIP; never publish a release
+        uses: actions/upload-artifact@v7
+        with:
+          name: ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY
+          path: ISO-WCX-v0.21.3-RC1-B${{ github.run_number }}-FAST-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 7
+

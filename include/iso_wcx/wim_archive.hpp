@@ -19,10 +19,12 @@ namespace iso_wcx {
 class WimArchive final {
 public:
     // selected_index != 0 restricts verification to one image index.
-    // The default continues to enumerate all indexes for Total Commander.
+    // Only explicit panel opens may reuse a bounded, identity-checked
+    // metadata snapshot. Verification and independent readers never do.
     explicit WimArchive(const std::filesystem::path& image,
                         std::uint32_t selected_index = 0,
-                        ArchiveOpenProgress open_progress = {});
+                        ArchiveOpenProgress open_progress = {},
+                        bool use_panel_cache = false);
     ~WimArchive();
     WimArchive(const WimArchive&) = delete;
     WimArchive& operator=(const WimArchive&) = delete;

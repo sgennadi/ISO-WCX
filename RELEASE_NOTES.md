@@ -1,49 +1,46 @@
-# ISO-WCX v0.21.1 — Guarded ISO/WIM Editing and Modern Total Commander Integration
+# ISO-WCX v0.21.3 — Fast ISO/UDF and WIM
 
-Stable Core update for Windows Total Commander Win32/x64, built using
-Visual Studio 2026 / experimental C++26 draft mode. The native WCX
-plug-ins ship together in one installable ZIP. No setup EXE, external
-mount service, standalone parser DLL or third-party runtime is needed.
+Stable-channel candidate; publication requires the full release matrix,
+real Total Commander installer/host acceptance, license review and
+independent offline signature. This source is not a published release.
 
-## Changes since v0.21.0
+## Changes since v0.21.2 candidate (also includes its v0.21.1 improvements)
 
-- **ISO F5/Delete safeguards:** transactional edits for compatible
-  ISO9660/Joliet layouts with independent xorriso regression verification
-  of preserved BIOS/EFI El Torito catalog and boot payloads in synthetic
-  test media. Unsupported Rock Ridge and unrecognized/hybrid boot
-  configurations are refused rather than rewritten.
-- **WIM editing and rollback:** selective WIMGAPI Apply/Capture changes,
-  verified readback and ACL-aware removal of temporary
-  `.iso-wcx-edit-*` / `expanded` content on success and cancellation.
-  Multi-gigabyte `install.wim` still requires substantial time/disk.
-- **WCX association repair:** capabilities mask 159, local registration
-  audit and guarded offline repair of owned ISO/WIM/UDF entries, with
-  a backup of `wincmd.ini` and separate explicit consent to replace a
-  legacy ISO handler. Unrelated WCX registrations remain untouched.
-- **Updater and UI:** Stable/Preview channel selector, modern native
-  Windows Task Dialogs, a separate Open installer / Later choice after
-  SHA-256 verification, in-process F5 dispatch counters and improved
-  Configure usability on high-DPI Windows displays.
-- **Verification:** Win32/x64 VS2026 C++26 and C++20 tests, Linux C++26
-  and C++20, ISO/WIM/UDF, QEMU/virtual media, sanitizers, installer
-  checks and SHA-256 manifest. No Preview ZIP is auto-installed.
+- ISO/UDF: guarded single-pass staging for eligible existing extents,
+  bounded ownership lookup, asynchronous exact protected-range readback
+  on Windows by default, and serial fallback. No weakening of verification.
+- ISO and WIM panel metadata caches with source identity and sharing checks.
+- WIM: optional dynamically loaded wimlib 1.14.5 for eligible ordinary-file
+  add/replace/delete, including batches across indexes in one transaction.
+  Original archive remains unchanged until independent WIMGAPI readback
+  succeeds. Missing/incompatible DLL or unsupported edit uses the native
+  engine where supported; failure after staging rolls back.
+- Preserve cancellation, progress, boot index, WIM identity, integrity
+  configuration and unrelated indexes. No DISM executable at runtime.
+- One x86+x64 ZIP; pinned library DLLs, upstream source archive, notices
+  and local rebuild instructions included. No setup EXE, CMD or PS1.
+- Retain protected signed-updater and release publication rules.
 
-## Important limitations
+B48 RC was tested through actual WCX exports, real Total Commander
+11.58.1 x86/x64, 5+ GiB WIM operations, independent DISM, and exact
+package validation. These results are not a substitute for tests on
+the newly compiled Stable-channel candidate.
 
-**Stable means a tested core and distribution, not universal ISO/UDF,
-WIM, NTFS or ext4 write support.** The bootability of *actual customer*
-Windows/WinPE ISO images after edits has not been field-tested or
-certified. Use a disposable copy and independently test BIOS/UEFI
-booting before deployment. Unsupported layouts fail closed.
-WIM still relies on Windows WIMGAPI Apply/Capture, not instantaneous
-metadata-only modification; ESD/SWM and arbitrary NTFS/ext4 writes
-remain unsupported. See PREVIEW.md for the safety matrix.
+## Limitations
+
+ESD and SWM remain read-only. Directory/index operations and unsupported
+direct edits use the existing native engine where supported. The tested
+ISO/UDF write profiles remain bounded; this is not a universal remasterer.
+Keep sufficient NTFS free space and use disposable copies. BIOS/UEFI boot
+compatibility is not universally certified. Optional local wimlib rebuilds
+must retain compatibility and an explicit compile-time SHA256 pin; see
+WIMLIB-REBUILD.md. License notices and source accompany the library.
 
 ## Installation
 
-Download `ISO-WCX-v0.21.1.zip` and `SHA256SUMS.txt` from
-https://github.com/sgennadi/ISO-WCX/releases/tag/v0.21.1 .
-Verify the SHA-256 manifest, open ZIP in Total Commander, confirm WCX
-installation and restart Total Commander. Includes `ISO-WCX.wcx`
-(Win32) and `ISO-WCX.wcx64` (x64).
-All previous release tags/assets are preserved.
+Once published, download ISO-WCX-v0.21.3.zip and its SHA256SUMS.txt and
+SHA256SUMS.txt.sig from https://github.com/sgennadi/ISO-WCX/releases/latest .
+Verify the manifest signature with an independently trusted public key,
+then the exact ZIP digest. Open the ZIP in Total Commander, confirm the
+plugin installation and restart all Total Commander instances. Older
+release tags and assets remain unchanged.

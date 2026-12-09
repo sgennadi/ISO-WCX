@@ -15,7 +15,7 @@ import sys
 import tempfile
 import zipfile
 
-FILES = frozenset({
+COMMON_FILES = frozenset({
     "ISO-WCX.wcx",
     "ISO-WCX.wcx64",
     "pluginst.inf",
@@ -23,12 +23,24 @@ FILES = frozenset({
     "INSTALL_RU.txt",
     "INSTALL_EN.txt",
     "THIRD_PARTY_NOTICES.txt",
-    "ISO-WCX-F5-Repair.ps1",
+    "LICENSE",
 })
+PREVIEW_FILES = COMMON_FILES | {"ISO-WCX-F5-Repair.ps1"}
+STABLE_FILES = COMMON_FILES | {"RELEASE_NOTES.md", "CHANGELOG.md"}
+FILES = PREVIEW_FILES  # Retain the original Preview fixture alias.
 MACHINES = {"ISO-WCX.wcx": (0x014C, 0x010B),
             "ISO-WCX.wcx64": (0x8664, 0x020B)}
+FAST_MACHINES = {"ISO-WCX-libwim-x86.dll": (0x014C, 0x010B),
+                 "ISO-WCX-libwim-x64.dll": (0x8664, 0x020B)}
+FAST_PINS = {
+    "ISO-WCX-libwim-x86.dll": "a79b428fea9d1bded38a45eab854bd72f0a31fd878c0d3132cfdfd4899498053",
+    "ISO-WCX-libwim-x64.dll": "ba853ee1e3fc5f5798581f02e8e066ba07a0a2375f0bf444fe981431fd508495",
+    "wimlib-1.14.5.tar.gz": "84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194",
+}
+FAST_STABLE_FILES = STABLE_FILES | set(FAST_PINS) | {"WIMLIB-NOTICES.txt", "WIMLIB-REBUILD.md"}
 REQUIRED_EXTENSIONS = frozenset({"iso", "udf", "wim", "esd", "swm",
-                                 "fdi", "hdi", "nhd"})
+                                 "flp", "bif", "imz"})
+PREVIEW_EXTENSIONS = frozenset({"fdi", "hdi", "nhd"})
 
 
 def check_pe(blob: bytes, name: str) -> None:
@@ -43,7 +55,7 @@ def check_pe(blob: bytes, name: str) -> None:
     assert size_optional >= 2 and offset + 24 + size_optional <= len(blob), (
         f"{name}: incomplete optional header")
     magic = struct.unpack_from("<H", blob, offset + 24)[0]
-    expected_machine, expected_magic = MACHINES[name]
+    expected_machine, expected_magic = (MACHINES | FAST_MACHINES)[name]
     assert machine == expected_machine and magic == expected_magic, (
         f"{name}: wrong architecture machine=0x{machine:04X} "
         f"optional=0x{magic:04X}")
@@ -56,8 +68,8 @@ def check_inf(payload: bytes, version: str, rc: int, build: int) -> None:
     assert config.has_section("plugininstall"), "Missing [plugininstall] section"
     settings = config["plugininstall"]
     assert settings.get("version") == version, "Installer version mismatch"
-    label = f"v{version} RC{rc} (Build {build})"
-    assert label in settings.get("description", ""), "Incorrect RC/build in INF"
+    label = f"v{version} RC{rc} (Build {build})" if rc else f"v{version} Stable"
+    assert label in settings.get("description", ""), "Incorrect RC/build or Stable label in INF"
     assert settings.get("type", "").lower() == "wcx", "Incorrect plugin type"
     assert settings.get("file") == "ISO-WCX.wcx", "Wrong primary plugin filename"
     assert settings.get("defaultdir") == "ISO-WCX", "Wrong install directory"
@@ -65,16 +77,21 @@ def check_inf(payload: bytes, version: str, rc: int, build: int) -> None:
                   for x in settings.get("defaultextension", "").split(",")]
     assert all(extensions) and len(set(extensions)) == len(extensions), (
         "Missing/duplicate default extensions")
-    assert REQUIRED_EXTENSIONS.issubset(extensions), (
-        "Required ISO/WIM and legacy Preview associations are missing")
+    expected = REQUIRED_EXTENSIONS | (PREVIEW_EXTENSIONS if rc else frozenset())
+    assert expected.issubset(extensions), "Required ISO/WIM and legacy associations are missing"
+    if not rc:
+        assert not PREVIEW_EXTENSIONS.intersection(extensions), "Preview-only associations in Stable INF"
 
 
 def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
+    assert rc >= 0 and build >= 0 and (rc > 0 or build == 0), "Invalid channel/build identity"
+    fast = not rc and version == '0.21.3'
+    expected_files = PREVIEW_FILES if rc else FAST_STABLE_FILES if fast else STABLE_FILES
     # Validate the actual distributable ZIP, not only uncompressed CI outputs.
     with zipfile.ZipFile(path) as package:
         entries = package.infolist()
         names = [entry.filename for entry in entries]
-        assert len(entries) == len(FILES) and set(names) == FILES, (
+        assert len(entries) == len(expected_files) and set(names) == expected_files, (
             f"Unexpected installer files: {names}")
         assert len({name.casefold() for name in names}) == len(names), (
             "Duplicate or ambiguous ZIP entries")
@@ -88,6 +105,14 @@ def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
         assert package.testzip() is None, "ZIP CRC integrity verification failed"
         for name in MACHINES:
             check_pe(package.read(name), name)
+        if fast:
+            for name in FAST_MACHINES:
+                check_pe(package.read(name), name)
+            for name, expected in FAST_PINS.items():
+                assert hashlib.sha256(package.read(name)).hexdigest() == expected, (
+                    f"Untrusted Fast WIM dependency: {name}")
+            notices = package.read("WIMLIB-NOTICES.txt")
+            assert b"LGPL" in notices and b"COPYING" in notices, "Missing wimlib notices"
         check_inf(package.read("pluginst.inf"), version, rc, build)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return digest
@@ -112,7 +137,7 @@ def selftest() -> None:
         f"description=ISO-WCX v{version} RC{rc} (Build {build})\n"
         f"version={version}\ntype=wcx\nfile=ISO-WCX.wcx\n"
         "defaultdir=ISO-WCX\n"
-        "defaultextension=iso,udf,wim,esd,swm,fdi,hdi,nhd\n"
+        "defaultextension=iso,udf,wim,esd,swm,flp,bif,imz,fdi,hdi,nhd\n"
     ).encode()
     with tempfile.TemporaryDirectory(prefix="iso-wcx-package-check-") as folder:
         good = pathlib.Path(folder) / "valid.zip"
@@ -142,7 +167,59 @@ def selftest() -> None:
             assert "RC/build" in str(error)
         else:
             raise AssertionError("Verifier accepted incorrect RC metadata")
-    print("PASS: installer ZIP verifier self-tests")
+        stable_inf = inf.replace(f"RC{rc} (Build {build})".encode(), b"Stable").replace(b",fdi,hdi,nhd", b"")
+        stable = pathlib.Path(folder) / "stable.zip"
+
+        def write_stable(entries=STABLE_FILES, settings=stable_inf, *, swap=False,
+                         symlink=False):
+            with zipfile.ZipFile(stable, "w") as z:
+                for name in sorted(entries):
+                    if symlink and name == "LICENSE":
+                        entry = zipfile.ZipInfo(name)
+                        entry.create_system = 3
+                        entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                        z.writestr(entry, "somewhere")
+                    else:
+                        machine = ("ISO-WCX.wcx64" if swap and name == "ISO-WCX.wcx"
+                                   else name)
+                        payload = (fake_pe(*MACHINES[machine]) if name in MACHINES
+                                   else settings if name == "pluginst.inf" else b"fixture")
+                        z.writestr(name, payload)
+
+        def refuse(expected, version_arg=version, rc_arg=0, build_arg=0):
+            try:
+                verify(stable, version_arg, rc_arg, build_arg)
+            except AssertionError as error:
+                assert expected in str(error), str(error)
+            else:
+                raise AssertionError(f"Verifier accepted invalid Stable ZIP: {expected}")
+
+        write_stable()
+        assert len(verify(stable, version, 0, 0)) == 64
+        refuse("version mismatch", version_arg="0.21.4")
+        refuse("Unexpected installer files", version_arg="0.21.3")
+        refuse("Invalid channel/build", build_arg=123)
+        refuse("Unexpected installer files", rc_arg=1, build_arg=123)
+        write_stable(STABLE_FILES - {"LICENSE"})
+        refuse("Unexpected installer files")
+        write_stable(STABLE_FILES | {"setup.exe"})
+        refuse("Unexpected installer files")
+        write_stable(STABLE_FILES | {"untrusted.dll"})
+        refuse("Unexpected installer files")
+        write_stable(STABLE_FILES | {"ISO-WCX-F5-Repair.ps1"})
+        refuse("Unexpected installer files")
+        write_stable(settings=inf)
+        refuse("Stable label")
+        write_stable(settings=stable_inf.replace(b"flp,bif,imz", b"flp,bif,imz,fdi"))
+        refuse("Preview-only associations")
+        write_stable(settings=stable_inf.replace(b",imz", b""))
+        refuse("Required ISO/WIM")
+        write_stable(swap=True)
+        refuse("wrong architecture")
+        write_stable(symlink=True)
+        refuse("Unsafe, empty or oversized")
+        print("PASS: Stable ZIP positive and 12 negative cases")
+    print("PASS: Preview and Stable installer ZIP verifier self-tests")
 
 
 if __name__ == "__main__":

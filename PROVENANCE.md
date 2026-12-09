@@ -48,3 +48,31 @@ https://sourceware.org/bzip2/ and its upstream license.
   CHS/data length; it never treats an invalid headered image as a raw
   disk. FDI FAT floppy and MBR/GPT partitioned HDI/NHD are read-only.
   PC-98 native partitions require a separate strictly validated parser.
+
+## v0.21.2 candidate: dependency source audit
+
+The following checks record source identity and license-document evidence.
+They do not establish ownership of every contribution or grant a new license.
+
+| Component | Reviewed source | Evidence |
+| --- | --- | --- |
+| zlib | 1.3.1 archive | CMake requires the pinned SHA-256; upstream notice is in THIRD_PARTY_NOTICES.txt. |
+| bzip2 | 1.0.8 archive | CMake requires the pinned SHA-256; upstream notice is in THIRD_PARTY_NOTICES.txt. |
+| libchdr | commit `47d794151b2b64f6aba60304e6480f4f5a2bc24b` | The BSD-3-Clause license and bundled LZMA 26.02 license at the pinned revision match the notices in this repository. The bundled miniz 3.1.2, Zstandard 1.5.7 and dr_flac locations are identified in the same revision. |
+| tiny-AES-c | commit `23856752fbd139da0b8ca6e471a13d5bcc99a08d` | The vendored aes.c, aes.h and UNLICENSE.txt match the three upstream Git blobs exactly. The local mds_aes.c wrapper selects AES-256 ECB for existing image-format interoperability. |
+| Embedded universal diagnostics | existing shared module referenced in docs/operation-diagnostics.md | Both vendored C++ files match the corresponding shared-module files. Source identity is confirmed; explicit redistribution authorization for this component still requires owner review. |
+
+The shared diagnostics source's separate repository does not declare a
+license. Common repository ownership and matching source bytes are not a
+substitute for explicit license/rights confirmation. Do not treat the
+project-level BSD license or this audit as resolving that outstanding
+question. The legacy ISO.WCX 1.7.6 permission requirement above also
+remains unchanged. Review all remaining third-party notices and upstream
+source provenance before signed Stable publication.
+
+The offline dependency regression records the checked source identities
+and expected pinned CMake references. It makes no network requests and
+does not assert that a legal review has passed. When intentionally
+updating dependencies or synchronizing vendored source, review their
+license and provenance, update the notices and test identities in the
+same change.
