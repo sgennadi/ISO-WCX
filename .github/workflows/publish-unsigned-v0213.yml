@@ -1,0 +1,232 @@
+# Explicit one-version exception authorized by the maintainer.
+# Signed publication and pinned-key verification remain unchanged.
+name: Publish unsigned v0.21.3 after exact TC acceptance
+on:
+  workflow_run:
+    workflows: ['ISO-WCX Stable v0.21.3']
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Stable v0.21.3 candidate run on main
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: iso-wcx-signed-stable-publish
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.provenance.outputs.run_id }}
+      commit: ${{ steps.provenance.outputs.commit }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate exact successful main candidate
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.build_run_id }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          python3 tests/test_release_metadata.py 0.21.3
+          workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stable-release.yml" --jq '.id')"
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/stable-run.json"
+          python3 tools/validate-release-candidate.py run --run-json "$RUNNER_TEMP/stable-run.json" --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --main-sha "$main_sha" --workflow-id "$workflow_id" --run-id "$BUILD_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" --paginate --slurp > "$RUNNER_TEMP/stable-artifacts.json"
+          python3 tools/validate-release-candidate.py artifacts --pages "$RUNNER_TEMP/stable-artifacts.json" --name ISO-WCX-Installable-v0.21.3-Stable
+          if gh release view v0.21.3 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          printf 'run_id=%s\ncommit=%s\n' "$BUILD_RUN_ID" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.3-Stable
+          run-id: ${{ steps.provenance.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: release-asset
+      - name: Verify exact candidate package
+        id: verify
+        run: |
+          set -euo pipefail
+          digest="$(python3 tools/verify-unsigned-v0213.py release-asset "$GITHUB_SHA")"
+          python3 tests/test_installer_zip.py release-asset/ISO-WCX-v0.21.3.zip 0.21.3 0 0
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+  gui:
+    needs: candidate
+    name: Actual TC INF installation - ${{ matrix.arch }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.candidate.outputs.commit }}
+          persist-credentials: false
+      - name: Require a real interactive Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $session = (Get-Process -Id $PID).SessionId
+          Write-Host "Process session=$session UserInteractive=$([Environment]::UserInteractive)"
+          if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: runner has no interactive desktop; GUI acceptance not performed'
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopProbe {
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern bool CloseDesktop(IntPtr desktop);
+              public static bool IsAvailable() {
+                  IntPtr d = OpenInputDesktop(0, false, 1);
+                  if (d == IntPtr.Zero) return false;
+                  return CloseDesktop(d);
+              }
+          }
+          '@
+          if (-not [DesktopProbe]::IsAvailable()) { throw 'BLOCKED: input desktop unavailable' }
+          Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.3-Stable
+          run-id: ${{ needs.candidate.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: qa-download
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify exact unsigned candidate for GUI acceptance
+        shell: pwsh
+        env:
+          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
+          CANDIDATE_COMMIT: ${{ needs.candidate.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $digest = python tools/verify-unsigned-v0213.py qa-download $env:CANDIDATE_COMMIT
+          if ($LASTEXITCODE -ne 0 -or $digest -cne $env:EXPECTED_DIGEST) { throw 'Candidate identity mismatch' }
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.3.zip').Path
+          python tests/test_installer_zip.py $archive 0.21.3 0 0
+          if ($LASTEXITCODE -ne 0) { throw 'Stable ZIP verification failed' }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_VERSION=0.21.3" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_EXPECTED_SHA256=$digest" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual TC INF installer and post-restart ISO/WIM edits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile qa/real_tc_inf_install.py
+          if ($LASTEXITCODE -ne 0) { throw 'INF test syntax failure' }
+          python -u qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.3.zip').Path (Resolve-Path 'qa').Path
+          if ($LASTEXITCODE -ne 0) { throw 'Exact candidate INF acceptance failed or blocked' }
+      - name: Retain synthetic GUI evidence only
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-tc-unsigned-v0213-inf-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
+            ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
+            ${{ runner.temp }}/iso-wcx-real-tc/**/benchmark.json
+          if-no-files-found: warn
+          retention-days: 14
+  publish:
+    needs: [candidate, gui]
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main'
+    environment: stable-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.candidate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.3-Stable
+          run-id: ${{ needs.candidate.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: release-asset
+      - name: Publish exact accepted ZIP without a publisher signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+          CANDIDATE_COMMIT: ${{ needs.candidate.outputs.commit }}
+          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          [[ "$CANDIDATE_COMMIT" == "$GITHUB_SHA" ]]
+          digest="$(python3 tools/verify-unsigned-v0213.py release-asset "$CANDIDATE_COMMIT")"
+          [[ "$digest" == "$EXPECTED_DIGEST" ]]
+          python3 tests/test_installer_zip.py release-asset/ISO-WCX-v0.21.3.zip 0.21.3 0 0
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$main_sha" == "$CANDIDATE_COMMIT" ]]
+          if gh release view v0.21.3 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v0.21.3 -f sha="$CANDIDATE_COMMIT" >/dev/null
+          { printf 'UNSIGNED release. SHA-256 checks integrity, not publisher identity. Pinned-key updaters will not accept this release.\n\n'; cat RELEASE_NOTES.md; } > "$RUNNER_TEMP/release-notes.md"
+          gh release create v0.21.3 --verify-tag release-asset/ISO-WCX-v0.21.3.zip release-asset/SHA256SUMS.txt --title 'ISO-WCX v0.21.3' --notes-file "$RUNNER_TEMP/release-notes.md" --latest

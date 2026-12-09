@@ -1,8 +1,11 @@
 # ISO-WCX v0.21.3 — Fast ISO/UDF and WIM
 
 Stable-channel candidate; publication requires the full release matrix,
-real Total Commander installer/host acceptance, license review and
-independent offline signature. This source is not a published release.
+real Total Commander installer/host acceptance and license review. Signed
+publication requires an independent offline signature. A separate,
+maintainer-authorized unsigned v0.21.3-only route retains the same
+protected publication and exact acceptance gates. This source is not a
+published release.
 
 ## Changes since v0.21.2 candidate (also includes its v0.21.1 improvements)
 
@@ -19,7 +22,8 @@ independent offline signature. This source is not a published release.
   configuration and unrelated indexes. No DISM executable at runtime.
 - One x86+x64 ZIP; pinned library DLLs, upstream source archive, notices
   and local rebuild instructions included. No setup EXE, CMD or PS1.
-- Retain protected signed-updater and release publication rules.
+- Retain protected signed-updater verification and immutable release tags.
+- Fix fallback WIM progress shutdown on both architectures.
 
 B48 RC was tested through actual WCX exports, real Total Commander
 11.58.1 x86/x64, 5+ GiB WIM operations, independent DISM, and exact
@@ -38,9 +42,10 @@ WIMLIB-REBUILD.md. License notices and source accompany the library.
 
 ## Installation
 
-Once published, download ISO-WCX-v0.21.3.zip and its SHA256SUMS.txt and
-SHA256SUMS.txt.sig from https://github.com/sgennadi/ISO-WCX/releases/latest .
-Verify the manifest signature with an independently trusted public key,
-then the exact ZIP digest. Open the ZIP in Total Commander, confirm the
+Once published, download ISO-WCX-v0.21.3.zip and SHA256SUMS.txt from
+https://github.com/sgennadi/ISO-WCX/releases/latest . For signed assets,
+verify SHA256SUMS.txt.sig with an independently trusted key, then the ZIP
+digest. An explicitly unsigned release provides checksum integrity only,
+not publisher authentication. Pinned-key updaters refuse unsigned releases. Open the ZIP in Total Commander, confirm the
 plugin installation and restart all Total Commander instances. Older
 release tags and assets remain unchanged.
