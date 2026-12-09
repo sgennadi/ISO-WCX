@@ -2127,8 +2127,9 @@ bool edit_iso_equal_length(
     // independent reader and match its exactly bounded physical extent
     // against a single parsed primary ISO file. All RRIP/PX/NM/CE bytes
     // remain immutable; F5 can replace existing same-size file content.
-    // The separately proved partition-offset profile can also shorten
+    // The separately proved partition-offset profile can also resize
     // literal length fields without relocating or creating records.
+    // Growth is confined to proven zero padding in the last owned block.
     // Only the recognized SUSP case needs the independent Rock Ridge
     // namespace reader. Plain ISO/Joliet already has a validated tree.
     std::unique_ptr<Disc> rr_disc;
@@ -2138,16 +2139,17 @@ bool edit_iso_equal_length(
          "hybrid ISO has unrecognized SUSP metadata; only recognized "
          "Rock Ridge supports verified same-size replacement");
     std::vector<BridgePatch> patches;
-    // Shrink only plain nonbootable ISO/Joliet. The previous extent is
-    // already exclusively owned; never allocate into sector padding.
-    // Update only both-endian size fields, leaving the retired tail intact.
+    // Plain nonbootable ISO/Joliet can shrink. The separately validated
+    // partition-offset profile can shrink or grow into zero padding of
+    // its last allocated sector, without changing allocation or addresses.
+    // Update only both-endian size fields, leaving any retired tail intact.
     std::map<std::uint64_t,Bytes> length_fields;
     struct ShrunkEntry {
         std::string path;
         std::uint64_t at,bytes;
     };
     std::vector<ShrunkEntry> shrunk;
-    std::map<std::uint64_t,std::uint64_t> offset_shrink_sizes;
+    std::map<std::uint64_t,std::uint64_t> offset_resize_sizes;
     // Unsupported plain ISO layouts retain the established append writer.
     // Hybrid layouts must preserve their existing strict refusal behavior.
     // This catch covers preflight ONLY, never an attempted stage or commit.
@@ -2246,17 +2248,35 @@ bool edit_iso_equal_length(
             image.boot_entries.empty() && image.boot_descriptor_lbas.empty() &&
             image.primary_volume_blocks==image.declared_volume_blocks &&
             (!image.joliet || image.supplementary_volume_blocks==image.declared_volume_blocks);
-        const bool offset_shrink=image.offset_partition_blocks &&
-            replacement_size>0 && replacement_size<node->size;
-        const bool shrink=(plain_shrink || offset_shrink) &&
-            replacement_size>0 && replacement_size<node->size;
-        need(replacement_size==node->size || shrink,
-             "replacement requires equal length or a supported ISO shrink");
         const auto offset=std::uint64_t(node->lba)*block;
         const auto bytes=std::uint64_t(node->size);
+        const auto rounded=(bytes+block-1)/block*block;
+        const bool offset_resize=image.offset_partition_blocks &&
+            replacement_size>0 && replacement_size!=bytes &&
+            replacement_size<=rounded && replacement_size<=iso_max_section;
+        const bool shrink=plain_shrink &&
+            replacement_size>0 && replacement_size<bytes;
+        need(replacement_size==bytes || shrink || offset_resize,
+             "replacement requires equal length, supported shrink or bounded partition-offset growth");
+        // Every protected-range and owner check must cover the largest
+        // of old and new lengths. Otherwise a malicious image could
+        // alias another extent in the newly claimed bytes.
+        const auto span=std::max(bytes,replacement_size);
         const auto volume=std::uint64_t(image.declared_volume_blocks)*block;
-        need(offset>=16ull*block && offset<=volume && bytes<=volume-offset,
+        need(offset>=16ull*block && offset<=volume && span<=volume-offset,
              "hybrid ISO target lies outside the declared volume");
+        if(offset_resize && replacement_size>bytes) {
+            need(replacement_size-bytes<block,
+                 "partition-offset growth would allocate a new sector");
+            // Each proven volume ends on a block boundary. The old file
+            // starts at a block boundary and already owns its final block.
+            // Only zero padding can be exposed; a previously retired
+            // nonzero tail, hidden data or an occupied region is refused.
+            const auto tail=image.read(offset+bytes,
+                static_cast<std::size_t>(replacement_size-bytes));
+            need(std::all_of(tail.begin(),tail.end(),[](auto c){return c==0;}),
+                 "partition-offset growth requires zero padding");
+        }
         if(!hybrid)
             need(offset>=std::uint64_t(image.terminator_lba+1)*block,
                  "plain ISO payload overlaps volume descriptor area");
@@ -2265,7 +2285,7 @@ bool edit_iso_equal_length(
         for(const auto& view:image.offset_payload_views) {
             unsigned owners=0;
             for(const auto& [at,length]:view) {
-                if(!intersect(offset,bytes,at,length))continue;
+                if(!intersect(offset,span,at,length))continue;
                 need(at==offset && length==bytes,
                      "partition-offset replacement overlaps another payload extent");
                 ++owners;
@@ -2274,29 +2294,29 @@ bool edit_iso_equal_length(
                  "partition-offset replacement has missing or shared namespace ownership");
         }
         for(const auto& [start,length]:image.hybrid_protected_regions)
-            need(!intersect(offset,bytes,start,length),
+            need(!intersect(offset,span,start,length),
                  "hybrid replacement overlaps a protected MBR/GPT partition or table");
         for(const auto& [start,length]:image.iso_auxiliary_regions)
-            need(!intersect(offset,bytes,start,length),
+            need(!intersect(offset,span,start,length),
                  "hybrid replacement overlaps auxiliary metadata");
         for(const auto& [start,length]:image.offset_directory_regions)
-            need(!intersect(offset,bytes,start,length),
+            need(!intersect(offset,span,start,length),
                  "partition-offset replacement overlaps a directory");
         for(const auto& [start,length]:image.joliet_regions)
             need((offset==start && bytes==length) ||
-                 !intersect(offset,bytes,start,length),
+                 !intersect(offset,span,start,length),
                  "hybrid replacement overlaps an independent Joliet extent");
         for(const auto& [start,length]:image.joliet_directory_regions)
-            need(!intersect(offset,bytes,start,length),
+            need(!intersect(offset,span,start,length),
                  "replacement overlaps a Joliet directory");
         for(const auto& [start,length]:image.boot_regions)
-            need(!intersect(offset,bytes,start,length),
+            need(!intersect(offset,span,start,length),
                  "hybrid replacement overlaps an El Torito resource");
         for(const auto lba:image.boot_descriptor_lbas)
-            need(!intersect(offset,bytes,std::uint64_t(lba)*block,block),
+            need(!intersect(offset,span,std::uint64_t(lba)*block,block),
                  "hybrid replacement overlaps a boot descriptor");
         for(const auto& [lba,descriptor]:image.descriptors) {
-            need(!intersect(offset,bytes,std::uint64_t(lba)*block,block),
+            need(!intersect(offset,span,std::uint64_t(lba)*block,block),
                  "hybrid replacement overlaps an ISO volume descriptor");
             const auto table=le(descriptor,132);
             if(!table)continue;
@@ -2321,24 +2341,24 @@ bool edit_iso_equal_length(
                 const auto begin=std::uint64_t(address)*block;
                 need(begin<=image.size && padded<=image.size-begin,
                      "hybrid ISO path table exceeds image size");
-                need(!intersect(offset,bytes,begin,padded),
+                need(!intersect(offset,span,begin,padded),
                      "hybrid replacement overlaps a path table");
             }
         }
         for(std::uint32_t lba=16;lba<64;++lba) {
             const auto descriptor=image.read(std::uint64_t(lba)*block,7);
             if(descriptor[0]==255) {
-                need(!intersect(offset,bytes,std::uint64_t(lba)*block,block),
+                need(!intersect(offset,span,std::uint64_t(lba)*block,block),
                      "hybrid replacement overlaps ISO terminator");
                 break;
             }
         }
-        verify_owner(offset,bytes,node,
+        verify_owner(offset,span,node,
                      "hybrid replacement overlaps another ISO entry or alias");
         for(const auto& previous:patches)
-            need(!intersect(offset,bytes,previous.at,previous.bytes),
+            need(!intersect(offset,span,previous.at,previous.bytes),
                  "hybrid batch contains overlapping replacements");
-        if(offset_shrink) {
+        if(offset_resize) {
             // The proof independently located each literal directory
             // record. Verify every size field belongs only to its own
             // parent, with no payload, boot or auxiliary metadata aliases.
@@ -2377,6 +2397,8 @@ bool edit_iso_equal_length(
                         "partition-offset size field overlaps a boot resource");
                 for(const auto& ranges:image.offset_payload_views)
                     exclude(ranges,"partition-offset size field overlaps file payload");
+                need(!intersect(field,8,offset,span),
+                     "partition-offset size field overlaps resized payload");
                 for(const auto lba:image.boot_descriptor_lbas)
                     need(!intersect(field,8,std::uint64_t(lba)*block,block),
                          "partition-offset size field overlaps boot descriptor");
@@ -2388,8 +2410,8 @@ bool edit_iso_equal_length(
                 need(length_fields.emplace(field,std::move(updated)).second,
                      "duplicate partition-offset size field");
             }
-            need(offset_shrink_sizes.emplace(offset,replacement_size).second,
-                 "duplicate partition-offset shrink extent");
+            need(offset_resize_sizes.emplace(offset,replacement_size).second,
+                 "duplicate partition-offset resize extent");
         } else if(shrink) {
             const auto plan_length=[&](bool joliet) {
                 const auto& rec=joliet?node->joliet_record:node->record;
@@ -2548,11 +2570,11 @@ bool edit_iso_equal_length(
         auto expected_records=image.offset_file_records;
         for(auto& view:expected_payloads)
             for(auto& [at,len]:view)
-                if(const auto it=offset_shrink_sizes.find(at);it!=offset_shrink_sizes.end())
+                if(const auto it=offset_resize_sizes.find(at);it!=offset_resize_sizes.end())
                     len=it->second;
         for(auto& view:expected_records)
             for(auto& rec:view)
-                if(const auto it=offset_shrink_sizes.find(rec.data_at);it!=offset_shrink_sizes.end())
+                if(const auto it=offset_resize_sizes.find(rec.data_at);it!=offset_resize_sizes.end())
                     rec.data_bytes=it->second;
         need(verified.hybrid_system_area==hybrid && !verified.udf_bridge &&
              verified.gpt_hybrid==image.gpt_hybrid &&
@@ -9185,7 +9207,7 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
         if(image.offset_partition_blocks) {
             // The partition-offset profile must never reach the ordinary
             // single-descriptor remaster. Its bounded writer rejects all
-            // non-replacements and any growth before staging.
+            // non-replacements and growth beyond the last owned sector.
             (void)edit_iso_equal_length(path,image,changes,progress);
             return;
         }

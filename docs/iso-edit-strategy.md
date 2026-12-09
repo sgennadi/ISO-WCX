@@ -433,3 +433,18 @@ then overlay verification proves all non-planned bytes are unchanged.
 Additional descriptors outside the recognized sequence are refused.
 Growth, creation, directory operations and deletion remain unsupported.
 The synthetic test covers byte-exact shrink and metadata partition overlap.
+
+### Bounded partition-offset growth within the existing allocation
+
+A nonempty regular file can grow only within its existing final optical
+block. Growth never allocates another block or changes a volume size,
+partition, directory extent, boot image, catalog or file start. The
+additional bytes must be zero and the complete enlarged byte interval
+must pass every existing ownership and protected-range check. All two or
+four independently verified size fields change together. A staged reparse
+compares the resized record mappings and exact overlay verification covers
+all remaining bytes. Nonzero padding (including a previously retired
+nonzero tail) is refused; allocation beyond the last owned block remains
+unsupported. Tests cover exact growth to a block boundary, over-allocation,
+nonzero padding, independent extraction and transaction cancellation.
+This is a bounded profile, not a general-purpose Dell ISO remaster.
