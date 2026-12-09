@@ -138,3 +138,16 @@ SHA-256 is not publisher authentication. Signed publication and pinned-key
 verification are unchanged. The v0.21.1 integrity-only updater can discover
 the ZIP and checksum through its existing update flow. Unprovisioned
 v0.21.3 builds continue to offer the official release page manually.
+
+## Follow-up updater compatibility
+
+Beginning with the next build containing this change, an explicitly clicked
+Settings download in an unprovisioned build may use HTTPS and the official
+release SHA-256 manifest after a per-download warning and consent. This
+checks integrity, not publisher authentication. A second confirmation is
+required to open the ZIP in Total Commander. Background notifications in
+unprovisioned builds still only offer the official release page. Any
+nonempty pinned-key configuration must use signed verification or fail;
+there is no fallback on signature failure. The existing v0.21.2 RC and
+v0.21.3 binaries are not changed by this source update. Install a new
+build manually once to migrate from the old incompatible RC updater.

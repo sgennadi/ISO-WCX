@@ -62,6 +62,19 @@ inline bool hex_character(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
            (c >= 'A' && c <= 'F');
 }
+// An empty compile-time pin means no publisher authentication is configured.
+ // A nonempty (even malformed) pin must never fall back to checksum-only.
+enum class DownloadTrust { deny, signed_manifest, checksum_only };
+inline DownloadTrust stable_download_trust(std::string_view pin,
+                                           bool explicit_checksum_consent) {
+    if (!pin.empty()) {
+        if (pin.size()!=128) return DownloadTrust::deny;
+        for (char c: pin)
+            if (!hex_character(c)) return DownloadTrust::deny;
+        return DownloadTrust::signed_manifest;
+    }
+    return explicit_checksum_consent ? DownloadTrust::checksum_only : DownloadTrust::deny;
+}
 inline std::optional<std::string> checksum(std::string_view manifest,
                                            std::string_view exact_filename) {
     if (exact_filename.empty() || exact_filename.size() > 128 ||

@@ -24,6 +24,19 @@ int main() {
            std::optional<std::string>("v0.19.1"));
     CHECK(!release_tag(R"({"tag_name":"v0.19.1-rc1"})"));
     CHECK(!release_tag(R"({"tag_name":"../bad"})"));
+    // A missing pin requires explicit per-download consent. A configured pin,
+    // including a malformed pin, can never authorize a checksum-only update.
+    using iso_wcx::update::DownloadTrust;
+    using iso_wcx::update::stable_download_trust;
+    CHECK(stable_download_trust("", false)==DownloadTrust::deny);
+    CHECK(stable_download_trust("", true)==DownloadTrust::checksum_only);
+    const std::string pin(128,'a');
+    CHECK(stable_download_trust(pin,false)==DownloadTrust::signed_manifest);
+    CHECK(stable_download_trust(pin,true)==DownloadTrust::signed_manifest);
+    CHECK(stable_download_trust("malformed",false)==DownloadTrust::deny);
+    CHECK(stable_download_trust("malformed",true)==DownloadTrust::deny);
+    CHECK(stable_download_trust(std::string(128,'g'),true)==DownloadTrust::deny);
+    CHECK(stable_download_trust(std::string(127,'a'),true)==DownloadTrust::deny);
     const std::string digest(64,'a');
     const std::string filename="ISO-WCX-v0.19.0.zip";
     const auto manifest=digest+"  "+filename+"\n";
