@@ -1,0 +1,202 @@
+"""Acceptance of the real Total Commander INF installer, never preregister WCX.
+
+Run only on the isolated, disposable Windows runner with the verified ZIP.
+The pinned candidate harness is imported via its explicit directory.
+"""
+import configparser
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+exe, root, archive, candidate_qa = (Path(p).resolve() for p in sys.argv[1:5])
+sys.path.insert(0, str(candidate_qa))
+import real_tc_host as h
+
+ROOT = root
+ROOT.mkdir()
+assert os.environ.get("TC_QA_VERSION") == "0.21.3"
+assert archive.name == "ISO-WCX-v0.21.3.zip"
+assert h.digest(archive) == "ce5cccdbe57ebe074c793f89e2c5bf1afd96e3dfe09b52ad3a1d97b1a462859e"
+assert ROOT.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
+assert exe.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
+
+CLEAN = ("[Configuration]\nUseIniInProgramDir=7\nLanguageIni=\n"
+         "FirstTime=0\nFirstTimeZIP=0\nFirstTimeUnpack=0\n"
+         "Savepanels=0\nSavepath=0\n").encode("ascii")
+
+
+class CleanHost(h.Host):
+    def __init__(self, exe, root, source, target, ini_bytes=None):
+        self.exe, self.root, self.source, self.archive = exe, root, source, target
+        self.root.mkdir()
+        self.env = dict(os.environ)
+        self.env["LOCALAPPDATA"] = str(root / "Local")
+        self.env["APPDATA"] = str(root / "Roaming")
+        Path(self.env["LOCALAPPDATA"]).mkdir()
+        Path(self.env["APPDATA"]).mkdir()
+        self.log = Path(self.env["LOCALAPPDATA"]) / "ISO-WCX/Logs/operations.jsonl"
+        self.ini = root / "wincmd.ini"
+        self.ini.write_bytes(CLEAN if ini_bytes is None else ini_bytes)
+        self.expect_open = ini_bytes is not None
+        inc = next(p for p in exe.parent.iterdir() if p.name.lower() == "totalcmd.inc")
+        self.commands = dict(re.findall(r"(?m)^(cm_\w+)=(\d+)", inc.read_text(encoding="latin1")))
+        self.proc = subprocess.Popen(
+            [str(exe), "/N", f"/I={self.ini}", f"/F={root / 'wcx_ftp.ini'}",
+             f"/L={source}", f"/R={target}"], env=self.env)
+        self.main = None
+
+    def wait_open(self):
+        if self.expect_open:
+            super().wait_open()
+
+
+def parse_ini(raw):
+    text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig", errors="strict")
+    ini = configparser.RawConfigParser(strict=False)
+    ini.read_string(text)
+    return ini
+
+
+def click(w, labels):
+    labels = {s.casefold() for s in labels}
+    buttons = [c for c in h.controls(w) if h.is_button(c) and
+               c.is_enabled() and c.is_visible() and
+               h.text_of(c).replace("&", "").strip().casefold() in labels]
+    if len(buttons) != 1:
+        raise RuntimeError("Unknown installer buttons: " + h.all_text(w))
+    print("INF dialog:", w.class_name(), repr(h.text_of(w)),
+          "confirm", repr(h.text_of(buttons[0])), flush=True)
+    h.post(buttons[0].handle, 0x00F5)
+
+
+def install():
+    source = ROOT / "downloads"
+    target = ROOT / "empty"
+    source.mkdir()
+    target.mkdir()
+    dest = ROOT / "installed" / "ISO-WCX"
+    dest.parent.mkdir()
+    shutil.copyfile(archive, source / archive.name)
+    instance = CleanHost(exe, ROOT / "install-host", source, target)
+    seen = set()
+    phases = set()
+    arch = "x64" if exe.name.casefold() == "totalcmd64.exe" else "x86"
+    selected = "ISO-WCX.wcx64" if arch == "x64" else "ISO-WCX.wcx"
+    runtime = f"ISO-WCX-libwim-{arch}.dll"
+    try:
+        instance.startup()
+        initial = parse_ini(instance.ini.read_bytes())
+        if initial.has_section("PackerPlugins"):
+            for ext in ("iso", "wim", "udf"):
+                assert not initial.has_option("PackerPlugins", ext), "WCX pre-registered"
+        instance.select_file(1, archive.name)
+        hwnd = instance.query(1)
+        h.post(hwnd, 0x100, 0x0D)
+        h.post(hwnd, 0x101, 0x0D)
+
+        def done():
+            windows = instance.windows()
+            live = {(w.handle, w.class_name()) for w in windows}
+            seen.intersection_update(live)
+            for w in windows:
+                if w.handle == instance.main.handle or instance.transient_hint(w) or not w.is_enabled():
+                    continue
+                key = (w.handle, w.class_name())
+                if key in seen:
+                    continue
+                details = h.all_text(w)
+                low = details.casefold()
+                title = h.text_of(w).casefold()
+                if ("archive contains" in low and "plugin" in low and
+                        "iso-wcx" in low and "install" in low and
+                        "confirm" not in phases):
+                    click(w, {"Yes"})
+                    phases.add("confirm")
+                elif "confirm" in phases and "directory" not in phases:
+                    edits = [c for c in h.controls(w)
+                             if "edit" in c.class_name().lower() and
+                             c.is_visible() and c.is_enabled()]
+                    # The normal installer directory prompt must explicitly
+                    # propose this plugin. Do not confirm unrelated dialogs.
+                    if len(edits) == 1 and "iso-wcx" in h.text_of(edits[0]).casefold() and (
+                            "install" in low or "directory" in low or "folder" in low):
+                        edits[0].set_edit_text(str(dest))
+                        if Path(h.text_of(edits[0])).resolve() != dest:
+                            raise RuntimeError("Installer destination did not round-trip")
+                        click(w, {"OK"})
+                        phases.add("directory")
+                    else:
+                        raise RuntimeError("Unrecognized install destination: " + details)
+                elif ("directory" in phases and "packer" in low and
+                      ("iso-wcx" in low or "associate" in low) and
+                      ("plugin" in low or "extension" in low)):
+                    if not (dest / selected).is_file():
+                        raise RuntimeError("Configuration before expected plugin extraction")
+                    click(w, {"OK"})
+                    phases.add("configuration")
+                elif ("directory" in phases and "iso-wcx" in low and
+                      ("successfully installed" in low or "installation successful" in low)):
+                    click(w, {"OK"})
+                else:
+                    raise RuntimeError("Unexpected INF dialog: " + w.class_name() + ": " + details)
+                seen.add(key)
+            return ({"confirm", "directory"} <= phases and
+                    (dest / selected).is_file() and (dest / runtime).is_file() and
+                    instance.main.is_enabled())
+
+        h.wait_for("real ZIP INF installation", done, 90)
+        instance.save_evidence()
+        # A graceful exit is mandatory so TC persists the actual registration.
+        h.post(instance.main.handle, 0x10)
+        if instance.proc.wait(timeout=20) != 0:
+            raise RuntimeError("TC failed graceful exit after INF installation")
+        raw = instance.ini.read_bytes()
+        ini = parse_ini(raw)
+        for ext in ("iso", "udf", "wim"):
+            val = ini.get("PackerPlugins", ext)
+            caps, path = val.split(",", 1)
+            assert int(caps) & 159 == 159, (ext, caps)
+            path = re.sub(r"%COMMANDER_PATH%", lambda _: str(exe.parent), path.strip(), flags=re.I)
+            actual = Path(path)
+            if not actual.is_absolute():
+                actual = exe.parent / actual
+            assert actual.resolve() in {dest / "ISO-WCX.wcx", dest / "ISO-WCX.wcx64"}, (ext, path)
+        with zipfile.ZipFile(archive) as z:
+            for name in (selected, runtime):
+                assert (dest / name).read_bytes() == z.read(name), name
+        print("PASS: genuine INF installer, actual registration and exact installed architecture/runtime", arch, flush=True)
+        return dest, raw
+    except Exception:
+        instance.save_evidence()
+        raise
+    finally:
+        instance.stop()
+
+
+installed, ini_bytes = install()
+
+# Reuse the actual persisted INI without writing or repairing a single
+# association. Exercise independent readback in fresh TC processes.
+def installed_host(exe, root, plugin, source, target):
+    assert plugin == installed
+    return CleanHost(exe, root, source, target, ini_bytes)
+
+h.Host = installed_host
+h.iso_case(exe, ROOT / "ISO", installed)
+h.wim_case(exe, ROOT / "WIM", installed)
+
+events = h.read_completed_records(ROOT / "WIM" / "host" / "Local" / "ISO-WCX" / "Logs" / "operations.jsonl")
+direct = {"wim_direct_copy", "wim_direct_update", "wim_direct_append"}
+for event in events:
+    if event.get("event") == "complete" and event.get("action") == "pack" and event.get("code") == 0:
+        stages = {e.get("stage") for e in events if e.get("op_id") == event["op_id"] and e.get("event") == "stage"}
+        if direct <= stages and not stages.intersection({"apply", "capture", "export"}):
+            print("PASS: actual installed optional Fast WIM engine used after restart", flush=True)
+            break
+else:
+    raise RuntimeError("Installed optional runtime was not verified by a direct WIM operation")
+print("PASS: exact candidate INF install and actual post-restart ISO/WIM editing", flush=True)
