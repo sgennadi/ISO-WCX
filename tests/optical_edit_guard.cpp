@@ -50,6 +50,17 @@ int main() {
         ("iso-wcx-optical-guard-"+std::to_string(stamp));
     fs::create_directories(folder);
     try {
+#ifdef _WIN32
+        // Test the actual process default or explicit override before any
+        // protected-byte operations. CI exercises both modes separately.
+        wchar_t expected[2]{};
+        if(GetEnvironmentVariableW(L"ISO_WCX_QA_EXPECT_ASYNC",expected,2)==1) {
+            require(expected[0]==L'0'||expected[0]==L'1',"invalid expected async mode");
+            require(iso_wcx::optical_async_detail::enabled()==(expected[0]==L'1'),
+                    "unexpected optical async backend selection");
+            std::cout<<"OPTICAL_BACKEND_POLICY "<<(expected[0]==L'1'?"async":"serial")<<"\n";
+        }
+#endif
         const auto original=folder/"original.iso";
         const auto staged=folder/"stage.iso";
         const std::string bytes(128*1024,'A');

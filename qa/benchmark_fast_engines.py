@@ -116,9 +116,8 @@ def iso_bench(root, plugin, runner):
             shutil.copyfile(seed,image)
             env=os.environ.copy()
             env.pop("ISO_WCX_ISO_FORCE_REBUILD",None)
-            env.pop("ISO_WCX_OPTICAL_ASYNC_VERIFY",None)
-            if mode=="extent_patch_async":
-                env["ISO_WCX_OPTICAL_ASYNC_VERIFY"]="1"
+            # Explicit values preserve the paired comparison after the default changes.
+            env["ISO_WCX_OPTICAL_ASYNC_VERIFY"]="1" if mode=="extent_patch_async" else "0"
             env["ISO_WCX_ISO_FORCE_BUFFERED_STAGE"]="1"
             if mode=="rebuild":env["ISO_WCX_ISO_FORCE_REBUILD"]="1"
             sec,rc=timed(lambda:run(runner,plugin,image,"pack",incoming,"HELLO.TXT",env=env))
@@ -138,7 +137,7 @@ def iso_bench(root, plugin, runner):
     result["async_comparison"]=comparison(samples,"extent_patch","extent_patch_async")
     result["async_vs_rebuild"]=comparison(samples,"rebuild","extent_patch_async")
     result["storage_mode"]="forced buffered stage in all three modes"
-    result["async_note"]="Opt-in WCX async verification; setup fallback remains possible."
+    result["async_note"]="WCX async explicitly on or off for each mode; setup fallback remains possible."
     seed.unlink()
     return result
 

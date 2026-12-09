@@ -1,5 +1,5 @@
 #pragma once
-// Experimental Windows paired asynchronous readback. No hash substitution,
+// Windows paired asynchronous readback. No hash substitution,
 // skipped bytes, worker-thread UI callbacks or writes to either image.
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -20,8 +20,12 @@
 namespace iso_wcx::optical_async_detail {
 inline bool enabled() noexcept {
     wchar_t flag[2]{};
-    return GetEnvironmentVariableW(L"ISO_WCX_OPTICAL_ASYNC_VERIFY",
-                                   flag,2)==1 && flag[0]==L'1';
+    SetLastError(ERROR_SUCCESS);
+    const DWORD count=GetEnvironmentVariableW(L"ISO_WCX_OPTICAL_ASYNC_VERIFY",flag,2);
+    // Default on only when the variable is absent. Explicit 0 and invalid
+    // values conservatively select the serial verifier; 1 opts in.
+    if(count==0)return GetLastError()==ERROR_ENVVAR_NOT_FOUND;
+    return count==1 && flag[0]==L'1';
 }
 
 // Each request owns its event and file handle. If the peer submission or

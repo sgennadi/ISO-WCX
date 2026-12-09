@@ -66,7 +66,7 @@ private:
             } else merged.emplace_back(begin,length);
         }
 #ifdef _WIN32
-        // Experimental backend, explicitly enabled for paired benchmarks.
+        // Default Windows backend; set ISO_WCX_OPTICAL_ASYNC_VERIFY=0 to use serial.
         // The same merged byte ranges, exact comparison and cancellation
         // contract apply to both paths. Fall back only on reader setup;
         // any read failure or mismatch after submission remains fatal.
