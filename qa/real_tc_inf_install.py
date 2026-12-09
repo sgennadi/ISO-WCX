@@ -16,6 +16,8 @@ import zipfile
 exe, root, archive, candidate_qa = (Path(p).resolve() for p in sys.argv[1:5])
 sys.path.insert(0, str(candidate_qa))
 import real_tc_host as h
+import win32gui
+import pywintypes
 
 ROOT = root
 ROOT.mkdir()
@@ -67,6 +69,37 @@ def parse_ini(raw):
     ini = configparser.RawConfigParser(strict=False)
     ini.read_string(text)
     return ini
+
+
+def registration(value, dest):
+    """TC may store only the path until the WCX has first been loaded."""
+    match = re.fullmatch(r"(?:(\d+),)?(.+)", value.strip())
+    if not match:
+        raise RuntimeError("Empty WCX registration")
+    caps = int(match[1]) if match[1] is not None else None
+    path = re.sub(r"%COMMANDER_PATH%", lambda _: str(exe.parent),
+                  match[2].strip().strip('"'), flags=re.I)
+    actual = Path(path)
+    if not actual.is_absolute():
+        actual = exe.parent / actual
+    if actual.resolve() not in {dest / "ISO-WCX.wcx", dest / "ISO-WCX.wcx64"}:
+        raise RuntimeError("Unexpected registered WCX path: " + repr(value))
+    return caps
+
+
+def current_dialog(w):
+    """Ignore only HWNDs that demonstrably disappeared during enumeration."""
+    try:
+        if not win32gui.IsWindow(w.handle) or not win32gui.IsWindowVisible(w.handle):
+            return None
+        cls = win32gui.GetClassName(w.handle)
+        if not cls:
+            raise RuntimeError("Visible window has no class")
+        return cls
+    except pywintypes.error:
+        if not win32gui.IsWindow(w.handle):
+            return None
+        raise
 
 
 def selftest_ini():
@@ -139,16 +172,26 @@ def install():
                 quiet_since = None
             live = set()
             for w in modal:
-                details = h.all_text(w)
+                cls = current_dialog(w)
+                if cls is None:
+                    continue
+                try:
+                    details = h.all_text(w)
+                    title = h.text_of(w).casefold()
+                    visible = {h.text_of(c).casefold() for c in h.controls(w)
+                               if c.is_visible()}
+                except Exception:
+                    if current_dialog(w) is None:
+                        continue
+                    raise
+                if current_dialog(w) != cls:
+                    continue
                 low = details.casefold()
-                title = h.text_of(w).casefold()
-                visible = {h.text_of(c).casefold() for c in h.controls(w)
-                           if c.is_visible()}
-                assoc = w.class_name().casefold() == "tassociatedlg" and title == "associate"
+                assoc = cls.casefold() == "tassociatedlg" and title == "associate"
                 # TC may reuse a handle for the next extension. Distinguish
                 # dialogs by the exact extension rather than handle alone.
                 ext_set = visible & extensions if assoc else set()
-                key = (w.handle, w.class_name(), tuple(sorted(ext_set)))
+                key = (w.handle, cls, tuple(sorted(ext_set)))
                 live.add(key)
                 if key in seen:
                     continue
@@ -194,7 +237,9 @@ def install():
                       ("successfully installed" in low or "installation successful" in low)):
                     click(w, {"OK"})
                 else:
-                    raise RuntimeError("Unexpected INF dialog: " + w.class_name() + ": " + details)
+                    if current_dialog(w) is None:
+                        continue
+                    raise RuntimeError("Unexpected INF dialog: " + cls + ": " + details)
                 seen.add(key)
             seen.intersection_update(live)
             if modal or not instance.main.is_enabled():
@@ -231,14 +276,12 @@ def install():
         print("Persisted INI sections:", ini.sections(), flush=True)
         for ext in sorted(extensions):
             val = ini.get("PackerPlugins", ext)
-            caps, path = val.split(",", 1)
-            if ext in {"iso", "udf", "wim"}:
-                assert int(caps) & 159 == 159, (ext, caps)
-            path = re.sub(r"%COMMANDER_PATH%", lambda _: str(exe.parent), path.strip(), flags=re.I)
-            actual = Path(path)
-            if not actual.is_absolute():
-                actual = exe.parent / actual
-            assert actual.resolve() in {dest / "ISO-WCX.wcx", dest / "ISO-WCX.wcx64"}, (ext, path)
+            print("Persisted WCX association:", ext, repr(val), flush=True)
+            caps = registration(val, dest)
+            if caps is not None and ext in {"iso", "udf", "wim"}:
+                assert caps & 159 == 159, (ext, caps)
+        if arch == "x64":
+            print("TC x64 extension cache:", ini.get("PackerPlugins64", "exts", fallback=""), flush=True)
         with zipfile.ZipFile(archive) as z:
             for name in (selected, runtime):
                 assert (dest / name).read_bytes() == z.read(name), name
@@ -262,6 +305,15 @@ def installed_host(exe, root, plugin, source, target):
 h.Host = installed_host
 h.iso_case(exe, ROOT / "ISO", installed)
 h.wim_case(exe, ROOT / "WIM", installed)
+
+# Require the actual TC capability mask after the first genuine WCX
+# load and edits, not before TC has populated its lazy capability cache.
+for kind in ("ISO", "WIM"):
+    after = parse_ini((ROOT / kind / "host" / "wincmd.ini").read_bytes())
+    val = after.get("PackerPlugins", kind.casefold())
+    caps = registration(val, installed)
+    print("Post-load WCX capability:", kind, repr(val), flush=True)
+    assert caps is not None and caps & 159 == 159, (kind, caps)
 
 events = h.read_completed_records(ROOT / "WIM" / "host" / "Local" / "ISO-WCX" / "Logs" / "operations.jsonl")
 direct = {"wim_direct_copy", "wim_direct_update", "wim_direct_append"}
