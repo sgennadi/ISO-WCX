@@ -448,3 +448,14 @@ nonzero tail) is refused; allocation beyond the last owned block remains
 unsupported. Tests cover exact growth to a block boundary, over-allocation,
 nonzero padding, independent extraction and transaction cancellation.
 This is a bounded profile, not a general-purpose Dell ISO remaster.
+
+### Independently mastered partition-offset regression
+
+The optional xorriso CTest builds real MBR offset-16 RRIP/Joliet images,
+with and without dual El Torito entries, and locates the target record in
+all four literal directory trees. It compares the entire edited image
+against an exact byte plan and uses xorriso to extract from both the
+absolute image and a separately sliced MBR partition. The dedicated
+read-only CI workflow also runs on the ISO development branches without
+cancelling the main PR's stable candidate matrix. These tests use inert
+boot images and do not prove a Dell firmware ISO will boot.

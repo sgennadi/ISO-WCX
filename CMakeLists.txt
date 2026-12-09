@@ -781,6 +781,13 @@ if(BUILD_TESTING)
             "${ISO_WCX_XORRISO_EXECUTABLE}")
         set_tests_properties(independent_xorriso_dual_boot_iso_edit
           PROPERTIES TIMEOUT 240)
+        add_test(NAME independent_xorriso_partition_offset_edit
+          COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_partition_offset_xorriso.py"
+            "$<TARGET_FILE:archive_edit_fixture>"
+            "${ISO_WCX_XORRISO_EXECUTABLE}")
+        set_tests_properties(independent_xorriso_partition_offset_edit
+          PROPERTIES TIMEOUT 300)
       endif()
     endif()
     add_test(NAME disc_compatibility_v070
