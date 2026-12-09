@@ -334,6 +334,13 @@ if(WIN32)
   # independent of libwim until the complete integration/packaging audit.
   option(ISO_WCX_EXPERIMENTAL_WIMLIB "Compile experimental WIM direct-update backend" OFF)
   set(ISO_WCX_WIMLIB_INCLUDE_DIR "" CACHE PATH "Directory containing the pinned wimlib 1.14.5 header")
+  # Local source rebuilds may target a compatible modified library without
+  # disabling DLL integrity checks. No runtime/environment hash override.
+  set(ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 "" CACHE STRING
+      "Explicit SHA256 for a locally rebuilt compatible libwim DLL (RC only)")
+  if(NOT ISO_WCX_EXPERIMENTAL_WIMLIB AND NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 STREQUAL "")
+    message(FATAL_ERROR "Custom libwim hash requires ISO_WCX_EXPERIMENTAL_WIMLIB")
+  endif()
   if(ISO_WCX_EXPERIMENTAL_WIMLIB)
     if(ISO_WCX_RC_NUMBER EQUAL 0)
       message(FATAL_ERROR "Experimental libwim requires an explicit RC build")
@@ -356,6 +363,17 @@ if(WIN32)
     endif()
     target_include_directories(iso_disc PRIVATE "${ISO_WCX_WIMLIB_INCLUDE_DIR}")
     target_compile_definitions(iso_disc PRIVATE ISO_WCX_EXPERIMENTAL_WIMLIB=1)
+    if(NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 STREQUAL "")
+      string(LENGTH "${ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256}" _wimlib_hash_length)
+      if(NOT _wimlib_hash_length EQUAL 64 OR
+         NOT ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256 MATCHES "^[0-9a-fA-F]+$")
+        message(FATAL_ERROR "Custom libwim SHA256 must be exactly 64 hexadecimal characters")
+      endif()
+      string(TOLOWER "${ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256}" _wimlib_hash)
+      target_compile_definitions(iso_disc PRIVATE
+        ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256="${_wimlib_hash}")
+      message(STATUS "Local libwim DLL pin enabled; this is not a distributable official binary")
+    endif()
     message(STATUS "Experimental WIM direct-update compilation lane enabled")
   endif()
 endif()

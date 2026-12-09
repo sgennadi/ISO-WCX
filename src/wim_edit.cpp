@@ -703,7 +703,8 @@ struct WimWorkspaceCleanup {
 
 #ifdef ISO_WCX_EXPERIMENTAL_WIMLIB
 // Optional RC-only backend. Never search PATH or the current directory.
-// The DLL is pinned to the exact upstream binaries verified by direct-probe CI.
+// Official builds pin upstream binaries verified by direct-probe CI.
+// A local source rebuild may explicitly pin its compatible modified DLL.
 struct DirectFile {
     HANDLE h=INVALID_HANDLE_VALUE;
     explicit DirectFile(const std::filesystem::path& p) {
@@ -740,9 +741,14 @@ struct DirectFile {
         n=static_cast<DWORD>(digest.size());
         if(!CryptGetHashParam(hash,HP_HASHVAL,digest.data(),&n,0)||n!=digest.size())
             return false;
+#ifdef ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256
+        constexpr char expected[]=ISO_WCX_WIMLIB_CUSTOM_DLL_SHA256;
+        static_assert(sizeof(expected)==65,"custom libwim pin must be 64 hex characters");
+#else
         const char* expected=sizeof(void*)==4?
             "a79b428fea9d1bded38a45eab854bd72f0a31fd878c0d3132cfdfd4899498053":
             "ba853ee1e3fc5f5798581f02e8e066ba07a0a2375f0bf444fe981431fd508495";
+#endif
         constexpr char hex[]="0123456789abcdef";
         for(std::size_t i=0;i<digest.size();++i)
             if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])
