@@ -4,6 +4,7 @@ on:
     branches: [release/v0.21.3-staging]
     paths:
       - '.github/workflows/qa-stable-candidate-tc.yml'
+      - 'qa/real_tc_inf_install.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,6 +33,11 @@ jobs:
         with:
           persist-credentials: false
           ref: 4fe85b54ec4b28ca3ae59ee8059940b70e0ec11f
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: qa-harness
+          persist-credentials: false
       - name: Require a real interactive Windows desktop
         shell: pwsh
         run: |
@@ -147,6 +153,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -u qa/real_tc_fast_wim.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'large') $env:TC_QA_PLUGIN
           if ($LASTEXITCODE -ne 0) { throw 'Large real-host WIM acceptance failed or blocked' }
+      - name: Actual TC INF installer and post-restart ISO/WIM edits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile qa-harness/qa/real_tc_inf_install.py
+          if ($LASTEXITCODE -ne 0) { throw 'INF test syntax failure' }
+          python -u qa-harness/qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.3.zip').Path (Resolve-Path 'qa').Path
+          if ($LASTEXITCODE -ne 0) { throw 'Exact candidate INF acceptance failed or blocked' }
       - name: Retain synthetic GUI evidence only
         if: always()
         uses: actions/upload-artifact@v7
