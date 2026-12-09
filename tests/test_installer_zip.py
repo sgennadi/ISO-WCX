@@ -219,7 +219,7 @@ def selftest() -> None:
         refuse("wrong architecture")
         write_stable(symlink=True)
         refuse("Unsafe, empty or oversized")
-        print("PASS: Stable ZIP positive and 12 negative cases")
+        print("PASS: Stable ZIP positive and negative cases, including both Fast WIM release profiles")
     print("PASS: Preview and Stable installer ZIP verifier self-tests")
 
 
