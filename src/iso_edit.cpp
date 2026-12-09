@@ -1020,10 +1020,27 @@ public:
                 const auto where=extent(le(child,2),len);
                 const auto name=record_identifier(child);
                 if(name.size()==1 && name[0]<=1) {
-                    need(dots<2 && name[0]==dots && child[25]==2 &&
-                         where==(dots==0?at:parent_at) &&
-                         len==(dots==0?bytes:parent_size),
-                         "partition-offset dot/parent directory disagrees");
+                    // Some libisofs Joliet masters encode the non-root
+                    // parent record with this directory's own extent/size
+                    // (joliet.c, write_one_dir_record, libisofs 1.5.x).
+                    // This is NOT a second traversal edge. Accept only
+                    // that exact self-reference in Joliet; preserve it
+                    // unchanged and independently prove the actual
+                    // parent using both literal path tables.
+                    const bool expected=where==(dots==0?at:parent_at) &&
+                        len==(dots==0?bytes:parent_size);
+                    const bool joliet_self_parent=j && dots==1 &&
+                        depth>0 && where==at && len==bytes;
+                    if(!(dots<2 && name[0]==dots && child[25]==2 &&
+                         (expected || joliet_self_parent)))
+                        throw EditUnsupported(
+                            "partition-offset dot/parent directory disagrees: base="+
+                            std::to_string(base)+", Joliet="+std::to_string(j)+
+                            ", directory="+std::to_string(at)+", record="+
+                            std::to_string(dots)+", extent="+std::to_string(where)+
+                            ", length="+std::to_string(len)+", expected extent="+
+                            std::to_string(dots==0?at:parent_at)+
+                            ", expected length="+std::to_string(dots==0?bytes:parent_size));
                     (void)protect_system_use(child,depth==0 && dots==0);
                     ++dots;
                     continue;

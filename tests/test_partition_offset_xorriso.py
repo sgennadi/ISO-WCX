@@ -86,6 +86,32 @@ def target_records(data: bytes, marker: bytes) -> tuple[int, list[int]]:
     return physical.pop(), fields
 
 
+def nested_parent_record(data: bytes, base: int, joliet: bool) -> tuple[int, int]:
+    """Find one non-root dot-dot record in a real independent tree."""
+    views = descriptors(data, base)
+    vd = next(lba*B for _, lba in views
+              if data[lba*B] == (2 if joliet else 1))
+    root = (base+mirrored(data, vd+158))*B
+    length = mirrored(data, vd+166)
+    p = root
+    while p < root+length:
+        n = data[p]
+        if not n:
+            p = (p//B+1)*B
+            continue
+        name = data[p+33:p+33+data[p+32]]
+        if data[p+25]&2 and name not in (b"\0", b"\1"):
+            at = (base+mirrored(data, p+2))*B
+            parent = at+data[at]
+            assert data[parent+32:parent+34] == b"\x01\x01"
+            print(f"base={base} Joliet={joliet} directory={at//B} "
+                  f"dot-dot={base+mirrored(data, parent+2)} "
+                  f"root={root//B}", flush=True)
+            return parent, at
+        p += n
+    raise AssertionError("independent fixture lacks a nested directory")
+
+
 def partition_image(data: bytes, destination: pathlib.Path) -> None:
     assert data[510:512] == b"\x55\xaa"
     matches = []
@@ -137,6 +163,31 @@ def main(editor: str, xorriso: str) -> None:
             assert extract(xorriso, image, logical, root) == marker
             assert extract(xorriso, partition, logical, root) == marker
             incoming = root/"incoming.bin"
+            incoming.write_bytes(b"S"*len(marker))
+            # A known Joliet self-parent quirk is not permission to accept
+            # arbitrary pointers. Corrupt only one of the secondary
+            # records to refer to the target file's data block.
+            for base in (0, BASE):
+                parent, directory = nested_parent_record(original, base, True)
+                assert directory != at
+                bad = bytearray(original)
+                struct.pack_into("<I", bad, parent+2, at//B-base)
+                struct.pack_into(">I", bad, parent+6, at//B-base)
+                image.write_bytes(bad)
+                execute(editor, image, "add", logical, incoming, expect_success=False)
+                assert image.read_bytes() == bad
+                no_workspace_leak(root)
+                # Primary ISO9660/RRIP must still point at its actual
+                # parent. Do not allow the Joliet exception in PVDs.
+                parent, directory = nested_parent_record(original, base, False)
+                bad = bytearray(original)
+                struct.pack_into("<I", bad, parent+2, directory//B-base)
+                struct.pack_into(">I", bad, parent+6, directory//B-base)
+                image.write_bytes(bad)
+                execute(editor, image, "add", logical, incoming, expect_success=False)
+                assert image.read_bytes() == bad
+                no_workspace_leak(root)
+            image.write_bytes(original)
             current = marker
             # Same size, then bounded growth from the original content
             # into zero padding, then shrink. Never reuse a retired

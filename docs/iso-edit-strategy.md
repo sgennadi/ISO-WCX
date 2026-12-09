@@ -459,3 +459,16 @@ absolute image and a separately sliced MBR partition. The dedicated
 read-only CI workflow also runs on the ISO development branches without
 cancelling the main PR's stable candidate matrix. These tests use inert
 boot images and do not prove a Dell firmware ISO will boot.
+
+### Joliet parent-record interoperability
+
+The first independent xorriso fixture exposed a parent-record mismatch
+not present in the synthetic fixture. In libisofs 1.5.x (see
+https://sources.debian.org/src/libisofs/1.5.2-1/libisofs/joliet.c),
+Joliet can write the current directory's geometry into its dot-dot
+record. Accept the exact same-directory extent and size only for a
+non-root Joliet parent record; never use it as a traversal edge or
+change it. The true hierarchy must still agree with both path tables.
+Primary ISO/RRIP and arbitrary other addresses remain strict. Independent
+tests log the actual geometry and assert refusal without modification
+for invalid parent pointers in all four views.
