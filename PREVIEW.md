@@ -1,6 +1,6 @@
-# ISO-WCX v0.21.3 Core and guarded ISO/WIM/UDF Preview notes
+# ISO-WCX v0.21.4 Core and guarded ISO/WIM/UDF Preview notes
 
-Current v0.21.3 candidate adds optional pinned wimlib direct ordinary-file edits, metadata caches and default Windows asynchronous ISO verification. ESD/SWM remain read-only. Earlier release notes below describe historical versions.
+Current v0.21.4 candidate adds optional pinned wimlib direct ordinary-file edits, metadata caches and default Windows asynchronous ISO verification. ESD/SWM remain read-only. Earlier release notes below describe historical versions.
 
 Modern Total Commander WCX plugin with a Stable installation channel and explicitly restricted ISO/WIM/UDF editing. The repository does not authorize redistribution of the legacy ISO.WCX 1.7.6 sources; see PROVENANCE.md. Built with CMake and Visual Studio 2026, MSVC C++26 draft (Windows Win32/x64).
 

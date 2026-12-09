@@ -1,8 +1,8 @@
-name: ISO-WCX Stable v0.21.3
+name: ISO-WCX Stable v0.21.4
 
 on:
   push:
-    branches: [main, release/v0.21.3-staging]
+    branches: [main, release/v0.21.4-staging]
     paths:
       - 'src/**'
       - 'include/**'
@@ -50,12 +50,12 @@ concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
   # Publication is a separate, manually approved signed-release workflow.
-  group: iso-wcx-v0.21.3-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: iso-wcx-v0.21.4-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ISO_WCX_RELEASE_TAG: v0.21.3
-  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.3.zip
+  ISO_WCX_RELEASE_TAG: v0.21.4
+  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.4.zip
 
 jobs:
   diagnostics:
@@ -461,11 +461,11 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
-          python3 tests/test_release_metadata.py 0.21.3
-          grep -Fxq 'version=0.21.3' pluginst.inf
+          python3 tests/test_release_metadata.py 0.21.4
+          grep -Fxq 'version=0.21.4' pluginst.inf
           grep -Fq 'defaultextension=iso,udf,' pluginst.inf
           grep -Fq 'flp,bif,imz' pluginst.inf
-          grep -Fq 'VERSION 0.21.3' CMakeLists.txt
+          grep -Fq 'VERSION 0.21.4' CMakeLists.txt
           python3 qa/package_stable_wim.py --inputs binaries --output "${ISO_WCX_RELEASE_FILE}"
           unzip -t "${ISO_WCX_RELEASE_FILE}"
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx'
@@ -480,9 +480,9 @@ jobs:
       - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
-          name: ISO-WCX-Installable-v0.21.3-Stable
+          name: ISO-WCX-Installable-v0.21.4-Stable
           path: |
-            ISO-WCX-v0.21.3.zip
+            ISO-WCX-v0.21.4.zip
             SHA256SUMS.txt
             RELEASE_CANDIDATE.json
           if-no-files-found: error

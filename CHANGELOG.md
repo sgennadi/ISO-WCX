@@ -1,6 +1,12 @@
 # Changelog
 
-## v0.21.3 — candidate — Fast ISO/UDF and WIM
+## v0.21.4 — candidate — Hybrid ISO and Update
+
+- Bounded existing-file replacement in validated partition-offset Hybrid ISO layouts.
+- Explicit unprovisioned updater downloads with SHA-256 integrity checking and consent. Configured signing keys remain mandatory.
+- Retain exact-package QA, pinned optional wimlib and combined x86/x64 installation.
+
+## v0.21.3 — released — Fast ISO/UDF and WIM
 
 - Default Windows asynchronous exact protected-byte verification, serial fallback, and single-pass ISO staging.
 - Guarded metadata caches and bounded extent ownership lookup.
