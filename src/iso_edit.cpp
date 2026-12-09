@@ -813,8 +813,32 @@ public:
     // Independently traverse each ECMA-119 tree using its OWN LBA base.
     // Protect directory blocks, both path tables and every SUSP CE extent.
     // Compare corresponding raw filename paths and physical file mappings.
+    // Explicit bytewise ordering avoids GCC 13's unbounded memcmp
+    // optimization in std::vector<unsigned char>::operator<=>. ISO
+    // identifiers are bounded but retain their exact binary spelling.
+    struct OffsetIdentifierLess {
+        bool operator()(const Bytes& a,const Bytes& b) const noexcept {
+            const auto common=std::min(a.size(),b.size());
+            for(std::size_t i=0;i<common;++i) {
+                if(a[i]!=b[i])return a[i]<b[i];
+            }
+            return a.size()<b.size();
+        }
+    };
     using OffsetPath=std::vector<Bytes>;
-    using OffsetFileMap=std::map<OffsetPath,std::pair<std::uint64_t,std::uint64_t>>;
+    struct OffsetPathLess {
+        bool operator()(const OffsetPath& a,const OffsetPath& b) const noexcept {
+            const auto common=std::min(a.size(),b.size());
+            const OffsetIdentifierLess less;
+            for(std::size_t i=0;i<common;++i) {
+                if(less(a[i],b[i]))return true;
+                if(less(b[i],a[i]))return false;
+            }
+            return a.size()<b.size();
+        }
+    };
+    using OffsetFileMap=std::map<OffsetPath,std::pair<std::uint64_t,std::uint64_t>,
+                                 OffsetPathLess>;
     OffsetFileMap prove_offset_view(const Bytes& vd,std::uint32_t base,bool j) {
         const auto be=[](const Bytes& b,std::size_t at,unsigned n=4) {
             need(at+n<=b.size(),"truncated partition-offset big-endian field");
@@ -965,7 +989,7 @@ public:
                  "partition-offset directory count exceeds budget");
             offset_directory_regions.emplace_back(at,bytes);
             auto data=read(at,static_cast<std::size_t>(bytes));
-            std::set<Bytes> names;
+            std::set<Bytes,OffsetIdentifierLess> names;
             unsigned dots=0;
             for(std::size_t pos=0;pos<data.size();) {
                 const auto n=std::size_t(data[pos]);
