@@ -38,6 +38,9 @@ FAST_PINS = {
     "wimlib-1.14.5.tar.gz": "84221a3abd5b91228f15f8e6065c335a336237b5738197b75bf419eea561a194",
 }
 FAST_STABLE_FILES = STABLE_FILES | set(FAST_PINS) | {"WIMLIB-NOTICES.txt", "WIMLIB-REBUILD.md"}
+# Explicit release profile: an absent wimlib runtime must never silently
+# downgrade a Fast WIM release to the legacy package schema.
+FAST_STABLE_VERSIONS = frozenset({"0.21.3", "0.21.4", "0.21.5"})
 REQUIRED_EXTENSIONS = frozenset({"iso", "udf", "wim", "esd", "swm",
                                  "flp", "bif", "imz"})
 PREVIEW_EXTENSIONS = frozenset({"fdi", "hdi", "nhd"})
@@ -85,7 +88,7 @@ def check_inf(payload: bytes, version: str, rc: int, build: int) -> None:
 
 def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
     assert rc >= 0 and build >= 0 and (rc > 0 or build == 0), "Invalid channel/build identity"
-    fast = not rc and version in ('0.21.3', '0.21.4')
+    fast = not rc and version in FAST_STABLE_VERSIONS
     expected_files = PREVIEW_FILES if rc else FAST_STABLE_FILES if fast else STABLE_FILES
     # Validate the actual distributable ZIP, not only uncompressed CI outputs.
     with zipfile.ZipFile(path) as package:
@@ -197,8 +200,23 @@ def selftest() -> None:
         write_stable()
         assert len(verify(stable, version, 0, 0)) == 64
         refuse("version mismatch", version_arg="0.21.1")
-        for fast_version in ("0.21.3", "0.21.4"):
+        for fast_version in sorted(FAST_STABLE_VERSIONS):
             refuse("Unexpected installer files", version_arg=fast_version)
+            settings = stable_inf.replace(version.encode(), fast_version.encode())
+            # Correctly named, correctly shaped fake PE files are still not
+            # the pinned upstream bytes. Exercise the fast profile itself.
+            with zipfile.ZipFile(stable, "w") as z:
+                for name in sorted(FAST_STABLE_FILES):
+                    machines = MACHINES | FAST_MACHINES
+                    payload = (fake_pe(*machines[name]) if name in machines
+                               else settings if name == "pluginst.inf"
+                               else b"LGPL COPYING synthetic fixture")
+                    z.writestr(name, payload)
+            refuse("Untrusted Fast WIM dependency", version_arg=fast_version)
+            write_stable(FAST_STABLE_FILES - {"ISO-WCX-libwim-x64.dll"},
+                         settings=settings)
+            refuse("Unexpected installer files", version_arg=fast_version)
+            write_stable()
         refuse("Invalid channel/build", build_arg=123)
         refuse("Unexpected installer files", rc_arg=1, build_arg=123)
         write_stable(STABLE_FILES - {"LICENSE"})

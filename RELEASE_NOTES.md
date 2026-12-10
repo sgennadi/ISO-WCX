@@ -1,16 +1,15 @@
-# ISO-WCX v0.21.4 — Hybrid ISO and Update
+# ISO-WCX v0.21.5 — Hybrid ISO and selected-image export
 
-Release candidate for Hybrid ISO and Update. Publication requires the full Stable matrix, independent optical boot checks, and exact Total Commander acceptance on both architectures.
+Stable candidate. Publication requires the full exact-source Stable matrix and real Total Commander acceptance on both architectures.
 
-## Candidate scope
+## Changes
 
-- Bounded existing-file updates in validated partition-offset Rock Ridge/Joliet layouts, preserving directory views, boot regions and unrelated data.
-- Explicit unprovisioned updater downloads with HTTPS, SHA-256 integrity checking and separate installation consent. Configured signing keys still require valid signatures.
-- Retain pinned optional wimlib 1.14.5, native WIMGAPI fallback, combined x86/x64 ZIP, upstream source and notices. No setup EXE, CMD or PS1.
-- Retain strict release provenance, package and toolchain checks.
+- Export Image Structure starts with the image under the cursor in the active Total Commander pane. Unicode names and manual selection of a different image are supported.
+- Recognize MBR type 0xCD as a candidate for bounded existing-file changes in validated partition-offset Rock Ridge/Joliet layouts with an appended EFI partition. Keep all four namespace/extent ownership checks and protected boot ranges.
+- Independent xorriso fixtures and SeaBIOS/OVMF optical boot regression tests cover the new profile. Original Dell T560 media, general hybrid allocation/F7/Delete, USB/HDD boot and Secure Boot are not certified.
+- Preserve combined Win32/x64 installer ZIP, pinned optional wimlib 1.14.5 and native WIMGAPI fallback; ESD/SWM stay read-only.
+- Retain HTTPS/SHA-256 download and explicit installation consent. Pinned signing keys require signature verification. Prompt-free upgrades without Associate dialogs are separate unfinished work (#128); this release still uses Total Commander's INF installer.
 
-Bounded growth and descriptor diagnostics were integrated in PR #125. The release matrix also verifies the integrated candidate. General sector allocation and namespace editing on partition-offset hybrids, exact Dell T560 media, USB/HDD boot and Secure Boot are not certified.
+## Installation and publication
 
-## Installation
-
-Once published, obtain ISO-WCX-v0.21.4.zip and SHA256SUMS.txt from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify the checksum and, for signed releases, the signature using an independently trusted public key. SHA-256 alone provides integrity, not publisher authentication. The maintainer-requested unsigned v0.21.4 path runs automatically only after a full successful current-main Stable run, subject to protected publication. It does not authorize future unsigned versions. Open the verified ZIP in Total Commander, confirm installation and restart TC.
+Obtain ISO-WCX-v0.21.5.zip from https://github.com/sgennadi/ISO-WCX/releases/latest only after publication. Verify SHA256SUMS.txt and, for signed releases, the signature against an independently trusted public key. SHA-256 alone is not publisher authentication. Open the verified combined ZIP in TC and restart TC. Unsigned publication, if separately authorized for this version, requires the protected manual release workflow and successful exact-current-main candidate acceptance. Earlier releases are immutable.

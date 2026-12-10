@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.21.4 — candidate — Hybrid ISO and Update
+## v0.21.5 — candidate — Hybrid ISO and selected-image export
+
+- Preselect the active Total Commander caret image for Export Image Structure; retain manual browsing, Unicode and read-only behavior.
+- Recognize MBR 0xCD as a strictly validated offset-16 ISO candidate, including independent appended-EFI and optical BIOS/UEFI fixtures.
+- Require real TC x86/x64 export acceptance on the exact Stable ZIP; retain all existing release gates.
+- Prompt-free upgrades remain separate work; the existing INF installation path is unchanged.
+
+## v0.21.4 — released — Hybrid ISO and Update
 
 - Bounded existing-file replacement in validated partition-offset Hybrid ISO layouts.
 - Explicit unprovisioned updater downloads with SHA-256 integrity checking and consent. Configured signing keys remain mandatory.
