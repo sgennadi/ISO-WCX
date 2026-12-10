@@ -152,12 +152,12 @@ there is no fallback on signature failure. The existing v0.21.2 RC and
 v0.21.3 binaries are not changed by this source update. Install a new
 build manually once to migrate from the old incompatible RC updater.
 
-## Optional v0.21.4 manual unsigned publication
+## Maintainer-requested v0.21.4 unsigned publication
 
-The separate manual workflow is preparation, not authorization. Dispatch
-only if the maintainer explicitly approves this version without a signing
-key: enter the successful current-main Stable run ID and exactly
-`v0.21.4 UNSIGNED`. There is no automatic trigger. The protected
+The version-specific publisher runs automatically after a successful
+current-main v0.21.4 Stable workflow. Manual dispatch remains available
+with the successful main run ID and exactly `v0.21.4 UNSIGNED`.
+Authorization is limited to this version; the protected
 `stable-release` environment is still required. The publisher independently
 checks the exact source, successful main run, unique artifact, both real
 TC jobs, independent optical job, packaging and handoff, then validates the
