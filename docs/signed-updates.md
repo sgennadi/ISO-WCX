@@ -151,3 +151,17 @@ nonempty pinned-key configuration must use signed verification or fail;
 there is no fallback on signature failure. The existing v0.21.2 RC and
 v0.21.3 binaries are not changed by this source update. Install a new
 build manually once to migrate from the old incompatible RC updater.
+
+## Optional v0.21.4 manual unsigned publication
+
+The separate manual workflow is preparation, not authorization. Dispatch
+only if the maintainer explicitly approves this version without a signing
+key: enter the successful current-main Stable run ID and exactly
+`v0.21.4 UNSIGNED`. There is no automatic trigger. The protected
+`stable-release` environment is still required. The publisher independently
+checks the exact source, successful main run, unique artifact, both real
+TC jobs, independent optical job, packaging and handoff, then validates the
+ZIP and checksum before creating a new immutable tag. It refuses a nonempty
+configured key or a changed main commit. Signed publication is unchanged.
+SHA-256 verifies integrity, not publisher identity. Do not use this path
+for a pinned-key build.
