@@ -496,6 +496,14 @@ if(BUILD_TESTING)
   add_executable(update_policy_tests tests/update_policy.cpp)
   target_include_directories(update_policy_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME native_updater_release_metadata_validation COMMAND update_policy_tests)
+  # Development-only preflight; no update installation code is invoked.
+  add_executable(update_package_tests tests/update_package.cpp src/update_package.cpp)
+  target_include_directories(update_package_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(update_package_tests PRIVATE ${ISO_WCX_ZLIB_TARGET})
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME native_stable_zip_preflight
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_update_package.py"
+            "$<TARGET_FILE:update_package_tests>")
 endif()
 
 if(BUILD_TESTING)
