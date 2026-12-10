@@ -71,8 +71,15 @@ def select_iso_packer(w):
 
 
 def filename_edit(w, expected):
-    # Windows can display an absolute filename or its leaf in the dialog.
+    # Explorer may hide known extensions in both Open and Save dialogs.
+    # Accept an exact stem only in the expected directory. A successful
+    # test still requires opening without retyping and checking the exact
+    # report filename, size and source hashes below.
     allowed = {str(expected).casefold(), expected.name.casefold()}
+    expected_dir = "Address: " + str(expected.parent)
+    if any(h.text_of(c).casefold() == expected_dir.casefold()
+           for c in h.controls(w)):
+        allowed.add(expected.stem.casefold())
     matches = [c for c in w.descendants()
                if c.class_name().casefold() == "edit" and c.is_visible() and
                h.text_of(c).strip('"').casefold() in allowed]
@@ -91,7 +98,9 @@ def export_case(exe, root, plugin, side, selected_name, other_name=None):
     selected.write_bytes(h.fixture(joliet=True) + bytes(9 * h.B))
     if other != selected:
         other.write_bytes(h.fixture(joliet=True) + bytes(10 * h.B))
-    before = {p: h.digest(p) for p in {selected, other}}
+    decoy = selected.with_name("aaa-unselected.iso")
+    decoy.write_bytes(h.fixture(joliet=True) + bytes(11 * h.B))
+    before = {p: h.digest(p) for p in {selected, other, decoy}}
     host = FilesystemHost(exe, root / "host", plugin, left, right)
     try:
         host.startup()
@@ -114,11 +123,14 @@ def export_case(exe, root, plugin, side, selected_name, other_name=None):
         click_named(save, {"Save"})
         h.wait_for("actual metadata report written", lambda: report.is_file(), 45)
         body = report.read_text(encoding="utf-8-sig")
-        assert "Image filename: " + other.name in body, body[:400]
-        assert "Image modified: no" in body
+        assert "Image filename: " + other.name in body.splitlines(), body[:400]
+        assert "Image size bytes: " + str(other.stat().st_size) in body.splitlines()
+        assert "Image modified: no" in body.splitlines()
         assert all(h.digest(p) == digest for p, digest in before.items())
         done = modal(host, lambda t: t == "ISO-WCX Export Image Structure")
-        click_named(done, {"Close"})
+        # TaskDialog uses IDNO/Close; the legacy MessageBox uses IDNO/No.
+        # Never select Open report (IDYES) or dismiss an error as success.
+        click_named(done, {"Close", "No"})
         h.wait_for("settings enabled", settings.is_enabled, 20)
         click_id(settings, 2)
         h.wait_for("pack dialog enabled", pack.is_enabled, 20)
@@ -151,6 +163,8 @@ if __name__ == "__main__":
         try:
             export_case(exe, root / "left", plugin, 1, "caret-left.iso")
             export_case(exe, root / "right", plugin, 2,
+                        "caret-\u05d3\u05dc.iso")
+            export_case(exe, root / "manual-override", plugin, 2,
                         "caret-\u05d3\u05dc.iso", "different.iso")
         finally:
             if old is None:

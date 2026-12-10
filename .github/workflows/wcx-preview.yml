@@ -109,7 +109,7 @@ jobs:
           }
           $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-export-selection'
           New-Item -ItemType Directory -Path $root | Out-Null
-          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
           if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
           "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Extract official signed Total Commander into isolated workspace
@@ -140,6 +140,9 @@ jobs:
           "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Actual Total Commander Export Image Structure
         shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           python -m py_compile qa/real_tc_export_selection.py
