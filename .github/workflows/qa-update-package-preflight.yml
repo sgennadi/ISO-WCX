@@ -4,6 +4,9 @@ on:
     branches: [work/update-package-preflight]
     paths:
       - 'src/update_package.cpp'
+      - 'src/update_transaction.cpp'
+      - 'include/iso_wcx/update_transaction.hpp'
+      - 'tests/update_transaction.cpp'
       - 'include/iso_wcx/update_package.hpp'
       - 'include/iso_wcx/update_policy.hpp'
       - 'tests/update_package.cpp'
@@ -36,3 +39,7 @@ jobs:
           echo '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40  /tmp/ISO-WCX-v0.21.4.zip' | sha256sum --check --strict
           python3 tests/test_installer_zip.py /tmp/ISO-WCX-v0.21.4.zip 0.21.4 0 0
           ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/update-package-test /tmp/ISO-WCX-v0.21.4.zip v0.21.4
+      - name: Test offline update transaction under sanitizers
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -Iinclude src/update_transaction.cpp tests/update_transaction.cpp -o /tmp/update-transaction-test
+          ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/update-transaction-test

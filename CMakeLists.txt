@@ -504,6 +504,9 @@ if(BUILD_TESTING)
   add_test(NAME native_stable_zip_preflight
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_update_package.py"
             "$<TARGET_FILE:update_package_tests>")
+  add_executable(update_transaction_tests tests/update_transaction.cpp src/update_transaction.cpp)
+  target_include_directories(update_transaction_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME native_offline_update_transaction COMMAND update_transaction_tests)
 endif()
 
 if(BUILD_TESTING)
