@@ -14,8 +14,10 @@ LRESULT CALLBACK host_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg!=WM_COPYDATA)return DefWindowProcW(hwnd,msg,wp,lp);
     const auto* data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
     if(!respond || !data || data->dwData!='G'+256u*'W' ||
-       !data->lpData || !data->cbData || data->cbData>2)return FALSE;
-    const auto command=std::string_view(static_cast<const char*>(data->lpData),data->cbData);
+       !data->lpData || data->cbData<2 || data->cbData>3)return FALSE;
+    const auto* chars=static_cast<const char*>(data->lpData);
+    if(chars[data->cbData-1]!='\0')return FALSE;
+    const auto command=std::string_view(chars,data->cbData-1);
     std::wstring answer;
     if(command=="A")answer=active;
     else if(command=="LP" || command=="RP")answer=directory;

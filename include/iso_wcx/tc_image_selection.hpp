@@ -112,7 +112,9 @@ struct Receiver {
         reply.received=false;
         reply.length=0;
         char command[]={first,second,0};
-        COPYDATASTRUCT data{query_id,second?2u:1u,command};
+        // TC expects an ANSI command string including its terminating NUL,
+        // even for the Unicode response variant.
+        COPYDATASTRUCT data{query_id,second?3u:2u,command};
         DWORD_PTR ignored=0;
         if(!SendMessageTimeoutW(reply.host,WM_COPYDATA,
             reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
@@ -126,10 +128,18 @@ struct Receiver {
 inline Selection capture(HWND owner,HINSTANCE instance) noexcept {
     try {
         if(!owner || !instance)return {};
-        const HWND host=GetAncestor(owner,GA_ROOTOWNER);
-        if(!host)return {};
+        HWND host=GetAncestor(owner,GA_ROOT);
+        // A configuration dialog can be owned by TC; Delphi may also
+        // have a hidden application window above the visible TC window.
+        // Follow only the supplied owner chain, never FindWindow.
+        for(unsigned depth=0;host && depth<16;++depth) {
+            wchar_t name[64]{};
+            if(GetClassNameW(host,name,64) &&
+               std::wstring_view(name)==L"TTOTAL_CMD")break;
+            host=GetWindow(host,GW_OWNER);
+        }
         wchar_t name[64]{};
-        if(!GetClassNameW(host,name,64) ||
+        if(!host || !GetClassNameW(host,name,64) ||
            std::wstring_view(name)!=L"TTOTAL_CMD")return {};
         DWORD pid=0;
         const auto thread=GetWindowThreadProcessId(host,&pid);
