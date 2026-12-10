@@ -16,6 +16,7 @@
 #include "iso_wcx/universal_diagnostics.hpp"
 #include "iso_wcx/modern_dialog.hpp"
 #include "iso_wcx/settings_command.hpp"
+#include "iso_wcx/tc_image_selection.hpp"
 
 #include <bcrypt.h>
 #include <commdlg.h>
@@ -76,6 +77,7 @@ using Internet=std::unique_ptr<std::remove_pointer_t<HINTERNET>,
 
 struct State {
     HINSTANCE module=nullptr;
+    tc_image_selection::Selection export_selection;
     bool automatic=true;
     bool russian=false;
     bool preview_channel=false;
@@ -791,8 +793,13 @@ std::wstring from_utf8(std::string_view value) {
         throw std::runtime_error("invalid UTF-8 conversion");
     return result;
 }
-std::optional<std::filesystem::path> choose_structure_image(HWND owner) {
+std::optional<std::filesystem::path> choose_structure_image(
+        HWND owner,const tc_image_selection::Selection& selection) {
     std::array<wchar_t,32768> name{};
+    const auto initial=selection.directory.wstring();
+    const auto selected=selection.image.wstring();
+    if(!selected.empty() && selected.size()<name.size())
+        std::copy(selected.begin(),selected.end(),name.begin());
     constexpr wchar_t filter[] =
         L"Disk images (*.iso;*.udf;*.wim;*.esd;*.swm;*.vhd;*.vhdx;*.img;*.ima)\0"
         L"*.iso;*.udf;*.wim;*.esd;*.swm;*.vhd;*.vhdx;*.img;*.ima;*.bif;*.mds;*.ccd;*.nrg;*.cue;*.cso;*.zso;*.chd\0"
@@ -803,6 +810,7 @@ std::optional<std::filesystem::path> choose_structure_image(HWND owner) {
     ofn.lpstrFile=name.data();
     ofn.nMaxFile=static_cast<DWORD>(name.size());
     ofn.lpstrFilter=filter;
+    ofn.lpstrInitialDir=initial.empty()?nullptr:initial.c_str();
     ofn.lpstrTitle=L"ISO-WCX - Select image to inspect";
     ofn.Flags=OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|
               OFN_NOCHANGEDIR|OFN_HIDEREADONLY;
@@ -897,9 +905,10 @@ void write_structure_atomically(const std::filesystem::path& image,
         throw std::runtime_error("cannot atomically finalize structure report");
     }
 }
-void export_structure_dialog(HWND dlg,bool ru) {
+void export_structure_dialog(HWND dlg,bool ru,
+                             const tc_image_selection::Selection& selection) {
     try {
-        const auto image=choose_structure_image(dlg);
+        const auto image=choose_structure_image(dlg,selection);
         if(!image)return;
         const auto destination=choose_structure_output(dlg,*image);
         if(!destination)return;
@@ -1253,7 +1262,10 @@ INT_PTR CALLBACK dialog_proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(cmd==id_check) {check_release(dlg,*state,true);return TRUE;}
         if(cmd==id_install) {download_and_offer(dlg,*state);return TRUE;}
-        if(cmd==id_export) {export_structure_dialog(dlg,state->russian);return TRUE;}
+        if(cmd==id_export) {
+            export_structure_dialog(dlg,state->russian,state->export_selection);
+            return TRUE;
+        }
         if(cmd==id_diag_export) {
             const auto report=diagnostics::export_report();
             if(report.empty()) {
@@ -1402,6 +1414,8 @@ void configure_updates(HWND parent,HINSTANCE instance) {
     std::memcpy(raw.data()+font_offset+sizeof(WORD),face,sizeof(face));
     State state{};
     state.module=instance;
+    // Snapshot the owning TC panel before Settings changes focus.
+    state.export_selection=tc_image_selection::capture(parent,instance);
     (void)DialogBoxIndirectParamW(instance,
         reinterpret_cast<const DLGTEMPLATE*>(raw.data()),
         parent,dialog_proc,reinterpret_cast<LPARAM>(&state));
