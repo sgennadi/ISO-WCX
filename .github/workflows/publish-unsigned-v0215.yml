@@ -1,7 +1,13 @@
-# Optional v0.21.5-only publication. Explicit version-specific consent is required.
+# Maintainer-authorized automatic unsigned publication for v0.21.5 ONLY.
+# The existing stable-release environment still controls publication.
+# This version-specific authorization is not inherited by later releases.
 # Never publish with a configured key. This is not a grant for later versions.
 name: Publish unsigned v0.21.5 after exact Stable acceptance
 on:
+  workflow_run:
+    workflows: ['ISO-WCX Stable v0.21.5']
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       build_run_id:
@@ -20,7 +26,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
-    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: >-
+      github.repository == 'sgennadi/ISO-WCX' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == 'sgennadi/ISO-WCX' &&
+        github.event.workflow_run.head_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -35,14 +49,17 @@ jobs:
         id: provenance
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.build_run_id }}
           RELEASE_EVENT: ${{ github.event_name }}
           CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
           RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
-          [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]]
+          case "$RELEASE_EVENT" in
+            workflow_dispatch) [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]] ;;
+            workflow_run) ;; # Explicit authorization in this v0.21.5-only workflow.
+            *) exit 1 ;;
+          esac
           [[ -z "$RELEASE_PUBLIC_KEY" ]]
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
           python3 tests/test_release_metadata.py 0.21.5
@@ -105,8 +122,11 @@ jobs:
           CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
-          [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]]
+          case "$RELEASE_EVENT" in
+            workflow_dispatch) [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]] ;;
+            workflow_run) ;; # Explicit authorization in this v0.21.5-only workflow.
+            *) exit 1 ;;
+          esac
           [[ -z "$RELEASE_PUBLIC_KEY" ]]
           [[ "$CANDIDATE_COMMIT" == "$GITHUB_SHA" ]]
           digest="$(RELEASE_PUBLIC_KEY='' python3 tools/verify-stable-v0215.py release-asset "$CANDIDATE_COMMIT" "$EXPECTED_DIGEST")"

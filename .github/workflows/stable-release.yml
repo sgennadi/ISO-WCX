@@ -12,6 +12,7 @@ on:
       - 'tools/verify-stable-v0215.py'
       - 'tools/verify-v0215-release-jobs.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
+      - '.github/workflows/publish-unsigned-v0215.yml'
       - '.github/workflows/stable-release.yml'
       - 'RELEASE_NOTES.md'
       - 'CMakeLists.txt'
@@ -28,6 +29,7 @@ on:
       - 'tools/verify-stable-v0215.py'
       - 'tools/verify-v0215-release-jobs.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
+      - '.github/workflows/publish-unsigned-v0215.yml'
       - '.github/workflows/stable-release.yml'
       - 'CMakeLists.txt'
       - 'pluginst.inf'
@@ -53,7 +55,8 @@ permissions:
 concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
-  # Publication is a separate, manually approved signed-release workflow.
+  # Publication remains a separate protected workflow; v0.21.5 alone has
+  # explicit maintainer authorization for an automatic unsigned handoff.
   group: iso-wcx-v0.21.5-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -676,8 +679,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
     runs-on: ubuntu-24.04
     steps:
-      - name: Require offline signing and separate publication approval
+      - name: Hand off exact accepted candidate to protected publication workflow
         run: |
           echo "Candidate built from $GITHUB_SHA in run $GITHUB_RUN_ID."
-          echo "Download the candidate, sign its exact manifest offline, then dispatch Publish signed Stable."
+          echo "For v0.21.5 only, the authorized unsigned publisher checks this successful main run, an empty signing-key configuration and protected environment. Signed publication still requires offline signing."
           echo "This workflow has read-only permissions and cannot publish a release."
