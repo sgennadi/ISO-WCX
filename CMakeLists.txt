@@ -625,6 +625,10 @@ if(WIN32)
       PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME wcx_settings_focus_does_not_click
       COMMAND wcx_settings_command_tests)
+    add_executable(wcx_tc_image_selection_tests tests/tc_image_selection_windows.cpp)
+    target_include_directories(wcx_tc_image_selection_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(wcx_tc_image_selection_tests PRIVATE user32)
+    add_test(NAME wcx_export_preselects_current_tc_image COMMAND wcx_tc_image_selection_tests)
     add_executable(wcx_host_dispatch_diagnostics_tests
       tests/wcx_host_dispatch_diagnostics.cpp src/operation_diagnostics.cpp)
     target_include_directories(wcx_host_dispatch_diagnostics_tests

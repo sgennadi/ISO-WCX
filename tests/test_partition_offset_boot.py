@@ -109,7 +109,7 @@ def boot(image: pathlib.Path, firmware: str, stage: str,
                     process.wait(timeout=5)
 
 
-def main(editor: str, xorriso: str) -> None:
+def main(editor: str, xorriso: str, appended: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-offset-boot-") as temp:
         root = pathlib.Path(temp)
         source = root/"source"
@@ -120,14 +120,29 @@ def main(editor: str, xorriso: str) -> None:
         (source/"data/unchanged.txt").write_bytes(b"keep this file")
         make_boot_images(source, root)
         image = root/"boot.iso"
+        extra = []
+        efi_path = "BOOT/EFI.IMG"
+        if appended:
+            esp = root/"appended.esp"
+            (source/efi_path).rename(esp)
+            extra = ["-append_partition", "2", "0xef", str(esp)]
+            efi_path = "--interval:appended_partition_2:all::"
         execute(xorriso, "-as", "mkisofs", "-R", "-J", "-iso-level", "3",
-                "-partition_offset", str(BASE), "-iso_mbr_part_type", "0x17",
+                "-partition_offset", str(BASE), "-iso_mbr_part_type",
+                "0xcd" if appended else "0x17",
                 "-partition_cyl_align", "off", "-V", "WCX_BOOT_TEST",
-                "-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
+                *extra, "-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
                 "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
-                "-eltorito-alt-boot", "-e", "BOOT/EFI.IMG", "-no-emul-boot",
+                "-eltorito-alt-boot", "-e", efi_path, "-no-emul-boot",
                 "-o", image, source)
         original = image.read_bytes()
+        if appended:
+            entries = [(original[446+16*i+4], *struct.unpack_from(
+                        "<II", original, 446+16*i+8)) for i in range(4)]
+            iso_entry, = [(t, s, n) for t, s, n in entries if t == 0xcd and s == BASE*4]
+            esp_entry, = [(t, s, n) for t, s, n in entries if t == 0xef]
+            assert iso_entry[1]+iso_entry[2] == esp_entry[1]
+            assert original[esp_entry[1]*512:(esp_entry[1]+esp_entry[2])*512] == esp.read_bytes()
         at, fields = target_records(original, marker)
         assert len(fields) == 4
         for firmware in ("BIOS", "UEFI"):
@@ -167,3 +182,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("usage: test_partition_offset_boot.py <editor> <xorriso>")
     main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], appended=True)

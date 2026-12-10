@@ -8,6 +8,8 @@ on:
       - 'src/**'
       - 'include/**'
       - 'tests/**'
+      - 'qa/real_tc_export_selection.py'
+      - 'qa/real_tc_host.py'
       - 'tools/**'
       - 'CMakeLists.txt'
       - '.github/workflows/wcx-preview.yml'
@@ -62,7 +64,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [Win32, x64]
+        include:
+          - arch: Win32
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
     steps:
       - uses: actions/checkout@v7
       - name: Configure Visual Studio 2026 with experimental C++26
@@ -87,6 +97,68 @@ jobs:
       - name: Verify Windows RC version resource and installer identity
         shell: pwsh
         run: pwsh -NoProfile -File tests/test_rc_version.ps1 -Arch ${{ matrix.arch }} -ExpectedBuild ${{ github.run_number }} -ExpectedRC 1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated real TC export acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: real TC export requires an interactive Windows desktop'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-export-selection'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual Total Commander Export Image Structure
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile qa/real_tc_export_selection.py
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid QA script' }
+          python -u qa/real_tc_export_selection.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'export') (Resolve-Path 'build/Release').Path
+          if ($LASTEXITCODE -ne 0) { throw 'Real TC export selection failed or blocked' }
+      - name: Retain export acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-tc-export-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/iso-wcx-export-selection/**/window*.png
+            ${{ runner.temp }}/iso-wcx-export-selection/**/operations.jsonl
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload preview binaries
         uses: actions/upload-artifact@v7
         with:

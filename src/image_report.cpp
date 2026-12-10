@@ -178,7 +178,7 @@ OpticalProbeInfo probe_optical(Report& report,
                 const auto start=std::uint64_t(le32(block.data()+at+8));
                 const auto count=std::uint64_t(le32(block.data()+at+12));
                 if(!type && !start && !count)continue;
-                if((type==0x17 || type==0x83) && start==64 &&
+                if((type==0x17 || type==0x83 || type==0xcd) && start==64 &&
                    count && start<size/512u && count<=size/512u-start) {
                     ++offset16_mbr_candidates;
                     offset16_mbr_end=(start+count)*512u;

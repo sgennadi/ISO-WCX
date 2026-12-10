@@ -228,6 +228,25 @@ int main() {
              "Equal primary volume ends not diagnosed");
         need(additional.find("Offset-16 LBA 33 corresponding first-set volume end byte (exclusive)=65536 ends_match_as_recorded=no")!=std::string::npos,
              "Different Joliet volume ends not diagnosed");
+        // Recognize the Dell MBR type as a geometry candidate only.
+        bytes[450]=0xcd;
+        {
+            std::ofstream out(image,std::ios::binary|std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto dell=iso_wcx::build_image_structure_report(image);
+        need(dell.find("MBR offset-16 ISO partition candidates: 1")!=std::string::npos,
+             "0xCD offset partition was not recognized");
+        need(dell.find("signature candidate only; full ownership proof not run")!=std::string::npos,
+             "0xCD geometry must not claim write authorization");
+        {
+            std::ifstream in(image,std::ios::binary);
+            const std::vector<std::uint8_t> unchanged(
+                (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
+            need(unchanged==bytes,"0xCD report changed source");
+        }
+        bytes[450]=0x17;
         // Model the case where a supplementary descriptor remains at
         // 33 and sector 32 is actually zero. The old field report alone
         // cannot prove that the real Dell ISO lacks its secondary PVD.

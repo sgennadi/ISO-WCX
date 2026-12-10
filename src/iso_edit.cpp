@@ -425,7 +425,10 @@ public:
                     const auto type=system[at+4];
                     if(type && !le(system,at+8))
                         throw EditUnsupported(unsupported);
-                    if((type!=0x17 && type!=0x83) || le(system,at+8)!=64)
+                    // Dell/SUSE-style ISO mastering uses type 0xCD, often
+                    // with an appended EFI partition. This only admits a
+                    // candidate; all namespace/ownership checks still apply.
+                    if((type!=0x17 && type!=0x83 && type!=0xcd) || le(system,at+8)!=64)
                         continue;
                     ++candidates;
                     offset_partition_end=(64ull+le(system,at+12))*512u;
