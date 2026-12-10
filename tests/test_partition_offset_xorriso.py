@@ -118,7 +118,7 @@ def partition_image(data: bytes, destination: pathlib.Path) -> None:
     for i in range(4):
         entry = 446+16*i
         start, count = struct.unpack_from("<II", data, entry+8)
-        if data[entry+4] == 0x17 and start == BASE*4:
+        if data[entry+4] in (0x17, 0x83, 0xcd) and start == BASE*4:
             matches.append((start, count))
     assert len(matches) == 1, matches
     start, count = matches[0]
@@ -129,8 +129,11 @@ def partition_image(data: bytes, destination: pathlib.Path) -> None:
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
-        for bootable in (False, True):
-            mode = "dual-boot" if bootable else "data-only"
+        for mode, bootable, partition_type, appended in (
+            ("data-only", False, 0x17, False),
+            ("dual-boot", True, 0x17, False),
+            ("dell-appended-esp", True, 0xcd, True),
+        ):
             source = root/mode
             (source/"data").mkdir(parents=True)
             logical = "data/rr-file.txt"
@@ -143,20 +146,37 @@ def main(editor: str, xorriso: str) -> None:
             image = root/(mode+".iso")
             command = [
                 xorriso, "-as", "mkisofs", "-R", "-J", "-iso-level", "3",
-                "-partition_offset", str(BASE), "-iso_mbr_part_type", "0x17",
+                "-partition_offset", str(BASE), "-iso_mbr_part_type", hex(partition_type),
                 "-partition_cyl_align", "off", "-V", "OFFSET_TEST",
                 "-o", str(image),
             ]
             if bootable:
                 (source/"BOOT").mkdir()
                 (source/"BOOT/BIOS.IMG").write_bytes(b"B"*4096)
-                (source/"BOOT/EFI.IMG").write_bytes(b"E"*16384)
+                esp = root/"appended.esp" if appended else source/"BOOT/EFI.IMG"
+                esp.write_bytes(b"E"*16384)
+                if appended:
+                    command += ["-append_partition", "2", "0xef", str(esp)]
                 command += ["-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
                             "-no-emul-boot", "-boot-load-size", "4",
-                            "-eltorito-alt-boot", "-e", "BOOT/EFI.IMG",
+                            "-eltorito-alt-boot", "-e",
+                            "--interval:appended_partition_2:all::" if appended else "BOOT/EFI.IMG",
                             "-no-emul-boot"]
             execute(*command, str(source))
             original = image.read_bytes()
+            entries = [(original[446+16*i+4], *struct.unpack_from(
+                        "<II", original, 446+16*i+8)) for i in range(4)]
+            iso_entry, = [(t, s, n) for t, s, n in entries
+                          if t == partition_type and s == BASE*4]
+            if appended:
+                esp_entry, = [(t, s, n) for t, s, n in entries if t == 0xef]
+                assert iso_entry[1]+iso_entry[2] == esp_entry[1]
+                assert original[esp_entry[1]*512:(esp_entry[1]+esp_entry[2])*512] == esp.read_bytes()
+                # Reproduce the reported unequal absolute PVD/Joliet ends,
+                # with the partition-relative views bounded by the ISO MBR.
+                ends = [(base+mirrored(original, lba*B+80))*B
+                        for base, lba in descriptors(original, BASE)]
+                assert all(end <= esp_entry[1]*512 for end in ends)
             partition = root/(mode+"-partition.iso")
             partition_image(original, partition)
             at, fields = target_records(original, marker)
