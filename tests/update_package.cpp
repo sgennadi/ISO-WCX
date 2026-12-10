@@ -6,11 +6,11 @@ int main(int argc,char** argv) {
     if(argc!=3)return 2;
     try {
         std::ifstream in(argv[1],std::ios::binary|std::ios::ate);
-        const auto size=in.tellg();
+        const std::streamoff size=in.tellg();
         if(size<22 || size>64*1024*1024)throw std::runtime_error("bad fixture size");
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
         in.seekg(0);
-        if(!in.read(reinterpret_cast<char*>(bytes.data()),size))
+        if(!in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(size)))
             throw std::runtime_error("fixture read failure");
         const auto files=iso_wcx::update::decode_stable_package(bytes,argv[2]);
         if(files.size()!=15)throw std::runtime_error("missing member");

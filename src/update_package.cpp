@@ -70,6 +70,7 @@ void check_inf(Bytes bytes,std::string_view tag) {
     if(text.starts_with("\xef\xbb\xbf"))text.remove_prefix(3);
     need(text.find('\0')==text.npos,"embedded NUL in INF");
     bool section=false,version=false,type=false,file=false,dir=false;
+    bool description=false,extensions=false;
     while(!text.empty()) {
         const auto end=text.find('\n');
         auto line=text.substr(0,end);
@@ -94,11 +95,39 @@ void check_inf(Bytes bytes,std::string_view tag) {
             need(!file && value=="ISO-WCX.wcx","INF filename mismatch");file=true;
         } else if(key=="defaultdir") {
             need(!dir && value=="ISO-WCX","INF directory mismatch");dir=true;
+        } else if(key=="description") {
+            const auto prefix=std::string("ISO-WCX ")+std::string(tag)+" Stable";
+            need(!description && (value==prefix || value.starts_with(prefix+": ")),
+                 "INF channel or description mismatch");
+            description=true;
+        } else if(key=="defaultextension") {
+            need(!extensions && !value.empty() && value.size()<=1024,
+                 "invalid INF extension list");
+            std::vector<std::string_view> parsed;
+            auto rest=value;
+            while(!rest.empty()) {
+                const auto comma=rest.find(',');
+                const auto ext=rest.substr(0,comma);
+                need(!ext.empty() && ext.size()<=16 &&
+                     std::all_of(ext.begin(),ext.end(),[](char ch){
+                        return (ch>='a' && ch<='z') || (ch>='0' && ch<='9');
+                     }) && std::find(parsed.begin(),parsed.end(),ext)==parsed.end(),
+                     "invalid or duplicate INF extension");
+                parsed.push_back(ext);
+                if(comma==rest.npos)break;
+                rest.remove_prefix(comma+1);
+                need(!rest.empty(),"empty trailing INF extension");
+            }
+            need(std::find(parsed.begin(),parsed.end(),"iso")!=parsed.end() &&
+                 std::find(parsed.begin(),parsed.end(),"wim")!=parsed.end(),
+                 "missing primary INF extensions");
+            extensions=true;
         } else {
-            need(key=="description" || key=="defaultextension","unexpected INF key");
+            need(false,"unexpected INF key");
         }
     }
-    need(section && version && type && file && dir,"incomplete pluginst.inf");
+    need(section && version && type && file && dir && description && extensions,
+         "incomplete pluginst.inf");
 }
 }
 std::vector<PackageMember> decode_stable_package(Bytes zip,std::string_view tag) {

@@ -12,11 +12,11 @@ from test_installer_zip import FAST_STABLE_FILES, MACHINES, FAST_MACHINES, fake_
 VERSION = "v0.21.5"
 INF = (b"[plugininstall]\r\nversion=0.21.5\r\ntype=wcx\r\n"
        b"file=ISO-WCX.wcx\r\ndefaultdir=ISO-WCX\r\n"
-       b"description=ISO-WCX Stable\r\ndefaultextension=iso,wim\r\n")
+       b"description=ISO-WCX v0.21.5 Stable\r\ndefaultextension=iso,wim\r\n")
 FILES = {name: fake_pe(*(MACHINES | FAST_MACHINES)[name])
          if name in (MACHINES | FAST_MACHINES)
          else INF if name == "pluginst.inf" else b"fixture"
-         for name in FAST_STABLE_FILES}
+         for name in sorted(FAST_STABLE_FILES)}
 
 
 def main():
@@ -27,7 +27,8 @@ def main():
         def check(data, expected, tag=VERSION):
             path.write_bytes(data)
             p = subprocess.run([executable, str(path), tag], capture_output=True, text=True)
-            if (p.returncode == 0) != expected:
+            # A crash/ASan abort is not a valid rejection.
+            if p.returncode != (0 if expected else 1):
                 raise AssertionError(f"unexpected preflight result: {p.returncode} {p.stdout} {p.stderr}")
 
         def make(items, compression=zipfile.ZIP_DEFLATED):
@@ -53,15 +54,36 @@ def main():
         swapped = dict(FILES)
         swapped["ISO-WCX.wcx"] = FILES["ISO-WCX.wcx64"]
         check(make(swapped.items()), False)
-        bad_inf = dict(FILES)
-        bad_inf["pluginst.inf"] = INF + b"version=0.21.5\r\n"
-        check(make(bad_inf.items()), False)
+        for invalid_inf in (
+            INF+b"version=0.21.5\r\n",
+            INF+b"description=ISO-WCX v0.21.5 Stable\r\n",
+            INF.replace(b"Stable", b"RC1"),
+            INF.replace(b"iso,wim", b"iso,iso,wim"),
+            INF.replace(b"iso,wim", b"iso,wim,"),
+            INF.replace(b"iso,wim", b"iso"),
+            INF.replace(b"iso,wim", b"iso,wim/evil"),
+            INF.replace(b"description=", b"unknown="),
+        ):
+            bad_inf = dict(FILES)
+            bad_inf["pluginst.inf"] = invalid_inf
+            check(make(bad_inf.items()), False)
         symlink = zipfile.ZipInfo("LICENSE")
         symlink.create_system = 3
         symlink.external_attr = (stat.S_IFLNK | 0o777) << 16
         check(make([(symlink if n=="LICENSE" else n, b) for n,b in entries]), False)
         check(good[:-1], False)
         check(good+b"hidden", False)
+        cd = struct.unpack_from("<I", good, len(good)-6)[0]
+        for field, fmt, value in (
+            (8, "<H", 1),             # encrypted
+            (10, "<H", 99),           # unsupported method
+            (24, "<I", 0xffffffff),   # size overflow / ZIP64
+            (34, "<H", 1),            # split disk
+            (42, "<I", cd),           # local header inside central directory
+        ):
+            modified = bytearray(good)
+            struct.pack_into(fmt, modified, cd+field, value)
+            check(modified, False)
         local = bytearray(good)
         local[30] ^= 1
         check(local, False)
