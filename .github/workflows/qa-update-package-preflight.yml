@@ -8,6 +8,7 @@ on:
       - 'src/update_member_windows.cpp'
       - 'include/iso_wcx/update_member_windows.hpp'
       - 'tests/update_member_windows.cpp'
+      - 'tests/update_journal_windows.cpp'
       - 'CMakeLists.txt'
       - 'include/iso_wcx/update_transaction.hpp'
       - 'tests/update_transaction.cpp'
@@ -62,6 +63,7 @@ jobs:
       - name: Build isolated Windows file primitive
         run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
       - name: Compile test fixture only
-        run: cmake --build build --config Release --target update_member_windows_tests --parallel 2
+        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests --parallel 2
       - name: Exercise real file operations without touching installed TC
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_fixture$'
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_(fixture|journal)
+

@@ -512,6 +512,11 @@ if(BUILD_TESTING)
       src/update_member_windows.cpp src/update_transaction.cpp)
     target_include_directories(update_member_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME native_offline_update_ntfs_fixture COMMAND update_member_windows_tests)
+    add_executable(update_journal_windows_tests tests/update_journal_windows.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_journal_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_update_ntfs_journal COMMAND update_journal_windows_tests)
+    set_tests_properties(native_offline_update_ntfs_journal PROPERTIES TIMEOUT 240)
   endif()
 endif()
 

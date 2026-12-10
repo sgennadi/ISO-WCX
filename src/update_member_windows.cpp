@@ -185,5 +185,103 @@ void change_offline_member(const fs::path& directory,std::wstring_view name,
         throw;
     }
 }
+struct WindowsUpdateJournal::Impl {
+    fs::path root;
+    Handle guard,lock;
+    static constexpr std::wstring_view marker=L"phase.v1";
+    explicit Impl(const fs::path& workspace,Open mode):root(checked_root(workspace)) {
+        open_directory(guard,root);
+        const auto file=root/L"phase.lock";
+        lock.reset(CreateFileW(file.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+            mode==Open::create?CREATE_NEW:OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        if(!lock.valid())fail("cannot acquire exclusive phase journal lock");
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(lock.get(),&info))fail("phase lock identity");
+        need(GetFileType(lock.get())==FILE_TYPE_DISK &&
+             !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+             info.nNumberOfLinks==1 && info.nFileSizeLow==0 && info.nFileSizeHigh==0,
+             "unsafe phase lock file");
+        if(mode==Open::create) {
+            need(!read_marker(),"phase journal already exists");
+            // Backups and authenticated replacement records must be durable
+            // BEFORE this first marker is created, as required by the caller.
+            write_marker(UpdatePhase::prepared,std::nullopt);
+        } else {
+            (void)phase();
+        }
+    }
+    static MemberBytes encode(UpdatePhase p) {
+        std::string_view s;
+        switch(p) {
+        case UpdatePhase::prepared:s="ISO-WCX-PHASE-1:prepared\n";break;
+        case UpdatePhase::applying:s="ISO-WCX-PHASE-1:applying\n";break;
+        case UpdatePhase::committed:s="ISO-WCX-PHASE-1:committed\n";break;
+        case UpdatePhase::rolled_back:s="ISO-WCX-PHASE-1:rolled_back\n";break;
+        default:throw std::runtime_error("invalid phase");
+        }
+        return std::vector<std::uint8_t>(s.begin(),s.end());
+    }
+    MemberBytes read_marker() const {
+        Handle file;
+        return read_member(file,root/fs::path(marker),false);
+    }
+    UpdatePhase phase() const {
+        const auto bytes=read_marker();
+        for(auto p:{UpdatePhase::prepared,UpdatePhase::applying,
+                    UpdatePhase::committed,UpdatePhase::rolled_back})
+            if(bytes==encode(p))return p;
+        throw std::runtime_error("missing or malformed phase marker; retain recovery data");
+    }
+    void write_marker(UpdatePhase next,const MemberBytes& expected) {
+        need(read_marker()==expected,"phase marker changed");
+        const auto bytes=encode(next);
+        static std::atomic<unsigned> serial{0};
+        fs::path stage;
+        Handle output;
+        for(unsigned i=0;i<32;++i) {
+            stage=root/(L"phase-"+std::to_wstring(GetCurrentProcessId())+
+                L"-"+std::to_wstring(GetTickCount64())+
+                L"-"+std::to_wstring(serial++)+L".tmp");
+            output.reset(CreateFileW(stage.c_str(),GENERIC_WRITE,0,nullptr,
+                CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if(output.valid())break;
+            const auto code=GetLastError();
+            if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS)
+                fail("cannot create phase stage",code);
+        }
+        need(output.valid(),"cannot reserve phase stage");
+        DWORD written=0;
+        if(!WriteFile(output.get(),bytes->data(),static_cast<DWORD>(bytes->size()),
+                      &written,nullptr) || written!=bytes->size() ||
+           !FlushFileBuffers(output.get()))fail("cannot write and flush phase stage");
+        output.reset();
+        readback(stage,bytes);
+        // Trusted workspace and the exclusive lock are prerequisites.
+        // No overwrite of an unexpected marker or unvalidated path.
+        need(read_marker()==expected,"phase marker changed before commit");
+        const DWORD flags=MOVEFILE_WRITE_THROUGH |
+            (expected?MOVEFILE_REPLACE_EXISTING:0u);
+        if(!MoveFileExW(stage.c_str(),(root/fs::path(marker)).c_str(),flags))
+            fail("cannot finalize phase marker");
+        need(read_marker()==bytes,"phase marker readback mismatch");
+    }
+    void persist(UpdatePhase next) {
+        const auto previous=phase();
+        need((previous==UpdatePhase::prepared &&
+              (next==UpdatePhase::applying || next==UpdatePhase::rolled_back)) ||
+             (previous==UpdatePhase::applying &&
+              (next==UpdatePhase::committed || next==UpdatePhase::rolled_back)),
+             "illegal phase transition");
+        write_marker(next,encode(previous));
+    }
+};
+
+WindowsUpdateJournal::WindowsUpdateJournal(const fs::path& workspace,Open mode)
+    :impl_(std::make_unique<Impl>(workspace,mode)){}
+WindowsUpdateJournal::~WindowsUpdateJournal()=default;
+UpdatePhase WindowsUpdateJournal::phase() const{return impl_->phase();}
+void WindowsUpdateJournal::persist(UpdatePhase next){impl_->persist(next);}
+
 }
 #endif

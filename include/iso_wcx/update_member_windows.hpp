@@ -1,6 +1,8 @@
 #pragma once
 #ifdef _WIN32
+#include "iso_wcx/update_transaction.hpp"
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <optional>
 #include <string_view>
@@ -23,5 +25,24 @@ void change_offline_member(const std::filesystem::path& directory,
                            std::wstring_view name,
                            const MemberBytes& expected,
                            const MemberBytes& desired);
+
+// Phase-only journal in a dedicated trusted, already-created NTFS workspace.
+// Caller must hold an installation-wide exclusive lock and retain separately
+// authenticated, durable old/new member records before creating the journal.
+// This class serializes access to THIS journal, not all TC installations.
+// Never treat a journal marker as package authentication or proof of power-
+// loss durability. No live WCX installation code invokes this class yet.
+class WindowsUpdateJournal {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    enum class Open { create, recover };
+    WindowsUpdateJournal(const std::filesystem::path& workspace, Open mode);
+    ~WindowsUpdateJournal();
+    WindowsUpdateJournal(const WindowsUpdateJournal&)=delete;
+    WindowsUpdateJournal& operator=(const WindowsUpdateJournal&)=delete;
+    UpdatePhase phase() const;
+    void persist(UpdatePhase next);
+};
 }
 #endif
