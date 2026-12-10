@@ -22,7 +22,7 @@ import pywintypes
 ROOT = root
 ROOT.mkdir()
 candidate_version = os.environ.get("TC_QA_VERSION", "")
-assert candidate_version in ("0.21.3", "0.21.4")
+assert candidate_version in ("0.21.3", "0.21.4", "0.21.5")
 assert archive.name == f"ISO-WCX-v{candidate_version}.zip"
 if candidate_version != "0.21.3":
     assert "TC_QA_EXPECTED_SHA256" in os.environ

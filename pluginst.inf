@@ -1,6 +1,6 @@
 [plugininstall]
-description=ISO-WCX v0.21.4 Stable: Hybrid ISO, Fast WIM, Update, VS2026 C++26
-version=0.21.4
+description=ISO-WCX v0.21.5 Stable: Hybrid ISO, Export, Fast WIM, Update
+version=0.21.5
 type=wcx
 file=ISO-WCX.wcx
 defaultdir=ISO-WCX

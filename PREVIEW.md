@@ -1,6 +1,6 @@
-# ISO-WCX v0.21.4 Core and guarded ISO/WIM/UDF Preview notes
+# ISO-WCX v0.21.5 Core and guarded ISO/WIM/UDF Preview notes
 
-The v0.21.4 candidate retains optional pinned wimlib direct ordinary-file edits, metadata caches and default Windows asynchronous ISO verification, and prepares bounded Hybrid ISO and explicit updater improvements. ESD/SWM remain read-only. Earlier release notes below describe historical versions.
+The v0.21.5 candidate adds caret-selected image structure export and recognizes MBR type 0xCD for strictly validated partition-offset ISO edits with an appended EFI partition. It retains optional pinned wimlib, metadata caches and asynchronous ISO verification. Exact Dell T560 media, USB/HDD boot and Secure Boot are not certified. The updater still uses the existing INF installation path; prompt-free upgrades are under development. ESD/SWM remain read-only. Earlier notes describe historical versions.
 
 Modern Total Commander WCX plugin with a Stable installation channel and explicitly restricted ISO/WIM/UDF editing. The repository does not authorize redistribution of the legacy ISO.WCX 1.7.6 sources; see PROVENANCE.md. Built with CMake and Visual Studio 2026, MSVC C++26 draft (Windows Win32/x64).
 

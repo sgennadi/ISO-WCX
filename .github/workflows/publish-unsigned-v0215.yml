@@ -1,0 +1,123 @@
+# Optional v0.21.5-only publication. Explicit version-specific consent is required.
+# Never publish with a configured key. This is not a grant for later versions.
+name: Publish unsigned v0.21.5 after exact Stable acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Stable v0.21.5 candidate run on current main
+        required: true
+        type: string
+      confirm_unsigned:
+        description: Type v0.21.5 UNSIGNED to approve integrity-only publication
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: iso-wcx-signed-stable-publish
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.provenance.outputs.run_id }}
+      commit: ${{ steps.provenance.outputs.commit }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate exact successful main candidate
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
+          [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]]
+          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          python3 tests/test_release_metadata.py 0.21.5
+          workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stable-release.yml" --jq '.id')"
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/stable-run.json"
+          python3 tools/validate-release-candidate.py run --run-json "$RUNNER_TEMP/stable-run.json" --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --main-sha "$main_sha" --workflow-id "$workflow_id" --run-id "$BUILD_RUN_ID"
+          # Check the exact completed Stable run, not another PR or a preview artifact.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/jobs?filter=latest&per_page=100" --paginate --slurp > "$RUNNER_TEMP/stable-jobs.json"
+          python3 tools/verify-v0215-release-jobs.py --selftest
+          python3 tools/verify-v0215-release-jobs.py "$RUNNER_TEMP/stable-jobs.json" "$BUILD_RUN_ID" "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" --paginate --slurp > "$RUNNER_TEMP/stable-artifacts.json"
+          python3 tools/validate-release-candidate.py artifacts --pages "$RUNNER_TEMP/stable-artifacts.json" --name ISO-WCX-Installable-v0.21.5-Stable
+          if gh release view v0.21.5 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          printf 'run_id=%s\ncommit=%s\n' "$BUILD_RUN_ID" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.5-Stable
+          run-id: ${{ steps.provenance.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: release-asset
+      - name: Verify exact candidate package
+        id: verify
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum release-asset/ISO-WCX-v0.21.5.zip | cut -d ' ' -f 1)"
+          RELEASE_PUBLIC_KEY='' python3 tools/verify-stable-v0215.py release-asset "$GITHUB_SHA" "$digest" >/dev/null
+          python3 tests/test_installer_zip.py release-asset/ISO-WCX-v0.21.5.zip 0.21.5 0 0
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: [candidate]
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main'
+    environment: stable-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.candidate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.5-Stable
+          run-id: ${{ needs.candidate.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: release-asset
+      - name: Publish exact accepted ZIP without a publisher signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
+          CANDIDATE_COMMIT: ${{ needs.candidate.outputs.commit }}
+          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
+          [[ "$CONFIRM_UNSIGNED" == 'v0.21.5 UNSIGNED' ]]
+          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          [[ "$CANDIDATE_COMMIT" == "$GITHUB_SHA" ]]
+          digest="$(RELEASE_PUBLIC_KEY='' python3 tools/verify-stable-v0215.py release-asset "$CANDIDATE_COMMIT" "$EXPECTED_DIGEST")"
+          [[ "$digest" == "$EXPECTED_DIGEST" ]]
+          python3 tests/test_installer_zip.py release-asset/ISO-WCX-v0.21.5.zip 0.21.5 0 0
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$main_sha" == "$CANDIDATE_COMMIT" ]]
+          if gh release view v0.21.5 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v0.21.5 -f sha="$CANDIDATE_COMMIT" >/dev/null
+          { printf 'UNSIGNED release. SHA-256 checks integrity, not publisher identity. Pinned-key updaters will not accept this release.\n\n'; cat RELEASE_NOTES.md; } > "$RUNNER_TEMP/release-notes.md"
+          gh release create v0.21.5 --verify-tag release-asset/ISO-WCX-v0.21.5.zip release-asset/SHA256SUMS.txt --title 'ISO-WCX v0.21.5' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
