@@ -507,6 +507,12 @@ if(BUILD_TESTING)
   add_executable(update_transaction_tests tests/update_transaction.cpp src/update_transaction.cpp)
   target_include_directories(update_transaction_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME native_offline_update_transaction COMMAND update_transaction_tests)
+  if(WIN32)
+    add_executable(update_member_windows_tests tests/update_member_windows.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_member_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_update_ntfs_fixture COMMAND update_member_windows_tests)
+  endif()
 endif()
 
 if(BUILD_TESTING)

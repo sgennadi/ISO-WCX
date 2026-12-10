@@ -5,6 +5,10 @@ on:
     paths:
       - 'src/update_package.cpp'
       - 'src/update_transaction.cpp'
+      - 'src/update_member_windows.cpp'
+      - 'include/iso_wcx/update_member_windows.hpp'
+      - 'tests/update_member_windows.cpp'
+      - 'CMakeLists.txt'
       - 'include/iso_wcx/update_transaction.hpp'
       - 'tests/update_transaction.cpp'
       - 'include/iso_wcx/update_package.hpp'
@@ -43,3 +47,21 @@ jobs:
         run: |
           g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -Iinclude src/update_transaction.cpp tests/update_transaction.cpp -o /tmp/update-transaction-test
           ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/update-transaction-test
+  windows:
+    name: Real NTFS offline update fixture (${{ matrix.arch }})
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build isolated Windows file primitive
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+      - name: Compile test fixture only
+        run: cmake --build build --config Release --target update_member_windows_tests --parallel 2
+      - name: Exercise real file operations without touching installed TC
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_fixture$'
