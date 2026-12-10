@@ -15,7 +15,9 @@ import sys
 import tempfile
 import time
 
-from test_partition_offset_xorriso import B, BASE, target_records, partition_image
+from test_partition_offset_xorriso import (
+    B, BASE, target_records, partition_image, dell_report_geometry,
+)
 from test_xorriso_el_torito_iso import execute, extract, no_workspace_leak
 
 BEGIN = b"ISO_WCX_PAYLOAD_BEGIN"
@@ -30,7 +32,7 @@ halt
 """
 
 
-def make_boot_images(source: pathlib.Path, root: pathlib.Path) -> None:
+def make_boot_images(source: pathlib.Path, root: pathlib.Path, appended: bool) -> None:
     boot = source/"BOOT"
     boot.mkdir()
     cfg = root/"early.cfg"
@@ -46,7 +48,7 @@ def make_boot_images(source: pathlib.Path, root: pathlib.Path) -> None:
             "-c", cfg, "-o", efi, "part_gpt", "part_msdos", "fat", *common)
     esp = boot/"EFI.IMG"
     with esp.open("wb") as f:
-        f.truncate(16*1024*1024)
+        f.truncate((20 if appended else 16)*1024*1024)
     execute("mkfs.vfat", "-F", "16", esp)
     execute("mmd", "-i", esp, "::/EFI", "::/EFI/BOOT")
     execute("mcopy", "-i", esp, efi, "::/EFI/BOOT/BOOTX64.EFI")
@@ -118,7 +120,7 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
         marker = b"WCX_ORIGINAL_PAYLOAD_0123456789\n"
         (source/logical).write_bytes(marker)
         (source/"data/unchanged.txt").write_bytes(b"keep this file")
-        make_boot_images(source, root)
+        make_boot_images(source, root, appended)
         image = root/"boot.iso"
         extra = []
         efi_path = "BOOT/EFI.IMG"
@@ -143,6 +145,8 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
             esp_entry, = [(t, s, n) for t, s, n in entries if t == 0xef]
             assert iso_entry[1]+iso_entry[2] == esp_entry[1]
             assert original[esp_entry[1]*512:(esp_entry[1]+esp_entry[2])*512] == esp.read_bytes()
+            original = dell_report_geometry(original)
+            image.write_bytes(original)
         at, fields = target_records(original, marker)
         assert len(fields) == 4
         for firmware in ("BIOS", "UEFI"):

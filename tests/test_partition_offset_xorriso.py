@@ -126,6 +126,43 @@ def partition_image(data: bytes, destination: pathlib.Path) -> None:
     destination.write_bytes(data[start*512:(start+count)*512])
 
 
+def dell_report_geometry(data: bytes) -> bytes:
+    """Scale the reported T560 geometry without distributing Dell payloads.
+
+    Preserve independently mastered directory/path tables and boot data.
+    First PVD covers the appended ESP; first Joliet and both offset views
+    end at the ISO/ESP boundary. Exactly 164 zero optical blocks follow
+    the declared first PVD, as in the submitted structure report.
+    This is a fixture transformation, NOT an ISO repair algorithm.
+    """
+    entries = [(data[446+16*i+4], *struct.unpack_from(
+                "<II", data, 446+16*i+8)) for i in range(4)]
+    iso, = [(t, s, n) for t, s, n in entries if t == 0xcd]
+    esp, = [(t, s, n) for t, s, n in entries if t == 0xef]
+    assert iso[1] == BASE*4 and iso[1]+iso[2] == esp[1]
+    assert esp[1]%4 == 0 and esp[2]%4 == 0
+    iso_end = esp[1]//4
+    esp_end = (esp[1]+esp[2])//4
+    assert esp_end*B <= len(data)
+    assert not any(data[esp_end*B:]), "unexpected data after independently mastered ESP"
+    views = descriptors(data, 0) + descriptors(data, BASE)
+    assert views == [(0,16),(0,18),(BASE,32),(BASE,33)], views
+    assert data[17*B] == 0 and data[19*B] == 255 and data[34*B] == 255
+    result = bytearray(data[:esp_end*B])
+    result.extend(bytes(164*B))
+    for base, lba in views:
+        blocks = (esp_end if lba == 16 else iso_end)-base
+        struct.pack_into("<I", result, lba*B+80, blocks)
+        struct.pack_into(">I", result, lba*B+84, blocks)
+        assert mirrored(result,lba*B+80) == blocks
+    assert result[:16*B] == data[:16*B]
+    assert result[iso_end*B:esp_end*B] == data[iso_end*B:esp_end*B]
+    assert mirrored(result,16*B+80)-mirrored(result,18*B+80) == esp[2]//4
+    assert len(result)//B-mirrored(result,16*B+80) == 164
+    print("PASS: scaled Dell PVD/Joliet/partition ends and 164-sector zero trailer", flush=True)
+    return bytes(result)
+
+
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
@@ -154,7 +191,7 @@ def main(editor: str, xorriso: str) -> None:
                 (source/"BOOT").mkdir()
                 (source/"BOOT/BIOS.IMG").write_bytes(b"B"*4096)
                 esp = root/"appended.esp" if appended else source/"BOOT/EFI.IMG"
-                esp.write_bytes(b"E"*16384)
+                esp.write_bytes(b"E"*(20*1024*1024 if appended else 16384))
                 if appended:
                     command += ["-append_partition", "2", "0xef", str(esp)]
                 command += ["-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
@@ -172,11 +209,28 @@ def main(editor: str, xorriso: str) -> None:
                 esp_entry, = [(t, s, n) for t, s, n in entries if t == 0xef]
                 assert iso_entry[1]+iso_entry[2] == esp_entry[1]
                 assert original[esp_entry[1]*512:(esp_entry[1]+esp_entry[2])*512] == esp.read_bytes()
-                # Reproduce the reported unequal absolute PVD/Joliet ends,
-                # with the partition-relative views bounded by the ISO MBR.
-                ends = [(base+mirrored(original, lba*B+80))*B
-                        for base, lba in descriptors(original, BASE)]
-                assert all(end <= esp_entry[1]*512 for end in ends)
+                original = dell_report_geometry(original)
+                image.write_bytes(original)
+                # Each corrupted geometry must refuse even equal-size F5,
+                # preserving the entire original image and any EFI bytes.
+                incoming = root/"invalid-geometry.bin"
+                incoming.write_bytes(b"X"*len(marker))
+                for lba, blocks in ((32, esp_entry[1]//4-BASE+1),
+                                    (18, esp_entry[1]//4-1)):
+                    invalid = bytearray(original)
+                    struct.pack_into("<I", invalid, lba*B+80, blocks)
+                    struct.pack_into(">I", invalid, lba*B+84, blocks)
+                    image.write_bytes(invalid)
+                    execute(editor, image, "add", logical, incoming, expect_success=False)
+                    assert image.read_bytes() == invalid
+                    no_workspace_leak(root)
+                invalid = bytearray(original)
+                invalid[-1] = 1
+                image.write_bytes(invalid)
+                execute(editor, image, "add", logical, incoming, expect_success=False)
+                assert image.read_bytes() == invalid
+                no_workspace_leak(root)
+                image.write_bytes(original)
             partition = root/(mode+"-partition.iso")
             partition_image(original, partition)
             at, fields = target_records(original, marker)
@@ -229,6 +283,25 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso, view, logical, root) == replacement
                     assert extract(xorriso, view, "data/unchanged.txt", root) == untouched
                 current = replacement
+                no_workspace_leak(root)
+            if appended:
+                # Dell's long firmware names can differ between Rock Ridge
+                # and Joliet. Resolve by extent ownership rather than
+                # equating filename spellings across different namespaces.
+                long_path = "data/long-"+"x"*180+".txt"
+                long_at, long_fields = target_records(image.read_bytes(), b"long name")
+                before = image.read_bytes()
+                replacement = b"new value"
+                incoming.write_bytes(replacement)
+                execute(editor, image, "add", long_path, incoming)
+                expected = bytearray(before)
+                expected[long_at:long_at+len(replacement)] = replacement
+                assert len(long_fields) == 4 and len(replacement) == len(b"long name")
+                assert image.read_bytes() == expected
+                partition_image(expected, partition)
+                for view in (image, partition):
+                    assert extract(xorriso, view, long_path, root) == replacement
+                    assert extract(xorriso, view, logical, root) == current
                 no_workspace_leak(root)
             committed = image.read_bytes()
             incoming.write_bytes(b"X"*(B+1))
