@@ -65,5 +65,10 @@ jobs:
       - name: Compile test fixture only
         run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests --parallel 2
       - name: Exercise real file operations without touching installed TC
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_(fixture|journal)
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_fixture$'
+          if ($LASTEXITCODE -ne 0) { throw 'NTFS member fixture failed' }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_journal$'
+          if ($LASTEXITCODE -ne 0) { throw 'NTFS journal crash recovery failed' }
 
