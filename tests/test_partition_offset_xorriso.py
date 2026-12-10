@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Independent xorriso partition-offset regression (CI only).
+
+Use real xorriso metadata, not duplicated synthetic descriptor bytes.
+Assert that absolute and partition-relative images both extract the
+same content after F5, and that only the intended payload and mirrored
+directory size fields changed. Dummy boot files are not bootable code.
+"""
+from __future__ import annotations
+
+import pathlib
+import struct
+import sys
+import tempfile
+
+from test_xorriso_el_torito_iso import execute, extract, no_workspace_leak
+
+B = 2048
+BASE = 16
+
+
+def mirrored(data: bytes, at: int) -> int:
+    little = int.from_bytes(data[at:at+4], "little")
+    big = int.from_bytes(data[at+4:at+8], "big")
+    assert little == big, ("mismatched both-endian field", at)
+    return little
+
+
+def descriptors(data: bytes, base: int) -> list[tuple[int, int]]:
+    result = []
+    for lba in range(base+16, base+32):
+        at = lba*B
+        assert data[at+1:at+7] == b"CD001\x01", ("descriptor", lba)
+        kind = data[at]
+        if kind == 255:
+            return result
+        if kind == 1 or (kind == 2 and data[at+88:at+91] in
+                         (b"%/@", b"%/C", b"%/E")):
+            result.append((base, lba))
+    raise AssertionError("missing descriptor terminator")
+
+
+def target_records(data: bytes, marker: bytes) -> tuple[int, list[int]]:
+    """Locate marker by data ownership in all four literal ISO views."""
+    views = descriptors(data, 0) + descriptors(data, BASE)
+    assert len(views) == 4, views
+    fields = []
+    physical = set()
+    for base, vd_lba in views:
+        vd = vd_lba*B
+        blocks = mirrored(data, vd+80)
+        end = (base+blocks)*B
+        assert end <= len(data)
+        root_at = (base+mirrored(data, vd+158))*B
+        root_bytes = mirrored(data, vd+166)
+        pending = [(root_at, root_bytes)]
+        seen = set()
+        matches = []
+        while pending:
+            start, length = pending.pop()
+            assert start not in seen, ("aliased directory", start)
+            seen.add(start)
+            assert start+length <= end and length%B == 0
+            p = start
+            while p < start+length:
+                n = data[p]
+                if n == 0:
+                    p = (p//B+1)*B
+                    continue
+                assert n >= 34 and p+n <= start+length and p%B+n <= B
+                name = data[p+33:p+33+data[p+32]]
+                pos = (base+mirrored(data, p+2))*B
+                size = mirrored(data, p+10)
+                assert pos+size <= end
+                if name not in (b"\0", b"\1"):
+                    if data[p+25]&2:
+                        pending.append((pos, size))
+                    elif size == len(marker) and data[pos:pos+size] == marker:
+                        matches.append((pos, p+10))
+                p += n
+        assert len(matches) == 1, (base, vd_lba, matches)
+        pos, field = matches[0]
+        physical.add(pos)
+        fields.append(field)
+    assert len(physical) == 1 and len(set(fields)) == 4
+    return physical.pop(), fields
+
+
+def nested_parent_record(data: bytes, base: int, joliet: bool) -> tuple[int, int]:
+    """Find one non-root dot-dot record in a real independent tree."""
+    views = descriptors(data, base)
+    vd = next(lba*B for _, lba in views
+              if data[lba*B] == (2 if joliet else 1))
+    root = (base+mirrored(data, vd+158))*B
+    length = mirrored(data, vd+166)
+    p = root
+    while p < root+length:
+        n = data[p]
+        if not n:
+            p = (p//B+1)*B
+            continue
+        name = data[p+33:p+33+data[p+32]]
+        if data[p+25]&2 and name not in (b"\0", b"\1"):
+            at = (base+mirrored(data, p+2))*B
+            parent = at+data[at]
+            assert data[parent+32:parent+34] == b"\x01\x01"
+            print(f"base={base} Joliet={joliet} directory={at//B} "
+                  f"dot-dot={base+mirrored(data, parent+2)} "
+                  f"root={root//B}", flush=True)
+            return parent, at
+        p += n
+    raise AssertionError("independent fixture lacks a nested directory")
+
+
+def partition_image(data: bytes, destination: pathlib.Path) -> None:
+    assert data[510:512] == b"\x55\xaa"
+    matches = []
+    for i in range(4):
+        entry = 446+16*i
+        start, count = struct.unpack_from("<II", data, entry+8)
+        if data[entry+4] == 0x17 and start == BASE*4:
+            matches.append((start, count))
+    assert len(matches) == 1, matches
+    start, count = matches[0]
+    assert count and (start+count)*512 <= len(data)
+    destination.write_bytes(data[start*512:(start+count)*512])
+
+
+def main(editor: str, xorriso: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
+        root = pathlib.Path(tmp)
+        for bootable in (False, True):
+            mode = "dual-boot" if bootable else "data-only"
+            source = root/mode
+            (source/"data").mkdir(parents=True)
+            logical = "data/rr-file.txt"
+            marker = b"original independent partition-offset payload"
+            untouched = b"independent unchanged file"
+            (source/logical).write_bytes(marker)
+            (source/"data/unchanged.txt").write_bytes(untouched)
+            # Long RR name exercises real mastering metadata.
+            (source/"data"/("long-"+"x"*180+".txt")).write_bytes(b"long name")
+            image = root/(mode+".iso")
+            command = [
+                xorriso, "-as", "mkisofs", "-R", "-J", "-iso-level", "3",
+                "-partition_offset", str(BASE), "-iso_mbr_part_type", "0x17",
+                "-partition_cyl_align", "off", "-V", "OFFSET_TEST",
+                "-o", str(image),
+            ]
+            if bootable:
+                (source/"BOOT").mkdir()
+                (source/"BOOT/BIOS.IMG").write_bytes(b"B"*4096)
+                (source/"BOOT/EFI.IMG").write_bytes(b"E"*16384)
+                command += ["-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
+                            "-no-emul-boot", "-boot-load-size", "4",
+                            "-eltorito-alt-boot", "-e", "BOOT/EFI.IMG",
+                            "-no-emul-boot"]
+            execute(*command, str(source))
+            original = image.read_bytes()
+            partition = root/(mode+"-partition.iso")
+            partition_image(original, partition)
+            at, fields = target_records(original, marker)
+            assert extract(xorriso, image, logical, root) == marker
+            assert extract(xorriso, partition, logical, root) == marker
+            incoming = root/"incoming.bin"
+            incoming.write_bytes(b"S"*len(marker))
+            # A known Joliet self-parent quirk is not permission to accept
+            # arbitrary pointers. Corrupt only one of the secondary
+            # records to refer to the target file's data block.
+            for base in (0, BASE):
+                parent, directory = nested_parent_record(original, base, True)
+                assert directory != at
+                bad = bytearray(original)
+                struct.pack_into("<I", bad, parent+2, at//B-base)
+                struct.pack_into(">I", bad, parent+6, at//B-base)
+                image.write_bytes(bad)
+                execute(editor, image, "add", logical, incoming, expect_success=False)
+                assert image.read_bytes() == bad
+                no_workspace_leak(root)
+                # Primary ISO9660/RRIP must still point at its actual
+                # parent. Do not allow the Joliet exception in PVDs.
+                parent, directory = nested_parent_record(original, base, False)
+                bad = bytearray(original)
+                struct.pack_into("<I", bad, parent+2, directory//B-base)
+                struct.pack_into(">I", bad, parent+6, directory//B-base)
+                image.write_bytes(bad)
+                execute(editor, image, "add", logical, incoming, expect_success=False)
+                assert image.read_bytes() == bad
+                no_workspace_leak(root)
+            image.write_bytes(original)
+            current = marker
+            # Same size, then bounded growth from the original content
+            # into zero padding, then shrink. Never reuse a retired
+            # nonzero tail for the growth case.
+            for replacement in (b"S"*len(marker), b"G"*B, b"short"):
+                before = image.read_bytes()
+                assert target_records(before, current) == (at, fields)
+                incoming.write_bytes(replacement)
+                execute(editor, image, "add", logical, incoming)
+                expected = bytearray(before)
+                expected[at:at+len(replacement)] = replacement
+                for field in fields:
+                    struct.pack_into("<I", expected, field, len(replacement))
+                    struct.pack_into(">I", expected, field+4, len(replacement))
+                assert image.read_bytes() == expected, (
+                    mode, "unplanned metadata or payload change")
+                partition_image(expected, partition)
+                for view in (image, partition):
+                    assert extract(xorriso, view, logical, root) == replacement
+                    assert extract(xorriso, view, "data/unchanged.txt", root) == untouched
+                current = replacement
+                no_workspace_leak(root)
+            committed = image.read_bytes()
+            incoming.write_bytes(b"X"*(B+1))
+            execute(editor, image, "add", logical, incoming, expect_success=False)
+            assert image.read_bytes() == committed
+            execute(editor, image, "delete", logical, expect_success=False)
+            assert image.read_bytes() == committed
+            no_workspace_leak(root)
+    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: test_partition_offset_xorriso.py <editor> <xorriso>")
+    main(sys.argv[1], sys.argv[2])

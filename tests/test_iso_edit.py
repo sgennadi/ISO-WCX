@@ -1082,8 +1082,45 @@ def main(binary, reader=None):
         source.write_bytes(b'B'*B)
         run('add','BIOS.IMG',False)
         run('add','EFI.IMG',False)
-        source.write_bytes(b'larger replacement')
+        # Grow only into zero padding inside the last allocated sector.
+        # The same physical extent is visible through all four views.
+        image.write_bytes(offset)
+        incoming=b'G'*B
+        source.write_bytes(incoming)
+        run('add','rr-file')
+        expected=bytearray(offset)
+        expected[60*B:61*B]=incoming
+        for directory in (40,41,42,43):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+10,B)
+        assert image.read_bytes()==expected,'offset growth changed unplanned bytes'
+        if reader:
+            out=root/'offset-growth-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],
+                                  capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==incoming
+        # A single byte beyond the existing allocation must be refused.
+        image.write_bytes(offset)
+        source.write_bytes(b'G'*(B+1))
         run('add','rr-file',False)
+        # Never expose a nonzero hidden/retired byte in the last sector.
+        bad=bytearray(offset)
+        bad[60*B+5]=0x5a
+        image.write_bytes(bad)
+        source.write_bytes(b'123456')
+        run('add','rr-file',False)
+        # Cancel once the stage differs: four changed size fields and
+        # the larger payload must not escape the transaction.
+        image.write_bytes(offset)
+        source.write_bytes(b'123456')
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','rr-file',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset,'cancelled offset growth changed image'
+        assert not list(root.glob('.iso-wcx-edit-*'))
         source.write_bytes(b'RENEW')
         # Corrupt only the relative primary file mapping.
         bad=bytearray(offset)

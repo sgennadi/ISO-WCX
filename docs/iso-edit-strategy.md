@@ -433,3 +433,55 @@ then overlay verification proves all non-planned bytes are unchanged.
 Additional descriptors outside the recognized sequence are refused.
 Growth, creation, directory operations and deletion remain unsupported.
 The synthetic test covers byte-exact shrink and metadata partition overlap.
+
+### Bounded partition-offset growth within the existing allocation
+
+A nonempty regular file can grow only within its existing final optical
+block. Growth never allocates another block or changes a volume size,
+partition, directory extent, boot image, catalog or file start. The
+additional bytes must be zero and the complete enlarged byte interval
+must pass every existing ownership and protected-range check. All two or
+four independently verified size fields change together. A staged reparse
+compares the resized record mappings and exact overlay verification covers
+all remaining bytes. Nonzero padding (including a previously retired
+nonzero tail) is refused; allocation beyond the last owned block remains
+unsupported. Tests cover exact growth to a block boundary, over-allocation,
+nonzero padding, independent extraction and transaction cancellation.
+This is a bounded profile, not a general-purpose Dell ISO remaster.
+
+### Independently mastered partition-offset regression
+
+The optional xorriso CTest builds real MBR offset-16 RRIP/Joliet images,
+with and without dual El Torito entries, and locates the target record in
+all four literal directory trees. It compares the entire edited image
+against an exact byte plan and uses xorriso to extract from both the
+absolute image and a separately sliced MBR partition. The dedicated
+read-only CI workflow also runs on the ISO development branches without
+cancelling the main PR's stable candidate matrix. These tests use inert
+boot images and do not prove a Dell firmware ISO will boot.
+
+### Joliet parent-record interoperability
+
+The first independent xorriso fixture exposed a parent-record mismatch
+not present in the synthetic fixture. In libisofs 1.5.x (see
+https://sources.debian.org/src/libisofs/1.5.2-1/libisofs/joliet.c),
+Joliet can write the current directory's geometry into its dot-dot
+record. Accept the exact same-directory extent and size only for a
+non-root Joliet parent record; never use it as a traversal edge or
+change it. The true hierarchy must still agree with both path tables.
+Primary ISO/RRIP and arbitrary other addresses remain strict. Independent
+tests log the actual geometry and assert refusal without modification
+for invalid parent pointers in all four views.
+
+### Firmware boot regression (CI-only)
+
+A separate real-boot regression masters a dual El Torito MBR offset-16
+Rock Ridge/Joliet ISO with GRUB's real BIOS CD bootstrap and a FAT EFI
+boot image. QEMU TCG executes SeaBIOS and non-Secure-Boot OVMF before any
+edit, then after equal-length replacement, in-sector growth and shrink.
+Serial output must contain the expected file read by GRUB, not merely a
+boot menu. The full image is also compared against the byte-exact edit
+plan; xorriso independently extracts both ISO views. Each EFI run uses
+fresh firmware variables; every VM has a bounded runtime. All tools are
+CI-only, not shipping dependencies. This covers optical firmware boot,
+not USB/HDD boot, Secure Boot or Dell-specific firmware packages.

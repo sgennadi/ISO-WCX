@@ -61,6 +61,11 @@ std::uint32_t le32(const std::uint8_t* data) {
            (std::uint32_t(data[2])<<16) |
            (std::uint32_t(data[3])<<24);
 }
+std::uint32_t be32(const std::uint8_t* data) {
+    return (std::uint32_t(data[0])<<24) |
+           (std::uint32_t(data[1])<<16) |
+           (std::uint32_t(data[2])<<8) | std::uint32_t(data[3]);
+}
 class Report {
 public:
     void append(std::string_view line) {
@@ -124,6 +129,7 @@ struct OpticalProbeInfo {
     bool boot_descriptor=false;
     bool hybrid_system_area=false;
     bool additional_descriptor_set=false;
+    bool offset16_descriptor_candidate=false;
 };
 OpticalProbeInfo probe_optical(Report& report,
         const std::filesystem::path& image,std::uint64_t size) {
@@ -153,13 +159,17 @@ OpticalProbeInfo probe_optical(Report& report,
                      checked==32768u?(nonzero?"yes":"no"):"unknown");
     report.append_kv("2048-byte alignment",
                      size%sector_size==0?"yes":"no");
+    unsigned offset16_mbr_candidates=0;
+    bool gpt_signature=false;
+    std::uint64_t offset16_mbr_end=0;
     if(nonzero && read_at(input,size,0,block)) {
         report.append("HYBRID SYSTEM AREA (read-only signature/geometry probe)");
         const bool mbr=block[510]==0x55 && block[511]==0xaa;
         report.append_kv("MBR signature",mbr?"present":"not detected");
+        gpt_signature=std::string_view(
+            reinterpret_cast<const char*>(block.data()+512),8)=="EFI PART";
         report.append_kv("GPT header signature at byte 512",
-            std::string_view(reinterpret_cast<const char*>(block.data()+512),8)=="EFI PART"?
-                "present (not CRC-validated)":"not detected");
+            gpt_signature?"present (not CRC-validated)":"not detected");
         if(mbr) {
             constexpr char hex[]="0123456789ABCDEF";
             for(unsigned i=0;i<4;++i) {
@@ -168,6 +178,11 @@ OpticalProbeInfo probe_optical(Report& report,
                 const auto start=std::uint64_t(le32(block.data()+at+8));
                 const auto count=std::uint64_t(le32(block.data()+at+12));
                 if(!type && !start && !count)continue;
+                if((type==0x17 || type==0x83) && start==64 &&
+                   count && start<size/512u && count<=size/512u-start) {
+                    ++offset16_mbr_candidates;
+                    offset16_mbr_end=(start+count)*512u;
+                }
                 std::string type_hex="0x";
                 type_hex+=hex[type>>4];type_hex+=hex[type&15];
                 report.append("MBR entry "+std::to_string(i+1)+
@@ -183,6 +198,7 @@ OpticalProbeInfo probe_optical(Report& report,
     report.append("VOLUME DESCRIPTORS (2048-byte sectors 16..63)");
     bool pvd=false,joliet=false,el_torito=false,nsr02=false,nsr03=false;
     std::uint32_t boot_catalog=0,declared_sectors=0;
+    std::uint32_t first_joliet_sectors=0;
     std::uint64_t first_terminator=0;
     unsigned additional_descriptors=0;
     for(std::uint64_t lba=first_descriptors;lba<last_descriptors;++lba){
@@ -214,6 +230,8 @@ OpticalProbeInfo probe_optical(Report& report,
             if(lba>=32)report.append_kv("Possible descriptor-set base LBA (unverified)",std::to_string(lba-16));
         }else if(type==2 && block[88]=='%' && block[89]=='/' &&
                  (block[90]=='@'||block[90]=='C'||block[90]=='E')) {
+            if(!first_terminator && !joliet)
+                first_joliet_sectors=le32(block.data()+80);
             joliet=true;
             report.append("LBA "+std::to_string(lba)+" Type=2 Joliet (UCS-2)");
             report.append_kv("Joliet volume sectors",std::to_string(le32(block.data()+80)));
@@ -234,9 +252,75 @@ OpticalProbeInfo probe_optical(Report& report,
         report.append_kv("First ISO descriptor terminator LBA",std::to_string(first_terminator));
     report.append_kv("Additional ISO volume descriptors after first terminator",
                      std::to_string(additional_descriptors));
-    if(additional_descriptors && nonzero)
-        report.append("- Additional hybrid descriptor set: equal-size F5 or bounded shrink is conditional "
-                      "on native MBR partition-offset ownership proof; growth and namespace edits refused.");
+    bool offset16_descriptor_candidate=false;
+    if(additional_descriptors && nonzero) {
+        report.append("PARTITION-OFFSET DESCRIPTOR GEOMETRY (READ ONLY)");
+        report.append_kv("MBR offset-16 ISO partition candidates",
+                         std::to_string(offset16_mbr_candidates));
+        if(offset16_mbr_candidates==1)
+            report.append_kv("Candidate MBR partition end byte (exclusive)",
+                             std::to_string(offset16_mbr_end));
+        bool second_pvd=false,second_joliet=false,second_end=false;
+        for(std::uint64_t lba=32;lba<=34;++lba) {
+            const auto label="Offset-16 LBA "+std::to_string(lba);
+            if(!read_at(input,size,lba*sector_size,block)) {
+                report.append_kv(label,"outside image or unreadable");
+                continue;
+            }
+            const bool signature=std::equal(block.begin()+1,block.begin()+6,
+                                             std::string_view("CD001").begin());
+            const bool valid=has_disc_signature(block);
+            report.append(label+": type="+std::to_string(block[0])+
+                " CD001="+(signature?"yes":"no")+
+                " version="+std::to_string(block[6])+
+                " all_zero="+(std::all_of(block.begin(),block.end(),
+                    [](auto b){return b==0;})?"yes":"no"));
+            if(lba==32)second_pvd=valid && block[0]==1;
+            if(lba==33)second_joliet=valid && block[0]==2 &&
+                block[88]=='%' && block[89]=='/' &&
+                (block[90]=='@'||block[90]=='C'||block[90]=='E');
+            if(lba==(joliet?34u:33u))second_end=valid && block[0]==255;
+            if(valid && (block[0]==1 || block[0]==2)) {
+                const auto sectors=std::uint64_t(le32(block.data()+80));
+                const auto root=std::uint64_t(le32(block.data()+158));
+                const auto end=(16u+sectors)*sector_size;
+                const auto root_at=(16u+root)*sector_size;
+                const auto absolute_sectors=block[0]==1?declared_sectors:first_joliet_sectors;
+                // Equal numerical ends are evidence of a relative-address
+                // convention, not proof of directory or partition ownership.
+                if(absolute_sectors)
+                    report.append(label+" corresponding first-set volume end byte (exclusive)="+
+                        std::to_string(std::uint64_t(absolute_sectors)*sector_size)+
+                        " ends_match_as_recorded="+
+                        (16u+sectors==absolute_sectors?"yes":"no"));
+                report.append(label+" relative volume sectors="+std::to_string(sectors)+
+                    " absolute end byte (exclusive)="+std::to_string(end)+
+                    " absolute root byte="+std::to_string(root_at)+
+                    " mirrored volume size="+
+                    (sectors==be32(block.data()+84)?"yes":"no")+
+                    " mirrored root LBA="+
+                    (root==be32(block.data()+162)?"yes":"no")+
+                    " within candidate partition="+
+                    (offset16_mbr_candidates==1 && end<=offset16_mbr_end?"yes":"no"));
+            }
+        }
+        offset16_descriptor_candidate=!gpt_signature &&
+            offset16_mbr_candidates==1 && second_pvd &&
+            (!joliet || second_joliet) && second_end &&
+            additional_descriptors==(joliet?2u:1u);
+        if(!second_pvd)
+            report.append("Offset-16 profile: incomplete; valid secondary PVD at LBA 32 missing");
+        else if(!offset16_descriptor_candidate)
+            report.append("Offset-16 profile: descriptor/partition signatures do not match the native writer profile");
+        else
+            report.append("Offset-16 profile: descriptor/partition signature candidate only; full ownership proof not run");
+        if(offset16_descriptor_candidate)
+            report.append("- Additional hybrid descriptor set: bounded F5 resize is conditional on native "
+                          "MBR partition-offset ownership proof; growth only in zero padding of the last "
+                          "allocated sector; namespace edits refused.");
+        else
+            report.append("- Additional hybrid descriptor set: native offset-16 edit route not established; preserve image.");
+    }
     report.append_kv("ISO9660 PVD present",pvd?"yes":"no");
     report.append_kv("Joliet present",joliet?"yes":"no");
     report.append_kv("El Torito boot descriptor",el_torito?"yes":"no");
@@ -336,7 +420,7 @@ OpticalProbeInfo probe_optical(Report& report,
                           "unknown/unbounded ranges reject writes");
     }
     report.append("- This is NOT a write-permission check. Readability does not imply safe deletion");
-    return {pvd,joliet,nsr02||nsr03||candidate_anchor,el_torito,nonzero,additional_descriptors!=0};
+    return {pvd,joliet,nsr02||nsr03||candidate_anchor,el_torito,nonzero,additional_descriptors!=0,offset16_descriptor_candidate};
 }
 // The extent positions exposed by the common Disc API refer to the decoder's
 // backing stream. In a compressed image they are NOT necessarily byte offsets
@@ -453,10 +537,15 @@ std::string build_image_structure_report(const std::filesystem::path& image){
         report.append("");
         report.append("ROCK RIDGE EDIT PREFLIGHT (READ ONLY)");
         report.append_kv("RRIP/SUSP namespace","detected");
-        if(optical.hybrid_system_area && optical.additional_descriptor_set) {
-            report.append("- Equal-size F5 / shrink: conditional for the MBR partition-offset 16 profile; "
-                          "all namespaces, size-field ownership, SUSP, path tables and boot ranges must agree");
-            report.append("- F5 add/grow, F7 and Delete: not supported for additional descriptor sets");
+        if(optical.hybrid_system_area && optical.additional_descriptor_set &&
+           !optical.offset16_descriptor_candidate) {
+            report.append("- Additional descriptor geometry does not establish the supported offset-16 profile; F5/F7/Delete require further native writer support.");
+        } else if(optical.hybrid_system_area && optical.additional_descriptor_set) {
+            report.append("- Equal-size F5 / shrink / last-sector zero-padding growth: conditional "
+                          "for the MBR partition-offset 16 profile; all namespaces, size-field ownership, "
+                          "SUSP, path tables and boot ranges must agree");
+            report.append("- F5 add/growth beyond the existing allocation, F7 and Delete: "
+                          "not supported for additional descriptor sets");
         } else if(optical.hybrid_system_area && !optical.udf_signature) {
             report.append("- Existing regular files: exact-size F5 payload "
                           "replacement may be available after independent "
