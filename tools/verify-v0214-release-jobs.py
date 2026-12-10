@@ -23,6 +23,8 @@ def validate(pages, run_id, sha):
     for page in pages:
         if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
             raise ValueError("invalid job page")
+        if any(not isinstance(job, dict) for job in page["jobs"]):
+            raise ValueError("invalid job entry")
         jobs.extend(page["jobs"])
     for name in REQUIRED:
         matches = [job for job in jobs if job.get("name") == name]
@@ -47,12 +49,18 @@ def selftest():
             return
         raise AssertionError("unaccepted jobs passed publication gate")
 
+    refused([None])
+    refused([42])
     for i in range(len(jobs)):
         refused(jobs[:i] + jobs[i+1:])
         refused(jobs + [jobs[i]])
         for patch in ({"conclusion": "skipped"}, {"conclusion": "failure"},
                       {"status": "in_progress"}, {"run_id": 43}, {"head_sha": "b"*40}):
             refused(jobs[:i] + [dict(jobs[i], **patch)] + jobs[i+1:])
+        for field in ("name", "run_id", "head_sha", "status", "conclusion"):
+            missing = dict(jobs[i])
+            del missing[field]
+            refused(jobs[:i] + [missing] + jobs[i+1:])
     print("PASS: mandatory Stable optical/ZIP/TC/handoff job provenance and refusal")
 
 

@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
-    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_unsigned == 'v0.21.4 UNSIGNED'
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

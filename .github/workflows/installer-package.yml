@@ -1,9 +1,12 @@
 name: Installer package validation
 on:
   push:
-    branches: ['work/updater-*', 'work/release-v0214-metadata']
+    branches: ['work/updater-*', 'work/release-v0214-metadata', 'work/release-v0214-publisher']
     paths:
       - 'tests/test_installer_zip.py'
+      - 'tools/verify-stable-v0214.py'
+      - 'tools/verify-v0214-release-jobs.py'
+      - '.github/workflows/publish-unsigned-v0214.yml'
       - 'tools/preview-package-version.py'
       - 'tests/test_release_metadata.py'
       - 'tests/test_dependency_provenance.py'
@@ -17,6 +20,9 @@ on:
   pull_request:
     paths:
       - 'tests/test_installer_zip.py'
+      - 'tools/verify-stable-v0214.py'
+      - 'tools/verify-v0214-release-jobs.py'
+      - '.github/workflows/publish-unsigned-v0214.yml'
       - 'tools/preview-package-version.py'
       - 'tests/test_release_metadata.py'
       - 'tests/test_dependency_provenance.py'
@@ -52,3 +58,10 @@ jobs:
           python3 tests/test_release_metadata.py "$version"
       - name: Check pinned dependency and vendored source identities
         run: python3 tests/test_dependency_provenance.py
+      - name: Verify v0.21.4 exact candidate identity and release job provenance
+        if: ${{ hashFiles('tools/verify-v0214-release-jobs.py') != '' }}
+        run: |
+          set -euo pipefail
+          python3 tools/verify-stable-v0214.py --selftest
+          python3 tools/verify-v0214-release-jobs.py --selftest
+          python3 tests/test_release_candidate.py
