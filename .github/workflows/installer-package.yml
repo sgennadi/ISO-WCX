@@ -1,7 +1,7 @@
 name: Installer package validation
 on:
   push:
-    branches: ['work/updater-*']
+    branches: ['work/updater-*', 'work/release-v0214-metadata']
     paths:
       - 'tests/test_installer_zip.py'
       - 'tools/preview-package-version.py'

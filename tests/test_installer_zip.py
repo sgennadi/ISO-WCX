@@ -85,7 +85,7 @@ def check_inf(payload: bytes, version: str, rc: int, build: int) -> None:
 
 def verify(path: pathlib.Path, version: str, rc: int, build: int) -> str:
     assert rc >= 0 and build >= 0 and (rc > 0 or build == 0), "Invalid channel/build identity"
-    fast = not rc and version == '0.21.3'
+    fast = not rc and version in ('0.21.3', '0.21.4')
     expected_files = PREVIEW_FILES if rc else FAST_STABLE_FILES if fast else STABLE_FILES
     # Validate the actual distributable ZIP, not only uncompressed CI outputs.
     with zipfile.ZipFile(path) as package:
@@ -196,8 +196,9 @@ def selftest() -> None:
 
         write_stable()
         assert len(verify(stable, version, 0, 0)) == 64
-        refuse("version mismatch", version_arg="0.21.4")
-        refuse("Unexpected installer files", version_arg="0.21.3")
+        refuse("version mismatch", version_arg="0.21.1")
+        for fast_version in ("0.21.3", "0.21.4"):
+            refuse("Unexpected installer files", version_arg=fast_version)
         refuse("Invalid channel/build", build_arg=123)
         refuse("Unexpected installer files", rc_arg=1, build_arg=123)
         write_stable(STABLE_FILES - {"LICENSE"})
@@ -218,7 +219,7 @@ def selftest() -> None:
         refuse("wrong architecture")
         write_stable(symlink=True)
         refuse("Unsafe, empty or oversized")
-        print("PASS: Stable ZIP positive and 12 negative cases")
+        print("PASS: Stable ZIP positive and negative cases, including both Fast WIM release profiles")
     print("PASS: Preview and Stable installer ZIP verifier self-tests")
 
 

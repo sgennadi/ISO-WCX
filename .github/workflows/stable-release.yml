@@ -1,14 +1,15 @@
-name: ISO-WCX Stable v0.21.3
+name: ISO-WCX Stable v0.21.4
 
 on:
   push:
-    branches: [main, release/v0.21.3-staging]
+    branches: [main, release/v0.21.4-staging]
     paths:
       - 'src/**'
       - 'include/**'
       - 'tests/**'
       - 'qa/**'
       - 'tools/verify-unsigned-v0213.py'
+      - 'tools/verify-stable-v0214.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/stable-release.yml'
       - 'RELEASE_NOTES.md'
@@ -23,6 +24,7 @@ on:
     paths:
       - 'qa/**'
       - 'tools/verify-unsigned-v0213.py'
+      - 'tools/verify-stable-v0214.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/stable-release.yml'
       - 'CMakeLists.txt'
@@ -50,12 +52,12 @@ concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
   # Publication is a separate, manually approved signed-release workflow.
-  group: iso-wcx-v0.21.3-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: iso-wcx-v0.21.4-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ISO_WCX_RELEASE_TAG: v0.21.3
-  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.3.zip
+  ISO_WCX_RELEASE_TAG: v0.21.4
+  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.4.zip
 
 jobs:
   diagnostics:
@@ -83,7 +85,9 @@ jobs:
       - name: Check pinned dependency and vendored source identities
         run: python3 tests/test_dependency_provenance.py
       - name: Test candidate provenance rules
-        run: python3 tests/test_release_candidate.py
+        run: |
+          python3 tests/test_release_candidate.py
+          python3 tools/verify-stable-v0214.py --selftest
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions
@@ -444,9 +448,45 @@ jobs:
             ./build-qemu/dynamic_vhd_read_fixture \
             ./build-qemu/archive_edit_fixture
 
+  optical-partition-offset:
+    needs: diagnostics
+    name: Stable independent partition-offset ISO and real BIOS/UEFI optical boot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install independent mastering and boot tools (CI only)
+        run: |
+          bash .github/scripts/prepare-ubuntu-apt.sh
+          sudo apt-get install -y xorriso grub-common grub-pc-bin grub-efi-amd64-bin dosfstools mtools qemu-system-x86 ovmf
+      - name: Build strict native editor and report fixtures
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DISO_WCX_CXX_STANDARD=20
+          cmake --build build --target archive_edit_fixture disc_inspect image_structure_report_tests --parallel 2
+      - name: Require all three registered optical regressions
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --show-only=json-v1 > "$RUNNER_TEMP/optical-tests.json"
+          python3 - "$RUNNER_TEMP/optical-tests.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          expected = {"iso_transactional_edit", "independent_xorriso_partition_offset_edit",
+                      "image_structure_metadata_export_read_only"}
+          actual = {t["name"] for t in json.loads(Path(sys.argv[1]).read_text())["tests"]}
+          missing = expected - actual
+          if missing:
+              raise SystemExit("Missing mandatory optical regressions: " + ", ".join(sorted(missing)))
+          PY
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(iso_transactional_edit|independent_xorriso_partition_offset_edit|image_structure_metadata_export_read_only)$'
+      - name: Boot original and edited images under SeaBIOS and OVMF
+        run: python3 tests/test_partition_offset_boot.py build/archive_edit_fixture "$(command -v xorriso)"
+
   package:
     name: Verify Stable installable ZIP
-    needs: [diagnostics, windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd]
+    outputs:
+      digest: ${{ steps.build_package.outputs.digest }}
+    needs: [diagnostics, windows, windows-cxx20, linux-cxx26, linux, sanitizer, real-udf, large-udf, stage-benchmark, native-qemu-vhd, optical-partition-offset]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -457,15 +497,16 @@ jobs:
           path: binaries
           merge-multiple: true
       - name: Build and verify ZIP and SHA256
+        id: build_package
         env:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
-          python3 tests/test_release_metadata.py 0.21.3
-          grep -Fxq 'version=0.21.3' pluginst.inf
+          python3 tests/test_release_metadata.py 0.21.4
+          grep -Fxq 'version=0.21.4' pluginst.inf
           grep -Fq 'defaultextension=iso,udf,' pluginst.inf
           grep -Fq 'flp,bif,imz' pluginst.inf
-          grep -Fq 'VERSION 0.21.3' CMakeLists.txt
+          grep -Fq 'VERSION 0.21.4' CMakeLists.txt
           python3 qa/package_stable_wim.py --inputs binaries --output "${ISO_WCX_RELEASE_FILE}"
           unzip -t "${ISO_WCX_RELEASE_FILE}"
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx'
@@ -474,23 +515,146 @@ jobs:
           python3 tests/test_installer_zip.py "$ISO_WCX_RELEASE_FILE" "${ISO_WCX_RELEASE_TAG#v}" 0 0
           sha256sum "${ISO_WCX_RELEASE_FILE}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+          printf 'digest=%s\n' "$(cut -d ' ' -f 1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
           jq -n --arg tag "$ISO_WCX_RELEASE_TAG" --arg commit "$GITHUB_SHA" \
             --arg public_key_hex "$RELEASE_PUBLIC_KEY" \
             '{tag:$tag,commit:$commit,public_key_hex:$public_key_hex}' > RELEASE_CANDIDATE.json
       - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
-          name: ISO-WCX-Installable-v0.21.3-Stable
+          name: ISO-WCX-Installable-v0.21.4-Stable
           path: |
-            ISO-WCX-v0.21.3.zip
+            ISO-WCX-v0.21.4.zip
             SHA256SUMS.txt
             RELEASE_CANDIDATE.json
           if-no-files-found: error
           retention-days: 90
 
+  real-tc-inf:
+    needs: [package, diagnostics]
+    name: Actual TC INF installation - ${{ matrix.arch }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require a real interactive Windows desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $session = (Get-Process -Id $PID).SessionId
+          Write-Host "Process session=$session UserInteractive=$([Environment]::UserInteractive)"
+          if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: runner has no interactive desktop; GUI acceptance not performed'
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopProbe {
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+              [DllImport("user32.dll", SetLastError=true)]
+              static extern bool CloseDesktop(IntPtr desktop);
+              public static bool IsAvailable() {
+                  IntPtr d = OpenInputDesktop(0, false, 1);
+                  if (d == IntPtr.Zero) return false;
+                  return CloseDesktop(d);
+              }
+          }
+          '@
+          if (-not [DesktopProbe]::IsAvailable()) { throw 'BLOCKED: input desktop unavailable' }
+          Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
+      - uses: actions/download-artifact@v8
+        with:
+          name: ISO-WCX-Installable-v0.21.4-Stable
+          path: qa-download
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify exact candidate for GUI acceptance
+        shell: pwsh
+        env:
+          EXPECTED_DIGEST: ${{ needs.package.outputs.digest }}
+          CANDIDATE_COMMIT: ${{ github.sha }}
+          RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $digest = python tools/verify-stable-v0214.py qa-download $env:CANDIDATE_COMMIT $env:EXPECTED_DIGEST
+          if ($LASTEXITCODE -ne 0 -or $digest -cne $env:EXPECTED_DIGEST) { throw 'Candidate identity mismatch' }
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.4.zip').Path
+          python tests/test_installer_zip.py $archive 0.21.4 0 0
+          if ($LASTEXITCODE -ne 0) { throw 'Stable ZIP verification failed' }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_VERSION=0.21.4" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_EXPECTED_SHA256=$digest" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual TC INF installer and post-restart ISO/WIM edits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile qa/real_tc_inf_install.py
+          if ($LASTEXITCODE -ne 0) { throw 'INF test syntax failure' }
+          python -u qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.4.zip').Path (Resolve-Path 'qa').Path
+          if ($LASTEXITCODE -ne 0) { throw 'Exact candidate INF acceptance failed or blocked' }
+      - name: Retain synthetic GUI evidence only
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-tc-stable-v0214-inf-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
+            ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
+            ${{ runner.temp }}/iso-wcx-real-tc/**/benchmark.json
+          if-no-files-found: warn
+          retention-days: 14
+
   release-handoff:
     name: Stable candidate handoff (no publication)
-    needs: [package]
+    needs: [real-tc-inf]
     if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
     runs-on: ubuntu-24.04
     steps:

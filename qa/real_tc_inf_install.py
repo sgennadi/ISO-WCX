@@ -21,8 +21,11 @@ import pywintypes
 
 ROOT = root
 ROOT.mkdir()
-assert os.environ.get("TC_QA_VERSION") == "0.21.3"
-assert archive.name == "ISO-WCX-v0.21.3.zip"
+candidate_version = os.environ.get("TC_QA_VERSION", "")
+assert candidate_version in ("0.21.3", "0.21.4")
+assert archive.name == f"ISO-WCX-v{candidate_version}.zip"
+if candidate_version != "0.21.3":
+    assert "TC_QA_EXPECTED_SHA256" in os.environ
 # The historical QA workflow retains its fixed digest. The new publisher
 # supplies the verified exact candidate digest through its read-only QA job.
 expected_digest = os.environ.get(
@@ -220,7 +223,7 @@ def install():
                             matching.append(c)
                     is_verified_tc_directory_dialog = (
                         w.class_name().casefold() == "tcheckeditbox" and
-                        title.startswith("iso-wcx v0.21.3 stable:") and
+                        title.startswith(f"iso-wcx v{candidate_version} stable:") and
                         "&confirm overwrites" in low and bool(matching) and
                         not dest.exists())
                     if not is_verified_tc_directory_dialog:
