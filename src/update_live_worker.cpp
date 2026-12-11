@@ -221,6 +221,7 @@ const std::vector<std::uint8_t>& previous_module(const VerifiedPackagePair& pair
     throw std::runtime_error("verified previous WCX missing");
 }
 void verify_installed_acl(const fs::path& dir,const Identity& id,const VerifiedPackagePair& pair){
+    std::set<std::string> present;
     // Directory ACLs alone do not protect an existing file with an
     // explicitly permissive DACL. Refuse unknown installed bytes and
     // write-capable principals before accepting the handoff.
@@ -231,8 +232,12 @@ void verify_installed_acl(const fs::path& dir,const Identity& id,const VerifiedP
             FilePin pin(dir/name,id);
             need(read_offline_member(dir,name)==MemberBytes(member.bytes),
                  "installed file differs from previous release");
+            present.insert(member.name);
         }
     }
+    // Detect missing active architecture/runtime and incompatible package
+    // members before acknowledgement, while the original TC is still open.
+    (void)make_verified_upgrade_plan(pair.previous,pair.candidate,present,sizeof(void*)==8);
 }
 fs::path parent_module(DWORD pid){
     Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid));
@@ -362,10 +367,24 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
              read_offline_member(source.parent_path(),module_name)==MemberBytes(old),
              "worker/installed WCX identity mismatch");
         trusted=true;
-        const auto result=execute_worker_upgrade(request,{
-            source.parent_path(),stage/L"recovery",stable_tag(),
-            ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,sizeof(void*)==8},30000,180000,
-            [&]{authorized=true;write_new(stage/L"approved-request.bin",request.payload);close_original(request);});
+        WorkerRunResult result;
+        try {
+            result=execute_worker_upgrade(request,{
+                source.parent_path(),stage/L"recovery",stable_tag(),
+                ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,sizeof(void*)==8},30000,180000,
+                [&]{authorized=true;write_new(stage/L"approved-request.bin",request.payload);close_original(request);});
+        } catch(const std::exception& e) {
+            // No recovery directory means the transaction never started.
+            // Only then may we restart the exact old host after a failure.
+            // Once a journal/workspace exists, retain it and fail closed.
+            if(authorized && request.wait_parent_exit(0) && !total_commander_running() &&
+               !fs::exists(stage/L"recovery")) {
+                restart_original(host,command);
+                report(stage,std::string("Update refused before installed writes: ")+e.what(),true);
+                return;
+            }
+            throw;
+        }
         if(result.outcome==WorkerRunOutcome::committed ||
            result.outcome==WorkerRunOutcome::rolled_back){
             restart_original(host,command);
