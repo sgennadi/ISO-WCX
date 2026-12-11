@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(ISO_WCX VERSION 0.21.5 LANGUAGES C CXX)
+project(ISO_WCX VERSION 0.21.6 LANGUAGES C CXX)
 
-# Stable source metadata is v0.21.5; next RC builds target the following patch.
+# Stable source metadata is v0.21.6; next RC builds target the following patch.
 # RC builds deliberately advertise the *next patch*, not the published stable.
 # CI passes one monotonically increasing workflow run number per build.
 set(ISO_WCX_RC_NUMBER "0" CACHE STRING "Release candidate number (0=Stable)")
@@ -40,7 +40,7 @@ else()
 endif()
 message(STATUS "ISO-WCX identity: ${ISO_WCX_VERSION_DISPLAY}")
 
-# Retain C++20 as a backward-compatible local default. Stable v0.21.5
+# Retain C++20 as a backward-compatible local default. Stable v0.21.6
 # explicitly enables tested Visual Studio 2026 C++26 draft for Win32/x64.
 # Total Commander WCX ABI and package filenames remain unchanged.
 set(ISO_WCX_CXX_STANDARD "20" CACHE STRING "ISO-WCX C++ standard: 20 or experimental 26")
@@ -496,6 +496,14 @@ if(BUILD_TESTING)
   add_executable(update_policy_tests tests/update_policy.cpp)
   target_include_directories(update_policy_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME native_updater_release_metadata_validation COMMAND update_policy_tests)
+  add_executable(tc_update_handoff_tests tests/tc_update_handoff.cpp)
+  target_include_directories(tc_update_handoff_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME native_tc_update_zip_selection COMMAND tc_update_handoff_tests)
+  if(WIN32)
+    add_executable(tc_update_handoff_fixture tests/tc_update_handoff_windows.cpp)
+    target_include_directories(tc_update_handoff_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(tc_update_handoff_fixture PRIVATE shell32)
+  endif()
 endif()
 
 if(BUILD_TESTING)

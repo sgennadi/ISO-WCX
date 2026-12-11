@@ -78,6 +78,6 @@ jobs:
         run: |
           cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} "-DISO_WCX_CXX_STANDARD=${{ matrix.dialect }}" "-DISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX=$env:TEST_PUBLIC_KEY" -DBUILD_TESTING=ON
       - name: Build plugin and signing tests
-        run: cmake --build build --config Release --parallel 2 --target ISO-WCX signed_update_windows_tests update_policy_tests
+        run: cmake --build build --config Release --parallel 2 --target ISO-WCX signed_update_windows_tests update_policy_tests tc_update_handoff_tests
       - name: Verify Windows BCrypt and updater policy
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(signed_update_bcrypt_valid_and_tampered|native_updater_release_metadata_validation)$'
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(signed_update_bcrypt_valid_and_tampered|native_updater_release_metadata_validation|native_tc_update_zip_selection)$'

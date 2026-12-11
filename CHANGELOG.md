@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.21.5 — candidate — Hybrid ISO and selected-image export
+## v0.21.6 — candidate — ISO filename compatibility and Update handoff
+
+- Decode standard extensionless primary ISO9660 identifiers without relaxing host path validation; distinguish TC argument errors from on-disc name errors.
+- Cover scaled Dell offset-16 geometry, independent Rock Ridge/Joliet files without extensions and real BIOS/UEFI optical boot.
+- Select the verified ZIP outside the archive in an existing TC instance; combine explicit checksum-only download and selection consent.
+- Require native ZIP handoff and genuine INF installation in exact-candidate real TC x86/x64 acceptance. Direct offline replacement without Associate remains separate work.
+
+## v0.21.5 — released — Hybrid ISO and selected-image export
 
 - Preselect the active Total Commander caret image for Export Image Structure; retain manual browsing, Unicode and read-only behavior.
 - Recognize MBR 0xCD as a strictly validated offset-16 ISO candidate, including independent appended-EFI and optical BIOS/UEFI fixtures.

@@ -438,8 +438,20 @@ int do_edit(const std::wstring& archive,const std::wstring& subpath,const std::w
                 else if(name.ends_with(L"\\*") || name.ends_with(L"/*"))
                     name.resize(name.size()-2);
             }
-            auto relative=iso_wcx::edit_path(edit_utf8(name));
-            iso_wcx::ArchiveChange c;c.path=subpath.empty()?relative:iso_wcx::edit_path(iso_wcx::edit_path(edit_utf8(subpath))+"/"+relative);c.remove=remove;
+            // Distinguish host input refusals from malformed ISO/UDF
+            // records encountered later. Log only the rejected argument
+            // category, never source filenames or private directory paths.
+            const auto validated=[&](const std::wstring& value,const char* category) {
+                try {return iso_wcx::edit_path(edit_utf8(value));}
+                catch(const iso_wcx::EditUnsupported& e) {
+                    throw iso_wcx::EditUnsupported(std::string(category)+": "+e.what());
+                }
+            };
+            auto relative=validated(name,"TC AddList/DeleteList");
+            iso_wcx::ArchiveChange c;
+            c.path=subpath.empty()?relative:iso_wcx::edit_path(
+                validated(subpath,"TC SubPath")+"/"+relative);
+            c.remove=remove;
             if(!remove){c.source=std::filesystem::path(source)/std::filesystem::path(std::u8string(relative.begin(),relative.end()));auto status=std::filesystem::symlink_status(c.source);
                 if(!std::filesystem::is_regular_file(status)&&!std::filesystem::is_directory(status))return finish(E_NOT_SUPPORTED,"source missing or unsupported");
                 const DWORD attributes=GetFileAttributesW(c.source.c_str());if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&FILE_ATTRIBUTE_REPARSE_POINT))return finish(E_NOT_SUPPORTED,"reparse point or missing source");

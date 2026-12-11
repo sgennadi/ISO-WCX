@@ -1,4 +1,4 @@
-ISO-WCX v0.21.5 - Total Commander WCX installation
+ISO-WCX v0.21.6 - Total Commander WCX installation
 ==================================================
 
 This source version describes the intended Stable package. A Preview/RC
@@ -8,7 +8,7 @@ WCX VERSIONINFO resource. A CI build is not a published Stable release.
 Installation
 ------------
 1. Open https://github.com/sgennadi/ISO-WCX/releases/latest .
-2. When v0.21.5 is published, the combined archive is ISO-WCX-v0.21.5.zip.
+2. When v0.21.6 is published, the combined archive is ISO-WCX-v0.21.6.zip.
    Until then use the published Stable ZIP or an explicitly chosen RC.
 3. Verify SHA256SUMS.txt and SHA256SUMS.txt.sig against an independently
    trusted release public key, where signed release assets are available.

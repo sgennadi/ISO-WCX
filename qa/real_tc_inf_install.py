@@ -22,7 +22,7 @@ import pywintypes
 ROOT = root
 ROOT.mkdir()
 candidate_version = os.environ.get("TC_QA_VERSION", "")
-assert candidate_version in ("0.21.3", "0.21.4", "0.21.5")
+assert candidate_version in ("0.21.3", "0.21.4", "0.21.5", "0.21.6")
 assert archive.name == f"ISO-WCX-v{candidate_version}.zip"
 if candidate_version != "0.21.3":
     assert "TC_QA_EXPECTED_SHA256" in os.environ
@@ -147,7 +147,17 @@ def install():
     dest = exe.parent / "plugins" / "wcx" / "ISO-WCX"
     assert dest.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
     assert not dest.exists(), "Installer destination is not fresh"
-    shutil.copyfile(archive, source / archive.name)
+    helper = os.environ.get("TC_QA_HANDOFF_HELPER")
+    if helper:
+        # Start in a different directory with a decoy. The real handoff,
+        # rather than the QA caret helper, must select the verified ZIP.
+        zip_dir = ROOT / "verified update \u05d3\u05dc"
+        zip_dir.mkdir()
+        selected_zip = zip_dir / archive.name
+        (source / "aaa-decoy.txt").write_text("not an installer", encoding="ascii")
+    else:
+        selected_zip = source / archive.name
+    shutil.copyfile(archive, selected_zip)
     instance = CleanHost(exe, ROOT / "install-host", source, target)
     seen = set()
     phases = set()
@@ -168,7 +178,52 @@ def install():
         if initial.has_section("PackerPlugins"):
             for ext in ("iso", "wim", "udf"):
                 assert not initial.has_option("PackerPlugins", ext), "WCX pre-registered"
-        instance.select_file(1, archive.name)
+        if helper:
+            import win32clipboard
+            # The helper uses the exact production argument builder and
+            # ShellExecuteW. No test-only navigation into the ZIP.
+            instance.select_file(1, "aaa-decoy.txt")
+            before_windows = {w.handle for w in h.DESK.windows(visible_only=True)
+                              if w.class_name().upper() == "TTOTAL_CMD"}
+            assert before_windows == {instance.main.handle}, "not an isolated TC desktop"
+            subprocess.run([helper, str(exe), str(selected_zip)], check=True, timeout=15)
+            def verified_zip_selected():
+                if not instance.main.is_enabled() or instance.query(1000) != 1:
+                    return False
+                # Use TC itself to query the exact selected full path.
+                # Never select or navigate as part of this observation.
+                win32clipboard.OpenClipboard()
+                try:
+                    win32clipboard.EmptyClipboard()
+                finally:
+                    win32clipboard.CloseClipboard()
+                instance.cmd("cm_CopyFullNamesToClip")
+                def read():
+                    try:
+                        win32clipboard.OpenClipboard()
+                        try:
+                            if win32clipboard.IsClipboardFormatAvailable(13):
+                                return win32clipboard.GetClipboardData(13)
+                        finally:
+                            win32clipboard.CloseClipboard()
+                    except Exception:
+                        return None
+                try:
+                    actual = h.wait_for("TC selected full filename", read, 3)
+                    return actual.strip().strip('"').casefold() == str(selected_zip).casefold()
+                except RuntimeError:
+                    return False
+            h.wait_for("native Update handoff selects exact ZIP outside archive", verified_zip_selected, 30)
+            time.sleep(2)
+            assert verified_zip_selected(), "selected ZIP changed after handoff"
+            after_windows = {w.handle for w in h.DESK.windows(visible_only=True)
+                             if w.class_name().upper() == "TTOTAL_CMD"}
+            assert after_windows == before_windows, "Update opened an extra TC instance"
+            assert not dest.exists(), "handoff installed without explicit Enter"
+            assert h.digest(selected_zip) == expected_digest
+            print("PASS: native Update selects verified ZIP in same TC instance, without installation", flush=True)
+        else:
+            instance.select_file(1, archive.name)
         hwnd = instance.query(1)
         h.post(hwnd, 0x100, 0x0D)
         h.post(hwnd, 0x101, 0x0D)
