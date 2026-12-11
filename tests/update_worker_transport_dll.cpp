@@ -14,8 +14,9 @@ extern "C" __declspec(dllexport) void CALLBACK IsoWcxOfflineUpdateWorkerW(
             ExitProcess(81);
         if(request.wait_parent_exit(0))ExitProcess(82);
         request.acknowledge();
-        // The launcher verifies that the worker remains alive while it
-        // is alive, then exits. No forced shutdown of any real TC.
+        // Authorization is distinct from readiness. Without it the
+        // original process exiting must cancel, never commit a write.
+        if(!request.wait_authorized(30000))ExitProcess(78);
         if(!request.wait_parent_exit(30000))ExitProcess(83);
         ExitProcess(77);
     }catch(...){ExitProcess(84);}

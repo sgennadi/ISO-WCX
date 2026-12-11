@@ -11,7 +11,7 @@
 namespace iso_wcx::update {
 namespace {
 constexpr std::size_t maximum=132u*1024u*1024u;
-constexpr std::array<std::uint8_t,8> magic={'I','S','O','W','C','X','U',1};
+constexpr std::array<std::uint8_t,8> magic={'I','S','O','W','C','X','U',2};
 constexpr std::size_t header_size=16;
 void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 struct Handle {
@@ -47,8 +47,8 @@ std::uintptr_t parse_number(std::wstring_view s) {
          "invalid null/pseudo worker argument");
     return n;
 }
-std::array<std::uintptr_t,4> arguments(std::wstring_view input) {
-    std::array<std::uintptr_t,4> fields{};
+std::array<std::uintptr_t,5> arguments(std::wstring_view input) {
+    std::array<std::uintptr_t,5> fields{};
     auto trim=[&]{while(!input.empty() && input.front()==L' ')input.remove_prefix(1);};
     trim();
     for(auto& f:fields) {
@@ -58,9 +58,10 @@ std::array<std::uintptr_t,4> arguments(std::wstring_view input) {
         trim();
     }
     need(input.empty(),"unexpected extra worker arguments");
-    need(fields[0]!=fields[1] && fields[0]!=fields[2] && fields[1]!=fields[2],
-         "duplicate worker handles");
-    need(fields[3]>header_size && fields[3]<=maximum+header_size,
+    for(unsigned i=0;i<4;++i)
+        for(unsigned j=i+1;j<4;++j)
+            need(fields[i]!=fields[j],"duplicate worker handles");
+    need(fields[4]>header_size && fields[4]<=maximum+header_size,
          "invalid worker mapping size");
     return fields;
 }
@@ -90,16 +91,25 @@ bool wait_object(HANDLE h,DWORD timeout) {
     throw std::runtime_error("worker wait failed");
 }
 }
-WorkerProcess::~WorkerProcess(){if(process)CloseHandle(process);if(ready)CloseHandle(ready);}
+WorkerProcess::~WorkerProcess(){
+    if(process)CloseHandle(process);if(ready)CloseHandle(ready);
+    if(permission)CloseHandle(permission);
+}
 WorkerProcess::WorkerProcess(WorkerProcess&& other) noexcept:
-    process(std::exchange(other.process,nullptr)),ready(std::exchange(other.ready,nullptr)){}
+    process(std::exchange(other.process,nullptr)),ready(std::exchange(other.ready,nullptr)),
+    permission(std::exchange(other.permission,nullptr)){}
 bool WorkerProcess::wait_ready(DWORD timeout) const {
     need(process && ready,"missing worker process");
     const HANDLE handles[]={ready,process};
     const auto r=WaitForMultipleObjects(2,handles,FALSE,timeout);
-    if(r==WAIT_OBJECT_0)return true;
+    if(r==WAIT_OBJECT_0)return WaitForSingleObject(process,0)==WAIT_TIMEOUT;
     if(r==WAIT_OBJECT_0+1 || r==WAIT_TIMEOUT)return false;
     throw std::runtime_error("worker readiness wait failed");
+}
+void WorkerProcess::authorize() const {
+    need(process && ready && permission && WaitForSingleObject(ready,0)==WAIT_OBJECT_0 &&
+         WaitForSingleObject(process,0)==WAIT_TIMEOUT,"worker not ready for authorization");
+    need(SetEvent(permission)!=FALSE,"cannot authorize offline update");
 }
 WorkerProcess launch_update_worker(const std::filesystem::path& trusted_worker,
                                    std::span<const std::uint8_t> payload) {
@@ -121,7 +131,7 @@ WorkerProcess launch_update_worker(const std::filesystem::path& trusted_worker,
             static_cast<std::uint64_t>(payload.size())>>(8*i));
         std::memcpy(p+header_size,payload.data(),payload.size());
     }
-    Handle request,parent,event;
+    Handle request,parent,event,permission_read;
     inherit_only(writable.value,SECTION_MAP_READ,&request.value);
     // There is no writable mapping handle left when the child is launched.
     CloseHandle(writable.release());
@@ -129,7 +139,10 @@ WorkerProcess launch_update_worker(const std::filesystem::path& trusted_worker,
     Handle acknowledgement(CreateEventW(nullptr,TRUE,FALSE,nullptr));
     need(acknowledgement.value!=nullptr,"cannot create worker acknowledgement");
     inherit_only(acknowledgement.value,EVENT_MODIFY_STATE,&event.value);
-    std::array<HANDLE,3> inherited={request.value,parent.value,event.value};
+    Handle permission(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+    need(permission.value!=nullptr,"cannot create worker authorization");
+    inherit_only(permission.value,SYNCHRONIZE,&permission_read.value);
+    std::array<HANDLE,4> inherited={request.value,parent.value,event.value,permission_read.value};
     AttributeList attrs;
     need(UpdateProcThreadAttribute(attrs.value,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
          inherited.data(),sizeof(inherited),nullptr,nullptr)!=FALSE,
@@ -139,8 +152,11 @@ WorkerProcess launch_update_worker(const std::filesystem::path& trusted_worker,
     need(n>0 && n<sys.size(),"cannot locate system rundll32");
     const auto runner=std::filesystem::path(sys.data())/L"rundll32.exe";
     auto cmd=L"\""+runner.wstring()+L"\" \""+path+
-        L"\",IsoWcxOfflineUpdateWorkerW "+number(request.value)+L" "+
-        number(parent.value)+L" "+number(event.value)+L" "+std::to_wstring(length);
+        // Specify the base name, letting rundll32 resolve its W export
+        // and marshal the argument fragment as UTF-16.
+        L"\",IsoWcxOfflineUpdateWorker "+number(request.value)+L" "+
+        number(parent.value)+L" "+number(event.value)+L" "+
+        number(permission_read.value)+L" "+std::to_wstring(length);
     need(cmd.size()<32767,"worker command exceeds Windows limit");
     STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.lpAttributeList=attrs.value;
     PROCESS_INFORMATION pi{};
@@ -152,12 +168,16 @@ WorkerProcess launch_update_worker(const std::filesystem::path& trusted_worker,
     CloseHandle(pi.hThread);
     WorkerProcess result;
     result.process=pi.hProcess;result.ready=acknowledgement.release();
+    result.permission=permission.release();
     return result;
 }
-WorkerRequest::~WorkerRequest(){if(parent)CloseHandle(parent);if(ready)CloseHandle(ready);}
+WorkerRequest::~WorkerRequest(){
+    if(parent)CloseHandle(parent);if(ready)CloseHandle(ready);
+    if(permission)CloseHandle(permission);
+}
 WorkerRequest::WorkerRequest(WorkerRequest&& other) noexcept:
     payload(std::move(other.payload)),parent(std::exchange(other.parent,nullptr)),
-    ready(std::exchange(other.ready,nullptr)){}
+    ready(std::exchange(other.ready,nullptr)),permission(std::exchange(other.permission,nullptr)){}
 DWORD WorkerRequest::parent_pid() const {
     const auto pid=GetProcessId(parent);
     need(pid && pid!=GetCurrentProcessId(),"invalid original worker process handle");
@@ -165,6 +185,15 @@ DWORD WorkerRequest::parent_pid() const {
 }
 void WorkerRequest::acknowledge() const {
     need(ready && SetEvent(ready)!=FALSE,"cannot acknowledge worker request");
+}
+bool WorkerRequest::wait_authorized(DWORD timeout) const {
+    (void)parent_pid();
+    need(permission!=nullptr,"missing authorization handle");
+    const HANDLE handles[]={permission,parent};
+    const auto r=WaitForMultipleObjects(2,handles,FALSE,timeout);
+    if(r==WAIT_OBJECT_0)return true;
+    if(r==WAIT_OBJECT_0+1 || r==WAIT_TIMEOUT)return false;
+    throw std::runtime_error("worker authorization wait failed");
 }
 bool WorkerRequest::wait_parent_exit(DWORD timeout) const {
     (void)parent_pid();return wait_object(parent,timeout);
@@ -175,7 +204,8 @@ WorkerRequest receive_update_worker(std::wstring_view input) {
     WorkerRequest result;
     result.parent=reinterpret_cast<HANDLE>(a[1]);
     result.ready=reinterpret_cast<HANDLE>(a[2]);
-    for(auto h:{request.value,result.parent,result.ready}) {
+    result.permission=reinterpret_cast<HANDLE>(a[3]);
+    for(auto h:{request.value,result.parent,result.ready,result.permission}) {
         DWORD flags=0;
         need(GetHandleInformation(h,&flags)!=FALSE && (flags&HANDLE_FLAG_INHERIT),
              "worker expected inherited handles");
@@ -184,11 +214,16 @@ WorkerRequest receive_update_worker(std::wstring_view input) {
     }
     (void)result.parent_pid();
     need(!result.wait_parent_exit(0),"original worker process already exited");
+    // A child must not be able to grant itself permission. The inherited
+    // handle has SYNCHRONIZE only and the event starts nonsignaled.
+    need(WaitForSingleObject(result.permission,0)==WAIT_TIMEOUT,
+         "worker authorization event already signaled or invalid");
+    need(!SetEvent(result.permission),"worker received writable authorization");
     {
         View forbidden(MapViewOfFile(request.value,FILE_MAP_WRITE,0,0,0));
         need(!forbidden.ptr,"worker received writable request mapping");
     }
-    const auto length=static_cast<std::size_t>(a[3]);
+    const auto length=static_cast<std::size_t>(a[4]);
     View view(MapViewOfFile(request.value,FILE_MAP_READ,0,0,length));
     need(view.ptr!=nullptr,"cannot read inherited request");
     auto* p=static_cast<const std::uint8_t*>(view.ptr);
