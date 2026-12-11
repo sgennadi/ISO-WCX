@@ -1140,8 +1140,8 @@ INT_PTR CALLBACK dialog_proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
         add_control(dlg,L"BUTTON",tr(state->russian,L"Check now",
              L"Проверить сейчас"),BS_PUSHBUTTON|WS_TABSTOP,
              id_check,12,148,105,25);
-        add_control(dlg,L"BUTTON",tr(state->russian,L"Download update",
-             L"Скачать обновление"),BS_PUSHBUTTON|WS_TABSTOP,
+        add_control(dlg,L"BUTTON",tr(state->russian,L"Install update",
+             L"Установить обновление"),BS_PUSHBUTTON|WS_TABSTOP,
              id_install,125,148,117,25);
         add_control(dlg,L"BUTTON",tr(state->russian,L"Close",L"Закрыть"),
              BS_DEFPUSHBUTTON|WS_TABSTOP,IDCANCEL,252,148,100,25);
@@ -1443,7 +1443,26 @@ void configure_updates(HWND parent,HINSTANCE instance) {
         reinterpret_cast<const DLGTEMPLATE*>(raw.data()),
         parent,dialog_proc,reinterpret_cast<LPARAM>(&state));
     if(state.pending_worker) {
-        try {state.pending_worker->authorize();}
+        try {
+            state.pending_worker->authorize();
+            // Settings can be entered from TC's modal Pack Files dialog.
+            // Installation authorization includes abandoning that unstarted
+            // packing request. Close ONLY the recognized same-process
+            // TDLGZIP owner, never an arbitrary window or a progress dialog.
+            // Post, rather than send, so ConfigurePacker can unwind first.
+            for(HWND w=parent;w;w=GetParent(w)) {
+                DWORD pid=0;
+                GetWindowThreadProcessId(w,&pid);
+                if(pid!=GetCurrentProcessId())break;
+                wchar_t cls[64]{};
+                if(GetClassNameW(w,cls,64)>0 &&
+                   CompareStringOrdinal(cls,-1,L"TDLGZIP",-1,TRUE)==CSTR_EQUAL &&
+                   IsWindowEnabled(w)) {
+                    PostMessageW(w,WM_CLOSE,0,0);
+                    break;
+                }
+            }
+        }
         catch(const std::exception& e){
             const auto message=widen(e.what());
             MessageBoxW(parent,message.c_str(),L"ISO-WCX Update",MB_OK|MB_ICONWARNING);

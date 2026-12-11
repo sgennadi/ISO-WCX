@@ -215,6 +215,23 @@ void write_new(const fs::path& p,std::span<const std::uint8_t> bytes){
     }
     if(!FlushFileBuffers(h.h))fail("cannot flush worker record");
 }
+std::string read_preflight_result(const fs::path& stage,const Identity& id) {
+    const auto p=stage/L"result.txt";
+    if(!fs::exists(p))return {};
+    FilePin pin(p,id);
+    Handle h(CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(h.h==INVALID_HANDLE_VALUE)return {};
+    LARGE_INTEGER n{};
+    if(!GetFileSizeEx(h.h,&n) || n.QuadPart<=0 || n.QuadPart>4096)return {};
+    std::string detail(static_cast<std::size_t>(n.QuadPart),'\0');
+    DWORD got=0;
+    if(!ReadFile(h.h,detail.data(),static_cast<DWORD>(detail.size()),&got,nullptr) ||
+       got!=detail.size() ||
+       !std::all_of(detail.begin(),detail.end(),[](unsigned char c){return c>=32&&c<=126;}))
+        return {};
+    return detail;
+}
 const std::vector<std::uint8_t>& previous_module(const VerifiedPackagePair& pair){
     for(const auto& m:pair.previous)
         if(m.name==(sizeof(void*)==8?"ISO-WCX.wcx64":"ISO-WCX.wcx"))return m.bytes;
@@ -316,6 +333,10 @@ WorkerProcess start_live_update(HINSTANCE module,const WorkerUpgradeFrame& frame
     const auto host=module_path(nullptr),source=module_path(module);
     need(same(host.filename().wstring(),tc_name)&&same(source.filename().wstring(),module_name),
          "unsupported original TC/WCX module");
+    // Do not start an upgrade that would close the original TC and
+    // leave it offline merely because another unrelated instance is open.
+    need(!total_commander_running(GetCurrentProcessId()),
+         "close other Total Commander instances before installing the update");
     Identity id;
     Pins host_dirs(host.parent_path(),id,true),install_dirs(source.parent_path(),id,true),
         parent_dirs(source.parent_path().parent_path(),id,true);
@@ -336,7 +357,10 @@ WorkerProcess start_live_update(HINSTANCE module,const WorkerUpgradeFrame& frame
     auto worker=launch_update_worker(copy,encode_worker_upgrade(frame));
     if(!worker.wait_ready(60000)){
         DWORD status=0;GetExitCodeProcess(worker.process,&status);
-        throw std::runtime_error("offline worker preflight failed (status "+std::to_string(status)+")");
+        std::string detail;
+        try{detail=read_preflight_result(stage,id);}catch(...){}
+        throw std::runtime_error("offline worker preflight failed (status "+std::to_string(status)+")"+
+                                 (detail.empty()?std::string{}:": "+detail));
     }
     return worker;
 }
@@ -350,6 +374,11 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
         Identity id;
         Pins staged(stage,id,true);
         FilePin self_pin(self,id);
+        // This stage is protected and can retain a preflight failure
+        // diagnostic even if later validation of the original host fails.
+        trusted=true;
+        need(!total_commander_running(request.parent_pid()),
+             "another Total Commander instance is running");
         const auto source=parent_module(request.parent_pid());
         need(fs::equivalent(source.parent_path().parent_path(),stage.parent_path())&&
              !fs::equivalent(source.parent_path(),stage),"worker not adjacent to active WCX");
@@ -366,7 +395,6 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
         need(read_offline_member(stage,module_name)==MemberBytes(old)&&
              read_offline_member(source.parent_path(),module_name)==MemberBytes(old),
              "worker/installed WCX identity mismatch");
-        trusted=true;
         WorkerRunResult result;
         try {
             result=execute_worker_upgrade(request,{
