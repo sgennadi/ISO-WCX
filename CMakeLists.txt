@@ -517,6 +517,11 @@ if(BUILD_TESTING)
     target_include_directories(update_journal_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME native_offline_update_ntfs_journal COMMAND update_journal_windows_tests)
     set_tests_properties(native_offline_update_ntfs_journal PROPERTIES TIMEOUT 240)
+    add_executable(update_prepared_windows_tests tests/update_prepared_windows.cpp
+      src/update_prepared_windows.cpp src/update_package.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_prepared_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(update_prepared_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET})
   endif()
 endif()
 

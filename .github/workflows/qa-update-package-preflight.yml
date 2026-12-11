@@ -3,6 +3,9 @@ on:
   push:
     branches: [work/update-package-preflight]
     paths:
+      - 'src/update_prepared_windows.cpp'
+      - 'include/iso_wcx/update_prepared_windows.hpp'
+      - 'tests/update_prepared_windows.cpp'
       - 'src/update_package.cpp'
       - 'src/update_transaction.cpp'
       - 'src/update_member_windows.cpp'
@@ -51,7 +54,7 @@ jobs:
   windows:
     name: Real NTFS offline update fixture (${{ matrix.arch }})
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +66,7 @@ jobs:
       - name: Build isolated Windows file primitive
         run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
       - name: Compile test fixture only
-        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests --parallel 2
+        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests --parallel 2
       - name: Exercise real file operations without touching installed TC
         shell: pwsh
         run: |
@@ -71,4 +74,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'NTFS member fixture failed' }
           ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_journal$'
           if ($LASTEXITCODE -ne 0) { throw 'NTFS journal crash recovery failed' }
-
+      - name: Verify complete real-package offline upgrade and restart recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'ISO-WCX-v0.21.4.zip'
+          $next = Join-Path $env:RUNNER_TEMP 'ISO-WCX-v0.21.5.zip'
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.4/ISO-WCX-v0.21.4.zip' -OutFile $old -TimeoutSec 120
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.5/ISO-WCX-v0.21.5.zip' -OutFile $next -TimeoutSec 120
+          if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40') { throw 'Previous ZIP SHA256 mismatch' }
+          if ((Get-FileHash $next -Algorithm SHA256).Hash.ToLowerInvariant() -ne '14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e') { throw 'Candidate ZIP SHA256 mismatch' }
+          & build/Release/update_prepared_windows_tests.exe $old $next
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-package transaction failed' }

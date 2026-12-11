@@ -1,0 +1,146 @@
+// Disposable CI-only transaction using the exact released package bytes.
+#include "iso_wcx/update_prepared_windows.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <string>
+namespace fs=std::filesystem;
+using namespace iso_wcx::update;
+namespace {
+constexpr std::wstring_view prefix=L"iso-wcx-real-upgrade-qa-";
+constexpr bool x64=sizeof(void*)==8;
+void need(bool yes,const char* why){if(!yes)throw std::runtime_error(why);}
+std::vector<std::uint8_t> read(const fs::path& p) {
+    std::ifstream in(p,std::ios::binary);
+    need(bool(in),"cannot read fixture");
+    return {std::istreambuf_iterator<char>(in),{}};
+}
+VerifiedUpgradePlan plan(const fs::path& a,const fs::path& b) {
+    // The workflow independently pins both immutable ZIP SHA-256 digests.
+    auto old=decode_stable_package(read(a),"v0.21.4");
+    auto next=decode_stable_package(read(b),"v0.21.5");
+    std::set<std::string> installed;
+    for(const auto& m:old) {
+        if(m.name==(x64?"ISO-WCX.wcx":"ISO-WCX.wcx64") ||
+           m.name==(x64?"ISO-WCX-libwim-x86.dll":"ISO-WCX-libwim-x64.dll"))continue;
+        installed.insert(m.name);
+    }
+    return make_verified_upgrade_plan(old,next,installed,x64);
+}
+fs::path temp(){auto p=fs::absolute(fs::temp_directory_path()).lexically_normal();
+    return p.filename().empty()?p.parent_path():p;}
+void check_root(const fs::path& root) {
+    need(root.is_absolute() && root==root.lexically_normal() &&
+         root.parent_path()==temp() && root.filename().wstring().starts_with(prefix),
+         "refusing nonfixture root");
+}
+void verify(const fs::path& root,const VerifiedUpgradePlan& p,bool updated){
+    for(const auto& m:p)
+        need(read_offline_member(root/L"installed",m.name)==
+            (updated?m.replacement:m.original),"installed exact-byte mismatch");
+    const std::string ini="foreign configuration";
+    need(read(root/L"installed"/L"wincmd.ini")==std::vector<std::uint8_t>(ini.begin(),ini.end()),
+         "INI changed");
+    const std::string foreign="foreign WCX";
+    need(read(root/L"installed"/L"foreign.wcx")==std::vector<std::uint8_t>(foreign.begin(),foreign.end()),
+         "foreign plugin changed");
+}
+void prepare(const fs::path& root,const VerifiedUpgradePlan& p){
+    check_root(root);
+    need(fs::create_directory(root) && fs::create_directory(root/L"installed") &&
+         fs::create_directory(root/L"recovery"),"fixture creation failed");
+    for(const auto& m:p)change_offline_member(root/L"installed",m.name,std::nullopt,m.original);
+    {std::ofstream f(root/L"installed"/L"wincmd.ini");f<<"foreign configuration";}
+    {std::ofstream f(root/L"installed"/L"foreign.wcx");f<<"foreign WCX";}
+    WindowsPreparedPackage b(root/L"installed",root/L"recovery",p,
+        WindowsPreparedPackage::Open::prepare);
+    need(b.phase()==UpdatePhase::prepared,"prepared phase missing");
+    verify(root,p,false);
+}
+void spawn(const fs::path& root,const fs::path& a,const fs::path& b){
+    wchar_t exe[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,exe,32768);
+    need(n>0 && n<32768,"fixture path missing");
+    auto quote=[](const fs::path& p){return L"\""+p.wstring()+L"\"";};
+    auto cmd=quote(exe)+L" --interrupt "+quote(root)+L" "+quote(a)+L" "+quote(b);
+    STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+    need(CreateProcessW(exe,cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi)!=0,
+         "cannot launch crash fixture");
+    CloseHandle(pi.hThread);
+    const auto wait=WaitForSingleObject(pi.hProcess,60000);
+    if(wait!=WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess,98);
+        WaitForSingleObject(pi.hProcess,5000);
+        CloseHandle(pi.hProcess);
+        throw std::runtime_error("crash fixture timed out");
+    }
+    DWORD code=0;const bool ok=GetExitCodeProcess(pi.hProcess,&code)!=0;CloseHandle(pi.hProcess);
+    need(ok && code==77,"child did not reach interruption");
+}
+}
+int wmain(int argc,wchar_t** argv){
+    try{
+        if(argc==5 && std::wstring_view(argv[1])==L"--interrupt") {
+            fs::path root(argv[2]);check_root(root);
+            auto p=plan(argv[3],argv[4]);
+            WindowsPreparedPackage b(root/L"installed",root/L"recovery",p,
+                WindowsPreparedPackage::Open::recover);
+            need(b.phase()==UpdatePhase::prepared,"child phase mismatch");
+            b.persist(UpdatePhase::applying);
+            unsigned changed=0;
+            for(std::size_t i=0;i<b.member_count();++i)
+                if(b.observe(i)==MemberState::original) {
+                    b.replace(i);
+                    if(++changed==2)ExitProcess(77);
+                }
+            return 2;
+        }
+        need(argc==3,"usage: upgrade fixture OLD_ZIP NEW_ZIP");
+        const auto a=fs::absolute(argv[1]),b=fs::absolute(argv[2]);
+        auto p=plan(a,b);
+        for(unsigned scenario=0;scenario<3;++scenario) {
+            const auto root=temp()/(std::wstring(prefix)+std::to_wstring(GetCurrentProcessId())+
+                L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(scenario));
+            prepare(root,p);
+            if(scenario!=0)spawn(root,a,b);
+            if(scenario==2) {
+                // Corrupt a retained backup after the child changed actual
+                // files. Recovery must refuse before touching the install.
+                auto it=p.begin();
+                while(it!=p.end() && !it->original)++it;
+                need(it!=p.end(),"missing backup fixture");
+                const auto saved=read_offline_member(root/L"installed",it->name);
+                {std::ofstream out(root/L"recovery"/L"old"/it->name,std::ios::binary|std::ios::trunc);
+                 out<<"tampered";}
+                bool refused=false;
+                try{WindowsPreparedPackage recovery(root/L"installed",root/L"recovery",p,
+                    WindowsPreparedPackage::Open::recover);}
+                catch(const std::runtime_error&){refused=true;}
+                need(refused && read_offline_member(root/L"installed",it->name)==saved,
+                     "tampered backup was accepted or changed installed bytes");
+                // Restore fixture backup solely for a second valid recovery.
+                const MemberBytes corrupt=std::vector<std::uint8_t>{'t','a','m','p','e','r','e','d'};
+                change_offline_member(root/L"recovery"/L"old",it->name,corrupt,it->original);
+            }
+            {
+                WindowsPreparedPackage txn(root/L"installed",root/L"recovery",p,
+                    WindowsPreparedPackage::Open::recover);
+                const auto result=scenario==0?apply_offline_update(txn):recover_offline_update(txn);
+                need(result.outcome==(scenario==0?UpdateOutcome::committed:UpdateOutcome::rolled_back),
+                     result.detail.c_str());
+                verify(root,p,scenario==0);
+                need(recover_offline_update(txn).outcome==result.outcome,"recovery is not idempotent");
+            }
+            fs::remove_all(root);
+        }
+        std::cout<<"PASS: exact v0.21.4 to v0.21.5 installed-member upgrade, separate process rollback, "
+                   "tampered backup refusal, unchanged INI and foreign WCX\n";
+        return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
