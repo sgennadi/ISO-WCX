@@ -5,6 +5,9 @@ on:
     paths:
       - 'include/iso_wcx/update_tc_process_guard.hpp'
       - 'qa/real_tc_inf_install.py'
+      - 'src/update_worker_transport.cpp'
+      - 'include/iso_wcx/update_worker_transport.hpp'
+      - 'tests/update_worker_transport*'
       - 'src/update_worker_package.cpp'
       - 'include/iso_wcx/update_worker_package.hpp'
       - 'tests/update_worker_package_windows.cpp'
@@ -71,7 +74,7 @@ jobs:
       - name: Build isolated Windows file primitive
         run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
       - name: Compile test fixture only
-        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests update_worker_package_windows_tests --parallel 2
+        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests update_worker_package_windows_tests update_worker_transport_fixture update_worker_transport_windows_tests --parallel 2
       - name: Exercise real file operations without touching installed TC
         shell: pwsh
         run: |
@@ -79,6 +82,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'NTFS member fixture failed' }
           ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_journal$'
           if ($LASTEXITCODE -ne 0) { throw 'NTFS journal crash recovery failed' }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_worker_rundll32_transport$'
+          if ($LASTEXITCODE -ne 0) { throw 'Native rundll32 worker handoff failed' }
       - name: Verify complete real-package offline upgrade and restart recovery
         shell: pwsh
         run: |

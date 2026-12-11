@@ -527,6 +527,18 @@ if(BUILD_TESTING)
       src/update_worker_package.cpp src/update_package.cpp)
     target_include_directories(update_worker_package_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(update_worker_package_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
+    add_library(update_worker_transport_fixture MODULE tests/update_worker_transport_dll.cpp
+      src/update_worker_transport.cpp)
+    target_include_directories(update_worker_transport_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND MSVC)
+      target_sources(update_worker_transport_fixture PRIVATE tests/update_worker_transport_x86.def)
+    endif()
+    add_executable(update_worker_transport_windows_tests tests/update_worker_transport_windows.cpp
+      src/update_worker_transport.cpp)
+    target_include_directories(update_worker_transport_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_worker_rundll32_transport
+      COMMAND update_worker_transport_windows_tests "$<TARGET_FILE:update_worker_transport_fixture>")
+    set_tests_properties(native_offline_worker_rundll32_transport PROPERTIES TIMEOUT 90)
   endif()
 endif()
 
