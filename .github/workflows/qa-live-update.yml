@@ -10,6 +10,8 @@ on:
       - 'src/wcx.cpp'
       - 'src/wcx_x86.def'
       - 'CMakeLists.txt'
+      - 'qa/build_live_update_fixture.py'
+      - 'qa/real_tc_live_update.py'
       - '.github/workflows/qa-live-update.yml'
 permissions:
   contents: read
@@ -44,3 +46,122 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'WCX export missing' }
           ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(native_offline_worker_rundll32_transport|native_updater_release_metadata_validation|native_tc_update_zip_selection)$'
           if ($LASTEXITCODE -ne 0) { throw 'Handoff regressions failed' }
+  real-ui:
+    name: Actual Update button and restart (${{ matrix.arch }})
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Win32
+            binary: ISO-WCX.wcx
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            binary: ISO-WCX.wcx64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare protected disposable TC workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($id)
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Elevated disposable runner required' }
+          $root = Join-Path $env:ProgramFiles "ISO-WCX-Live-QA-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path $root) { throw 'Workspace already exists' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          # Only this unique test tree; never alter Program Files or its ACL.
+          & icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot secure disposable root' }
+          & icacls.exe $root /setintegritylevel '(OI)(CI)H'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot label disposable root' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI dependencies unavailable' }
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Generate two unpublished active-architecture WCX fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = Join-Path $env:RUNNER_TEMP 'live-update-build'
+          $template = Join-Path $env:RUNNER_TEMP 'ISO-WCX-v0.21.5.zip'
+          $releases = Join-Path $env:RUNNER_TEMP 'live-update-releases'
+          python -m py_compile qa/build_live_update_fixture.py qa/real_tc_live_update.py
+          if ($LASTEXITCODE -ne 0) { throw 'QA script syntax error' }
+          python qa/build_live_update_fixture.py prepare $cache
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture source preparation failed' }
+          cmake -S . -B build-ui -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture configure failed' }
+          cmake --build build-ui --config Release --target ISO-WCX --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Old fixture build failed' }
+          Copy-Item "build-ui/Release/${{ matrix.binary }}" (Join-Path $cache 'old.wcx')
+          python qa/build_live_update_fixture.py next $cache
+          if ($LASTEXITCODE -ne 0) { throw 'New fixture preparation failed' }
+          cmake -S . -B build-ui -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw 'New fixture configure failed' }
+          cmake --build build-ui --config Release --target ISO-WCX --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'New fixture build failed' }
+          Copy-Item "build-ui/Release/${{ matrix.binary }}" (Join-Path $cache 'new.wcx')
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.5/ISO-WCX-v0.21.5.zip' -OutFile $template -TimeoutSec 120
+          python qa/build_live_update_fixture.py packages $cache --template $template --target $releases --binary-name '${{ matrix.binary }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture packaging failed' }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'QA source changes were not restored' }
+      - name: Click actual Install update and require automatic restart
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKCU:\Software\ISO-WCX\Updates'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name AutoCheck -Value 0 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $key -Name UpdateChannel -Value 0 -PropertyType DWord -Force | Out-Null
+          python -u qa/real_tc_live_update.py $env:TC_QA_EXE $env:TC_QA_ROOT (Join-Path $env:RUNNER_TEMP 'live-update-releases') (Join-Path $env:RUNNER_TEMP 'live-update-evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'Actual Update button acceptance failed' }
+      - name: Retain screenshots only (never fixture executables or ZIPs)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-update-ui-${{ matrix.arch }}-evidence
+          path: ${{ runner.temp }}/live-update-evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 14
