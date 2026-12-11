@@ -96,6 +96,10 @@ WindowsPreparedPackage::WindowsPreparedPackage(const fs::path& install,
          "invalid install or recovery directory");
     need(!contains_path(install_,workspace_) && !contains_path(workspace_,install_),
          "install and recovery directories overlap");
+    // Hold across all backup staging, phase transitions, writes and
+    // recovery. A second transaction with a different workspace must
+    // still refuse while this installation is locked.
+    install_lock_=std::make_unique<WindowsInstallationLock>(install_);
     // Reuse validated NTFS path/ancestor checks, including for empty workspaces.
     (void)read_offline_member(workspace_,L"ISO-WCX.wcx");
     if(mode==Open::prepare) {

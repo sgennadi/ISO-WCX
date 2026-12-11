@@ -344,11 +344,22 @@ def offline_upgrade(ini_bytes):
             for name in before:
                 if name != foreign.name:
                     assert (installed / name).read_bytes() == z.read(name), name
-        assert {p.name for p in installed.iterdir() if p.is_file()} == set(before)
+        lock_name = ".iso-wcx-update.lock"
+        assert (installed / lock_name).read_bytes() == b""
+        assert {p.name for p in installed.iterdir() if p.is_file()} == set(before) | {lock_name}
         # Relaunch the original executable with the SAME saved INI and
         # target. Startup rejects any unexpected modal, including Associate.
         os.environ["TC_QA_VERSION"] = "0.21.5"
         instance.env["TC_QA_VERSION"] = "0.21.5"
+        # Archive the old process journal, not its diagnostics. The same
+        # persisted INI is reused, while the new process must produce a
+        # fresh successful open completion with exactly v0.21.5.
+        assert instance.log.is_file()
+        old_log = instance.log.with_name("operations-before-upgrade.jsonl")
+        assert not old_log.exists()
+        instance.log.rename(old_log)
+        assert not instance.log.exists()
+        assert h.verified_open(h.read_completed_records(old_log), "iso", "0.21.4")
         instance.main = None
         instance.proc = subprocess.Popen(
             [str(exe), "/N", f"/I={instance.ini}", f"/F={instance.root / 'wcx_ftp.ini'}",

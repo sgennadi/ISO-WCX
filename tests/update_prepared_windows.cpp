@@ -64,12 +64,13 @@ void prepare(const fs::path& root,const VerifiedUpgradePlan& p){
     need(b.phase()==UpdatePhase::prepared,"prepared phase missing");
     verify(root,p,false);
 }
-void spawn(const fs::path& root,const fs::path& a,const fs::path& b){
+void spawn(const fs::path& root,const fs::path& a,const fs::path& b,
+           std::wstring_view mode=L"--interrupt"){
     wchar_t exe[32768]{};
     const auto n=GetModuleFileNameW(nullptr,exe,32768);
     need(n>0 && n<32768,"fixture path missing");
     auto quote=[](const fs::path& p){return L"\""+p.wstring()+L"\"";};
-    auto cmd=quote(exe)+L" --interrupt "+quote(root)+L" "+quote(a)+L" "+quote(b);
+    auto cmd=quote(exe)+L" "+std::wstring(mode)+L" "+quote(root)+L" "+quote(a)+L" "+quote(b);
     STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
     need(CreateProcessW(exe,cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi)!=0,
          "cannot launch crash fixture");
@@ -134,8 +135,8 @@ int install_real_fixture(const fs::path& a,const fs::path& b) {
     auto p=make_verified_upgrade_plan(old,next,installed,x64);
     require_tc_stopped();
     need(fs::create_directory(workspace),"recovery workspace already exists");
-    // A unique workspace is sufficient in this disposable, single-runner
-    // test; the production worker must also implement an install-wide lock.
+    // The backend additionally owns the exclusive install-wide lock.
+    // This fixture never modifies registration or starts the updater UI.
     WindowsPreparedPackage txn(install,workspace,p,WindowsPreparedPackage::Open::prepare);
     GuardedPackage guarded(txn);
     const auto result=apply_offline_update(guarded);
@@ -150,6 +151,12 @@ int wmain(int argc,wchar_t** argv){
     try{
         if(argc==4 && std::wstring_view(argv[1])==L"--install-real")
             return install_real_fixture(argv[2],argv[3]);
+        if(argc==5 && std::wstring_view(argv[1])==L"--lock-probe") {
+            fs::path root(argv[2]);check_root(root);
+            try {WindowsInstallationLock competing(root/L"installed");}
+            catch(const std::runtime_error&){return 77;}
+            return 2;
+        }
         if(argc==5 && std::wstring_view(argv[1])==L"--interrupt") {
             fs::path root(argv[2]);check_root(root);
             auto p=plan(argv[3],argv[4]);
@@ -172,6 +179,33 @@ int wmain(int argc,wchar_t** argv){
             const auto root=temp()/(std::wstring(prefix)+std::to_wstring(GetCurrentProcessId())+
                 L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(scenario));
             prepare(root,p);
+            if(scenario==0) {
+                // Competing workers must refuse even with distinct
+                // recovery workspaces. A persistent empty lock file
+                // must remain reusable after its owner exits.
+                {
+                    WindowsInstallationLock held(root/L"installed");
+                    spawn(root,a,b,L"--lock-probe");
+                    bool refused=false;
+                    try {WindowsInstallationLock other(root/L"installed");}
+                    catch(const std::runtime_error&){refused=true;}
+                    need(refused,"same-process competing lock accepted");
+                }
+                {WindowsInstallationLock reopened(root/L"installed");}
+                const auto lock=root/L"installed"/L".iso-wcx-update.lock";
+                need(fs::file_size(lock)==0,"lock file must remain empty");
+                // Never follow or mutate a preexisting linked lock file.
+                const auto alias=root/L"lock-alias";
+                need(CreateHardLinkW(alias.c_str(),lock.c_str(),nullptr)!=0,
+                     "cannot create lock hardlink fixture");
+                bool refused=false;
+                try {WindowsInstallationLock bad(root/L"installed");}
+                catch(const std::runtime_error&){refused=true;}
+                need(refused,"hardlinked installation lock accepted");
+                fs::remove(alias);
+                {WindowsInstallationLock reopened(root/L"installed");}
+                std::cout<<"PASS: install-wide cross-process lock, reopen and hardlink refusal\\n";
+            }
             if(scenario!=0)spawn(root,a,b);
             if(scenario==2) {
                 // Corrupt a retained backup after the child changed actual

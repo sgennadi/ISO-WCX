@@ -24,8 +24,9 @@ VerifiedUpgradePlan make_verified_upgrade_plan(
 // Composes the native member and phase primitives into a complete
 // package transaction. The caller must supply an independently verified,
 // immutable plan (including the original presence set) on every reopen,
-// hold an installation-wide lock, ensure all TC hosts are closed, and
-// own the trusted local NTFS install and recovery directories/ancestors.
+// ensure all TC hosts are closed and own the trusted local NTFS install
+// and recovery directories/ancestors. This backend holds an exclusive
+// installation-wide lock as well as the separate journal lock.
 // Workspace must be newly created and empty for prepare. No automatic
 // process shutdown/restart, trust decisions or INI changes are made here.
 // Recovery data is deliberately retained. Do not expose this backend to
@@ -33,6 +34,7 @@ VerifiedUpgradePlan make_verified_upgrade_plan(
 class WindowsPreparedPackage final : public OfflineUpdateBackend {
     std::filesystem::path install_,workspace_;
     VerifiedUpgradePlan plan_;
+    std::unique_ptr<WindowsInstallationLock> install_lock_;
     std::unique_ptr<WindowsUpdateJournal> journal_;
     void verify_stage(std::size_t i) const;
 public:

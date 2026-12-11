@@ -185,6 +185,41 @@ void change_offline_member(const fs::path& directory,std::wstring_view name,
         throw;
     }
 }
+struct WindowsInstallationLock::Impl {
+    std::vector<std::unique_ptr<Handle>> pins;
+    Handle lock;
+    explicit Impl(const fs::path& install) {
+        const auto root=checked_root(install);
+        std::vector<fs::path> chain;
+        for(auto p=root;;p=p.parent_path()) {
+            chain.push_back(p);
+            if(p==p.root_path())break;
+        }
+        // Open top-down, retaining every handle; deny rename/delete
+        // of pinned directories. Revalidate each opened object.
+        for(auto it=chain.rbegin();it!=chain.rend();++it) {
+            auto guard=std::make_unique<Handle>();
+            open_directory(*guard,*it);
+            pins.push_back(std::move(guard));
+        }
+        (void)checked_root(root);
+        lock.reset(CreateFileW((root/L".iso-wcx-update.lock").c_str(),
+            GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,
+            FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        if(!lock.valid())fail("cannot acquire exclusive installation lock");
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(lock.get(),&info))
+            fail("cannot inspect installation lock");
+        need(GetFileType(lock.get())==FILE_TYPE_DISK &&
+             !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+             info.nNumberOfLinks==1 && !info.nFileSizeHigh && !info.nFileSizeLow,
+             "unsafe installation lock file");
+    }
+};
+WindowsInstallationLock::WindowsInstallationLock(const fs::path& install):
+    impl_(std::make_unique<Impl>(install)){}
+WindowsInstallationLock::~WindowsInstallationLock()=default;
+
 struct WindowsUpdateJournal::Impl {
     fs::path root;
     Handle guard,lock;

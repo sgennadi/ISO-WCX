@@ -26,6 +26,22 @@ void change_offline_member(const std::filesystem::path& directory,
                            const MemberBytes& expected,
                            const MemberBytes& desired);
 
+// Exclusive installation-wide lock. Persist the empty lock file, but
+// hold a share-denied handle only while a worker is active. Never unlink a
+// lock file (unlink/recreate can split the lock across competing workers).
+// Pin the normalized local NTFS installation and its ancestor directories
+// against rename/deletion for this object's lifetime. This is coordination,
+// NOT a security boundary against arbitrary writers in a writable folder.
+class WindowsInstallationLock {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    explicit WindowsInstallationLock(const std::filesystem::path& install);
+    ~WindowsInstallationLock();
+    WindowsInstallationLock(const WindowsInstallationLock&)=delete;
+    WindowsInstallationLock& operator=(const WindowsInstallationLock&)=delete;
+};
+
 // Phase-only journal in a dedicated trusted, already-created NTFS workspace.
 // Caller must hold an installation-wide exclusive lock and retain separately
 // authenticated, durable old/new member records before creating the journal.
