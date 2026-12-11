@@ -579,9 +579,13 @@ WCX_EXPORT void __stdcall IsoWcxAssociationFixWorkerW(HWND, HINSTANCE module,
                                                       wchar_t* arguments, int) {
     iso_wcx::run_association_fix_worker(module, arguments?arguments:L"");
 }
-WCX_EXPORT void __stdcall IsoWcxOfflineUpdateWorkerW(HWND, HINSTANCE module,
+WCX_EXPORT void __stdcall IsoWcxOfflineUpdateWorkerW(HWND, HINSTANCE,
                                                         wchar_t* arguments,int) {
-    iso_wcx::update::run_live_update_worker(module,arguments?arguments:L"");
+    if(!iso_wcx::update::is_offline_worker_host())return;
+    // All local C++ objects in the worker are destroyed before returning
+    // this diagnostic status. Do not exit a TC process using this export.
+    const auto status=iso_wcx::update::run_live_update_worker(arguments?arguments:L"");
+    ExitProcess(status);
 }
 WCX_EXPORT int __stdcall GetPackerCaps() {
     iso_wcx::diagnostics::note_host_call(iso_wcx::diagnostics::HostCall::caps);

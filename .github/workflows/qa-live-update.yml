@@ -44,6 +44,20 @@ jobs:
           if (-not $env:WCX_BINARY) { throw 'WCX binary not built' }
           python -c "import os,struct; p=os.environ['WCX_BINARY']; b=open(p,'rb').read(); assert b'IsoWcxOfflineUpdateWorkerW\0' in b, 'missing worker export'; print('PASS: actual WCX contains native offline entrypoint',p)"
           if ($LASTEXITCODE -ne 0) { throw 'WCX export missing' }
+          # Exercise the actual exported entrypoint through system rundll32,
+          # including its non-.dll extension and a space in the directory.
+          # Not a valid staging directory: must reject before reading any
+          # request or making changes to a real installation.
+          $smoke = Join-Path $env:RUNNER_TEMP 'actual WCX worker export'
+          New-Item -ItemType Directory -Path $smoke | Out-Null
+          $dll = Join-Path $smoke (Split-Path $env:WCX_BINARY -Leaf)
+          Copy-Item -LiteralPath $env:WCX_BINARY -Destination $dll
+          $runner = if ('${{ matrix.arch }}' -eq 'Win32') { Join-Path $env:windir 'SysWOW64\rundll32.exe' } else { Join-Path $env:windir 'System32\rundll32.exe' }
+          $arg = '"' + $dll + '",IsoWcxOfflineUpdateWorker invalid'
+          $proc = Start-Process -FilePath $runner -ArgumentList $arg -PassThru
+          if (-not $proc.WaitForExit(15000)) { throw 'Actual WCX export did not finish' }
+          if ($proc.ExitCode -ne 102) { throw "Actual WCX worker callback did not validate its own module (exit $($proc.ExitCode))" }
+          Write-Host 'PASS: real WCX rundll32 callback resolved its own module and rejected invalid staging path'
           ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(native_offline_worker_rundll32_transport|native_updater_release_metadata_validation|native_tc_update_zip_selection)$'
           if ($LASTEXITCODE -ne 0) { throw 'Handoff regressions failed' }
   real-ui:

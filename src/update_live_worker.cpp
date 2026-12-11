@@ -359,34 +359,69 @@ WorkerProcess start_live_update(HINSTANCE module,const WorkerUpgradeFrame& frame
         DWORD status=0;GetExitCodeProcess(worker.process,&status);
         std::string detail;
         try{detail=read_preflight_result(stage,id);}catch(...){}
-        throw std::runtime_error("offline worker preflight failed (status "+std::to_string(status)+")"+
-                                 (detail.empty()?std::string{}:": "+detail));
+        const char* phase="loader or unknown callback failure";
+        switch(status){
+        case 101:phase="worker module identity";break;
+        case 102:phase="worker stage ACL or identity";break;
+        case 103:phase="inherited request validation";break;
+        case 104:phase="original WCX identity";break;
+        case 105:phase="original TC or INI";break;
+        case 106:phase="verified package pair";break;
+        case 107:phase="transaction preflight";break;
+        case STILL_ACTIVE:phase="worker readiness timed out";break;
+        default:break;
+        }
+        throw std::runtime_error("offline worker preflight failed (status "+std::to_string(status)+
+                                 ", "+phase+")"+(detail.empty()?std::string{}:": "+detail));
     }
     return worker;
 }
-void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcept{
+bool is_offline_worker_host() noexcept {
+    try {
+        // Refuse accidental invocation of this export inside Total Commander
+        // or a generic DLL test host. Never exit an arbitrary caller.
+        const auto host=module_path(nullptr);
+        if(!same(host.filename().wstring(),L"rundll32.exe"))return false;
+        std::array<wchar_t,32768> sys{};
+        const auto n=GetSystemDirectoryW(sys.data(),static_cast<UINT>(sys.size()));
+        return n && n<sys.size() &&
+            fs::equivalent(host,fs::path(sys.data())/L"rundll32.exe");
+    }catch(...){return false;}
+}
+DWORD run_live_update_worker(std::wstring_view arguments)noexcept{
     fs::path stage;bool trusted=false,authorized=false;
+    DWORD failure=101;
     try{
         need(ISO_WCX_RC_NUMBER==0,"offline worker requires Stable");
-        auto request=receive_update_worker(arguments);
-        const auto self=module_path(module);stage=self.parent_path();
+        HMODULE self_module=nullptr;
+        need(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+             reinterpret_cast<LPCWSTR>(&run_live_update_worker),&self_module)!=FALSE &&
+             self_module!=nullptr,"cannot resolve the loaded worker DLL");
+        const auto self=module_path(self_module);stage=self.parent_path();
+        failure=102;
         need(is_stage(stage)&&same(self.filename().wstring(),module_name),"invalid worker stage");
         Identity id;
         Pins staged(stage,id,true);
         FilePin self_pin(self,id);
-        // This stage is protected and can retain a preflight failure
-        // diagnostic even if later validation of the original host fails.
+        // The stage is now validated before accepting the inherited
+        // request, so even an invalid handle frame has a diagnostic.
         trusted=true;
+        failure=103;
+        auto request=receive_update_worker(arguments);
+        failure=104;
         need(!total_commander_running(request.parent_pid()),
              "another Total Commander instance is running");
         const auto source=parent_module(request.parent_pid());
         need(fs::equivalent(source.parent_path().parent_path(),stage.parent_path())&&
              !fs::equivalent(source.parent_path(),stage),"worker not adjacent to active WCX");
         Pins installed(source.parent_path(),id,true),parent_dirs(stage.parent_path(),id,true);
+        failure=105;
         const auto host=process_path(request.parent);
         need(same(host.filename().wstring(),tc_name),"unexpected original host");
         Pins host_dirs(host.parent_path(),id,true);FilePin host_pin(host,id);
         const auto command=restart_command(host);
+        failure=106;
         const auto frame=decode_worker_upgrade(request.payload);
         const auto verified=verify_worker_packages(frame.approval,stable_tag(),
             ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,frame.previous,frame.candidate);
@@ -395,6 +430,7 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
         need(read_offline_member(stage,module_name)==MemberBytes(old)&&
              read_offline_member(source.parent_path(),module_name)==MemberBytes(old),
              "worker/installed WCX identity mismatch");
+        failure=107;
         WorkerRunResult result;
         try {
             result=execute_worker_upgrade(request,{
@@ -409,17 +445,21 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
                !fs::exists(stage/L"recovery")) {
                 restart_original(host,command);
                 report(stage,std::string("Update refused before installed writes: ")+e.what(),true);
-                return;
+                return 108;
             }
             throw;
         }
         if(result.outcome==WorkerRunOutcome::committed ||
            result.outcome==WorkerRunOutcome::rolled_back){
+            failure=109;
             restart_original(host,command);
             report(stage,result.detail,result.outcome==WorkerRunOutcome::rolled_back);
-        }else report(stage,result.detail,authorized);
-    }catch(const std::exception& e){report(trusted?stage:fs::path{},e.what(),authorized);}
-    catch(...){report(trusted?stage:fs::path{},"unexpected offline worker error",authorized);}
+            return result.outcome==WorkerRunOutcome::committed?0:110;
+        }
+        report(stage,result.detail,authorized);
+        return result.outcome==WorkerRunOutcome::cancelled?111:112;
+    }catch(const std::exception& e){report(trusted?stage:fs::path{},e.what(),authorized);return failure;}
+    catch(...){report(trusted?stage:fs::path{},"unexpected offline worker error",authorized);return 113;}
 }
 }
 #endif

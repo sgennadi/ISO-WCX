@@ -235,6 +235,7 @@ def main():
             except Exception:
                 pass
         for stage in stages():
+            print("Worker stage files:", [p.name for p in stage.iterdir()], flush=True)
             result = stage / "result.txt"
             if result.is_file():
                 print("Worker diagnostic:", result.read_text(errors="replace"), flush=True)
