@@ -83,10 +83,18 @@ jobs:
           if (Test-Path $root) { throw 'Workspace already exists' }
           New-Item -ItemType Directory -Path $root | Out-Null
           # Only this unique test tree; never alter Program Files or its ACL.
-          & icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /setowner '*S-1-5-32-544'
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot secure disposable root' }
+          & icacls.exe $root /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot grant fixture ACL' }
+          & icacls.exe $root /inheritance:r
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot protect fixture ACL inheritance' }
+          & icacls.exe $root /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot set fixture owner' }
           & icacls.exe $root /setintegritylevel '(OI)(CI)H'
           if ($LASTEXITCODE -ne 0) { throw 'Cannot label disposable root' }
+          $acl = Get-Acl -LiteralPath $root
+          if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') { throw 'Disposable root ACL or owner mismatch' }
+          & icacls.exe $root
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect protected fixture ACL' }
           "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
           if ($LASTEXITCODE -ne 0) { throw 'GUI dependencies unavailable' }

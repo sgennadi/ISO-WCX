@@ -29,6 +29,10 @@ class RestartedProcess:
         result = win32process.GetExitCodeProcess(self.handle)
         return None if result == 259 else result
 
+    @property
+    def returncode(self):
+        return self.poll()
+
     def wait(self, timeout):
         result = win32event.WaitForSingleObject(self.handle, int(timeout*1000))
         if result != 0:
@@ -159,7 +163,10 @@ def main():
             if host.proc.poll() is not None:
                 assert host.proc.returncode == 0, host.proc.returncode
                 return True
-            for w in host.windows():
+            # The process can exit between poll() and window enumeration.
+            # Use a direct desktop snapshot, then let the next iteration
+            # verify the original process's actual exit code.
+            for w in h.DESK.windows(process=original_pid, visible_only=True):
                 if h.text_of(w) == "ISO-WCX Update" and w.is_enabled():
                     body = h.all_text(w)
                     if "Direct update unavailable" in body or "Stable update unavailable" in body:

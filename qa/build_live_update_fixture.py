@@ -101,6 +101,7 @@ def packages(cache, template, target, binary_name):
         files = dict(common)
         active = (cache / source).read_bytes()
         assert (MARKER in active) == (version == "0.21.6"), "wrong QA transport marker"
+        assert ("ISO_WCX_QA_RELEASES".encode("utf-16le") in active) == (version == "0.21.6")
         check_pe(active, binary_name)
         assert b"IsoWcxOfflineUpdateWorkerW\0" in active
         files[binary_name] = active
