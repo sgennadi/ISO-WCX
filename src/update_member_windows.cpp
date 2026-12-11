@@ -112,6 +112,25 @@ void readback(const fs::path& path,const MemberBytes& desired) {
     Handle file;
     need(read_member(file,path,false)==desired,"update readback mismatch");
 }
+// FileDispositionInfo may leave the name delete-pending until a compatible
+// pre-existing reader closes its handle. Never report success for an
+// inaccessible file: only ERROR_FILE_NOT_FOUND proves the name is absent.
+// This is a bounded read-only wait after a successful disposition, not a
+// retry of a destructive operation or an override of sharing/ACL checks.
+void verify_removed(const fs::path& path) {
+    constexpr unsigned attempts=41;
+    for(unsigned i=0;i<attempts;++i) {
+        Handle probe(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+            OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        if(probe.valid())throw std::runtime_error("removed update member is still present");
+        const DWORD code=GetLastError();
+        if(code==ERROR_FILE_NOT_FOUND)return;
+        if((code!=ERROR_ACCESS_DENIED && code!=ERROR_SHARING_VIOLATION &&
+            code!=ERROR_DELETE_PENDING) || i+1==attempts)
+            fail("cannot verify removal of newly installed member",code);
+        Sleep(50);
+    }
+}
 }
 
 MemberBytes read_offline_member(const fs::path& directory,std::wstring_view name) {
@@ -140,7 +159,7 @@ void change_offline_member(const fs::path& directory,std::wstring_view name,
         if(!SetFileInformationByHandle(current.get(),FileDispositionInfo,
                                        &remove,sizeof(remove)))fail("cannot remove newly installed member");
         current.reset();
-        readback(target,desired);
+        verify_removed(target);
         return;
     }
 

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace fs=std::filesystem;
 using namespace iso_wcx::update;
@@ -81,24 +82,48 @@ int main() {
         catch(const std::runtime_error&){refused=true;}
         CloseHandle(lock);
         require(refused,"locked member was not refused");
+        // Exercise Windows delete-pending with an actual compatible reader.
+        // The reader does not prevent disposition, but its handle can keep
+        // the name inaccessible until the final close.
+        change_offline_member(root,b.names[2],std::nullopt,b.replacements[2]);
+        {
+            const auto path=root/fs::path(b.names[2]);
+            HANDLE reader=CreateFileW(path.c_str(),GENERIC_READ,
+                FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+            require(reader!=INVALID_HANDLE_VALUE,"cannot open delete-sharing fixture");
+            std::jthread release([reader]{Sleep(200);CloseHandle(reader);});
+            change_offline_member(root,b.names[2],b.replacements[2],std::nullopt);
+        }
+        require(!read_offline_member(root,b.names[2]),"delete-pending member remained");
         b.inject=true;
-        require(apply_offline_update(b).outcome==UpdateOutcome::rolled_back,
-                "real filesystem rollback failed");
+        const auto rollback=apply_offline_update(b);
+        if(rollback.outcome!=UpdateOutcome::rolled_back)
+            throw std::runtime_error("real filesystem rollback failed: "+rollback.detail);
         for(std::size_t i=0;i<b.names.size();++i)
             require(b.observe(i)==MemberState::original,"physical original mismatch");
         require(recover_offline_update(b).outcome==UpdateOutcome::rolled_back,
                 "real filesystem repeated recovery failed");
         b.marker=UpdatePhase::prepared;
         b.inject=false;
-        require(apply_offline_update(b).outcome==UpdateOutcome::committed,
-                "real filesystem installation failed");
+        const auto commit=apply_offline_update(b);
+        if(commit.outcome!=UpdateOutcome::committed)
+            throw std::runtime_error("real filesystem installation failed: "+commit.detail);
         for(std::size_t i=0;i<b.names.size();++i)
             require(b.observe(i)==MemberState::replacement,"physical replacement mismatch");
         std::ifstream in(ini,std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(in)),{});
         require(text=="unchanged configuration","TC settings changed");
         in.close();
-        fs::remove_all(root);
+        // Fixture cleanup only; never retry or conceal transaction failures.
+        for(unsigned attempt=0;;++attempt) {
+            std::error_code ec;
+            fs::remove_all(root,ec);
+            if(!ec)break;
+            if(attempt==0)std::cerr<<"fixture cleanup: "<<ec.value()<<" "<<ec.message()<<'\n';
+            if(ec.value()!=ERROR_SHARING_VIOLATION || attempt==40)
+                throw fs::filesystem_error("fixture cleanup",root,ec);
+            Sleep(50);
+        }
         std::cout<<"PASS: real NTFS create, replace, delete-on-rollback, locked member, hardlink, "
                    "path allowlist and unchanged configuration\n";
         return 0;

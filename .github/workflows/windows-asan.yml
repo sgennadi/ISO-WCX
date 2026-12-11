@@ -73,9 +73,16 @@ jobs:
             if (-not $proc.HasExited) { $proc.Kill() }
             $proc.Dispose()
           }
+      - name: Diagnose native NTFS rollback and journal under ASan
+        shell: pwsh
+        env:
+          ASAN_OPTIONS: "halt_on_error=1:detect_leaks=0"
+        run: |
+          ctest --test-dir build-asan -C RelWithDebInfo -R "^native_offline_update_ntfs_(fixture|journal)$" --output-on-failure --timeout 240 --parallel 1
+          if ($LASTEXITCODE -ne 0) { throw "Native NTFS update ASan regression failed" }
       - name: Run remaining parser and WCX regression tests under ASan
         shell: pwsh
         env:
           ASAN_OPTIONS: "halt_on_error=1:detect_leaks=0"
         run: |
-          ctest --test-dir build-asan -C RelWithDebInfo -E "^wim_chunk_table_bounds_and_xpress_huff_read_only$" --output-on-failure --timeout 180 --parallel 1
+          ctest --test-dir build-asan -C RelWithDebInfo -E "^(wim_chunk_table_bounds_and_xpress_huff_read_only|native_offline_update_ntfs_(fixture|journal))$" --output-on-failure --timeout 180 --parallel 1

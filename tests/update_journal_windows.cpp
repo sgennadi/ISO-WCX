@@ -133,13 +133,16 @@ int wmain(int argc,wchar_t** argv) {
              L"after-committed",L"during-rollback",L"after-rolled-back"}) {
             const auto root=temp()/(std::wstring(prefix)+std::to_wstring(GetCurrentProcessId())+
                 L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(serial++));
+            std::wcout<<L"Crash/recovery scenario: "<<point<<std::endl;
             prepare(root);
             spawn(root,point);
             const bool committed=point==L"after-committed";
             {
                 Backend b(root,WindowsUpdateJournal::Open::recover);
                 const auto outcome=committed?UpdateOutcome::committed:UpdateOutcome::rolled_back;
-                need(recover_offline_update(b).outcome==outcome,"restart recovery failed");
+                const auto recovered=recover_offline_update(b);
+                if(recovered.outcome!=outcome)
+                    throw std::runtime_error("restart recovery failed: "+recovered.detail);
                 for(std::size_t i=0;i<names.size();++i)
                     need(b.observe(i)==(committed?MemberState::replacement:MemberState::original),
                          "restart member mismatch");
@@ -155,7 +158,17 @@ int wmain(int argc,wchar_t** argv) {
             for(std::size_t i=0;i<names.size();++i)
                 need(read_offline_member(root/L"members",names[i])==
                      (committed?new_bytes[i]:old_bytes[i]),"tamper changed installed files");
-            fs::remove_all(root);
+            // Only clean the disposable fixture; retry an observed
+            // sharing violation, never skip or weaken recovery assertions.
+            for(unsigned attempt=0;;++attempt) {
+                std::error_code ec;
+                fs::remove_all(root,ec);
+                if(!ec)break;
+                if(attempt==0)std::cerr<<"journal fixture cleanup: "<<ec.value()<<" "<<ec.message()<<'\n';
+                if(ec.value()!=ERROR_SHARING_VIOLATION || attempt==40)
+                    throw fs::filesystem_error("journal fixture cleanup",root,ec);
+                Sleep(50);
+            }
         }
         std::cout<<"PASS: six separate-process interruptions, durable phase reopen, "
                    "exclusive lock, illegal transition, tampered marker, unchanged INI\n";
