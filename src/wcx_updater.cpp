@@ -17,6 +17,7 @@
 #include "iso_wcx/modern_dialog.hpp"
 #include "iso_wcx/settings_command.hpp"
 #include "iso_wcx/tc_image_selection.hpp"
+#include "iso_wcx/tc_update_handoff.hpp"
 
 #include <bcrypt.h>
 #include <commdlg.h>
@@ -85,6 +86,7 @@ struct State {
     bool preview_newer=false;
     bool stable_checked=false, preview_checked=false;
     std::wstring latest_tag;
+    std::optional<std::filesystem::path> verified_handoff;
     std::optional<preview_update::Build> latest_preview;
     // Scrolling is only used when DPI or a small monitor reduces the visible
     // work area. Values are dialog-client pixels, never raw monitor pixels.
@@ -407,18 +409,27 @@ bool totalcmd_path(std::wstring_view path) {
                    [](wchar_t c){return (c>=L'A' && c<=L'Z')?wchar_t(c+32):c;});
     return name==L"totalcmd.exe" || name==L"totalcmd64.exe";
 }
-void open_in_totalcmd(HWND parent,const std::filesystem::path& zip) {
+// Merely navigating into a ZIP bypasses TC's pluginst.inf installation
+// prompt. Select the archive OUTSIDE it, in an existing TC instance.
+// ShellExecute success is a dispatch result, not proof of installation.
+void select_verified_zip(HWND parent,const std::filesystem::path& zip,bool ru) {
     std::array<wchar_t,32768> exe{};
-    DWORD n=GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size()));
-    if(n && n<exe.size() && totalcmd_path(std::wstring_view(exe.data(),n))) {
-        const auto args=L"/L=\""+zip.wstring()+L"\"";
-        const auto rc=reinterpret_cast<std::intptr_t>(ShellExecuteW(
-                  parent,L"open",exe.data(),args.c_str(),nullptr,SW_SHOWNORMAL));
-        if(rc>32) return;
+    const DWORD n=GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size()));
+    try {
+        if(n && n<exe.size() && totalcmd_path(std::wstring_view(exe.data(),n))) {
+            const auto args=tc_update_handoff::select_archive_arguments(zip.wstring());
+            const auto rc=reinterpret_cast<std::intptr_t>(ShellExecuteW(
+                      parent,L"open",exe.data(),args.c_str(),nullptr,SW_SHOWNORMAL));
+            if(rc>32)return;
+        }
+    } catch(const std::exception&) {
+        // Nonlocal or unrepresentable paths remain manual-install only.
     }
-    // Outside Total Commander: show the verified ZIP's containing directory.
-    (void)ShellExecuteW(parent,L"open",zip.parent_path().c_str(),
-                        nullptr,nullptr,SW_SHOWNORMAL);
+    // Keep the verified archive on disk. Do not claim it was installed.
+    const auto message=std::wstring(ru?
+        L"Не удалось передать путь в Total Commander. Откройте сохранённый ZIP вручную:\n":
+        L"Could not select the ZIP in Total Commander. Open the saved ZIP manually:\n")+zip.wstring();
+    MessageBoxW(parent,message.c_str(),L"ISO-WCX Update",MB_OK|MB_ICONWARNING);
 }
 bool russian() {
     return PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_RUSSIAN;
@@ -688,13 +699,13 @@ void download_and_offer(HWND dlg,State& state) {
                 tr(state.russian,L"No trusted release key",L"Нет доверенного ключа выпуска"),
                 tr(state.russian,
                    L"The ZIP will be checked against SHA-256 from the official GitHub release over HTTPS. "
-                   L"This checks integrity, not publisher identity. Download anyway?",
+                   L"This checks integrity, not publisher identity. Download and select the verified ZIP in Total Commander?",
                    L"SHA-256 архива будет проверена по официальному выпуску GitHub через HTTPS. "
-                   L"Это проверка целостности, а не подлинности издателя. Скачать?"),
-                tr(state.russian,L"Download (SHA-256 only)",L"Скачать (только SHA-256)"),
+                   L"Это проверка целостности, а не подлинности издателя. Скачать и выделить проверенный ZIP в Total Commander?"),
+                tr(state.russian,L"Download and select ZIP",L"Скачать и выделить ZIP"),
                 tr(state.russian,L"Cancel",L"Отмена"),
-                tr(state.russian,L"Consent applies only to this download.",
-                                 L"Подтверждение действует только для этой загрузки."))){
+                tr(state.russian,L"SHA-256 only, for this download. Close any open packer dialog, then press Enter on the ZIP to install. Restart TC afterward.",
+                                 L"Только SHA-256 для этой загрузки. Закройте окно упаковки, нажмите Enter на ZIP и перезапустите TC."))){
             update_channel_button(dlg,state);
             return;
         }
@@ -705,48 +716,29 @@ void download_and_offer(HWND dlg,State& state) {
                             L"Скачивание Stable; проверка подписи и SHA-256..."));
         try {
             const auto verified=save_verified_archive(state.latest_tag,checksum_only);
-            // A verified download is not an installation decision. The user
-            // may dismiss the dialog (including Escape or the window close
-            // button) without opening any executable or installer archive.
-            const bool open_installer=modern_dialog::confirm(
-                dlg,checksum_only?modern_dialog::Tone::warning:modern_dialog::Tone::success,L"ISO-WCX Update",
-                tr(state.russian,
-                   checksum_only?L"Stable SHA-256 matched (publisher not verified)":
-                                 L"Stable signature and checksum verified",
-                   checksum_only?L"SHA-256 Stable совпала (издатель не проверен)":
+            // Checksum-only consent includes selecting the archive, never
+            // executing it or overwriting any loaded plugin. Signed mode
+            // retains a separate choice after verification.
+            const bool select=checksum_only || modern_dialog::confirm(
+                dlg,modern_dialog::Tone::success,L"ISO-WCX Update",
+                tr(state.russian,L"Stable signature and checksum verified",
                                  L"Подпись и контрольная сумма Stable проверены"),
-                tr(state.russian,
-                   checksum_only?
-                       L"The ZIP matches the published SHA-256 checksum. Publisher authenticity "
-                       L"was not verified. Open the archive in Total Commander now?":
-                       L"The manifest signature matches the trusted release key "
-                       L"and the Stable ZIP matches its SHA-256 checksum. "
-                       L"Open the archive in Total Commander now?",
-                   checksum_only?
-                       L"Контрольная сумма SHA-256 совпала. Подлинность издателя не проверена. "
-                       L"Открыть архив в Total Commander сейчас?":
-                       L"Подпись манифеста проверена доверенным ключом, "
-                       L"контрольная сумма SHA-256 архива совпала. "
-                       L"Открыть архив в Total Commander сейчас?"),
-                tr(state.russian,L"Open installer",L"Открыть установщик"),
+                tr(state.russian,L"Select the verified ZIP in Total Commander?",
+                                 L"Выделить проверенный ZIP в Total Commander?"),
+                tr(state.russian,L"Select ZIP in TC",L"Выделить ZIP в TC"),
                 tr(state.russian,L"Later",L"Позже"),
-                tr(state.russian,
-                   L"Installation requires a separate confirmation in Total "
-                   L"Commander and a Total Commander restart afterward. "
-                   L"Choosing Later leaves the verified ZIP on disk.",
-                   L"Установка потребует отдельного подтверждения в Total "
-                   L"Commander и последующего перезапуска программы. "
-                   L"Кнопка «Позже» оставляет проверенный ZIP на диске."));
-            if(open_installer){
-                open_in_totalcmd(dlg,verified);
-                put_status(dlg,tr(state.russian,
-                      L"Verified ZIP opened. Confirm installation in TC.",
-                      L"Проверенный ZIP открыт. Подтвердите установку в TC."));
-            }else{
-                put_status(dlg,tr(state.russian,
-                      L"Verified Stable ZIP saved. No installer was opened.",
-                      L"Stable ZIP сохранён. Установщик не запускался."));
+                tr(state.russian,L"Close any open packer dialog. Press Enter on the ZIP to start TC's installer. Restart all TC instances afterward.",
+                                 L"Закройте окно упаковки. Нажмите Enter на ZIP для установки. Затем перезапустите все окна TC."));
+            if(select){
+                // Exit Settings before passing navigation to TC; the packer
+                // dialog may still be open, so do not claim it accepted us.
+                state.verified_handoff=verified;
+                EndDialog(dlg,0);
+                return;
             }
+            put_status(dlg,tr(state.russian,
+                  L"Verified Stable ZIP saved. No installer was opened.",
+                  L"Stable ZIP сохранён. Установщик не запускался."));
         }catch(const std::exception& ex) {
             // Preserve the exact stage/reason locally, rather than presenting
             // every trust-policy or network failure as a bad SHA-256.
@@ -1049,17 +1041,17 @@ DWORD WINAPI background_worker(LPVOID argument) {
                                          L"Stable ZIP проверен"),
                             tr(russian(),
                                L"The archive was downloaded and verified. "
-                               L"Open it in Total Commander?",
+                               L"Select the ZIP in Total Commander?",
                                L"Архив скачан и проверен. "
-                               L"Открыть его в Total Commander?"),
-                            tr(russian(),L"Open installer",L"Открыть установщик"),
+                               L"Выделить ZIP в Total Commander?"),
+                            tr(russian(),L"Select ZIP in TC",L"Выделить ZIP в TC"),
                             tr(russian(),L"Later",L"Позже"),
                             tr(russian(),
-                               L"Installation needs a separate confirmation "
-                               L"inside Total Commander.",
-                               L"Установка требует отдельного подтверждения "
-                               L"в Total Commander.")))
-                        open_in_totalcmd(nullptr,verified);
+                               L"Press Enter on the selected ZIP to start installation in TC. "
+                               L"Restart all TC instances afterward.",
+                               L"Нажмите Enter на ZIP для установки в TC. "
+                               L"Затем перезапустите все окна TC.")))
+                        select_verified_zip(nullptr,verified,russian());
                     }catch(const std::exception&){
                         // Keep the tag eligible for a later retry; do not
                         // silently fall back to an unauthenticated installer.
@@ -1419,6 +1411,8 @@ void configure_updates(HWND parent,HINSTANCE instance) {
     (void)DialogBoxIndirectParamW(instance,
         reinterpret_cast<const DLGTEMPLATE*>(raw.data()),
         parent,dialog_proc,reinterpret_cast<LPARAM>(&state));
+    if(state.verified_handoff)
+        select_verified_zip(parent,*state.verified_handoff,state.russian);
 }
 } // namespace iso_wcx
 #endif
