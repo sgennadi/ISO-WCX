@@ -5,7 +5,8 @@
 namespace iso_wcx::tc_update_handoff {
 // TC 10.52+: /O0 prevents creating an additional TC instance.
 // /A places the caret on the archive rather than navigating inside it;
-// /T preserves the existing left-panel tab. The user must press Enter.
+// /T opens a new tab, preserving the existing left-panel contents.
+// The user must press Enter.
 // https://ghisler.ch/wiki/index.php?title=Command_line_parameters
 inline std::wstring select_archive_arguments(std::wstring_view zip) {
     if(zip.size()<8 ||
