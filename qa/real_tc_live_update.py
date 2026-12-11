@@ -74,12 +74,37 @@ def find_update_button(settings):
     hwnd = win32gui.GetDlgItem(settings.handle, 4103)
     return hwnd and win32gui.IsWindowEnabled(hwnd)
 
+def dialog_text(window):
+    # TaskDialogIndirect draws its heading and explanatory text in
+    # controls whose captions are not exposed by the classic Win32
+    # backend. Read both accessibility trees, as for TC's trial dialog.
+    # Never substitute expected text when a dialog cannot be inspected.
+    visible = [h.text_of(c) for c in h.controls(window) if c.is_visible()]
+    try:
+        uia = h.UIA.window(handle=window.handle).wrapper_object()
+        for c in h.controls(uia):
+            if c.is_visible():
+                visible.extend((h.text_of(c), c.element_info.name or ""))
+    except Exception as error:
+        # A closing/initializing dialog can temporarily be unavailable.
+        # The caller waits for real matching text, not merely a title.
+        print("UIA dialog observation:", str(error), flush=True)
+    return " | ".join(dict.fromkeys(t for t in visible if t))
+
 def verify_dialog(host, settings):
     click_id(settings, 4103)
     warning = modal(host, lambda t: t == "ISO-WCX Update")
-    body = h.all_text(warning)
-    assert "No trusted release key" in body, body
-    assert "SHA-256" in body, body
+    def verified():
+        body = dialog_text(warning)
+        if "No trusted release key" in body and "SHA-256" in body and (
+                "not publisher identity" in body):
+            return body
+        return None
+    try:
+        body = h.wait_for("actual checksum-only consent text via accessibility", verified, 15)
+    except RuntimeError as error:
+        raise RuntimeError("Cannot verify actual Update warning: " + dialog_text(warning)) from error
+    print("Verified Update consent:", body, flush=True)
     return warning
 
 def restart_window(original_pid, exe, stages):
@@ -168,8 +193,8 @@ def main():
             # verify the original process's actual exit code.
             for w in h.DESK.windows(process=original_pid, visible_only=True):
                 if h.text_of(w) == "ISO-WCX Update" and w.is_enabled():
-                    body = h.all_text(w)
-                    if "Direct update unavailable" in body or "Stable update unavailable" in body:
+                    body = dialog_text(w)
+                    if "Direct update unavailable" in body or "Stable update unavailable" in body or "Select verified ZIP" in body:
                         raise RuntimeError("Actual UI refused automatic update: " + body)
             return False
         h.wait_for("worker closes original TC gracefully", closed, 120)
@@ -203,7 +228,8 @@ def main():
     except Exception:
         for i, w in enumerate(h.DESK.windows(visible_only=True)):
             try:
-                print("Window:", w.class_name(), h.all_text(w), flush=True)
+                print("Window:", w.class_name(),
+                      dialog_text(w) if "ISO-WCX" in h.text_of(w) else h.all_text(w), flush=True)
                 if w.class_name().upper() == "TTOTAL_CMD" or "ISO-WCX" in h.text_of(w):
                     w.capture_as_image().save(evidence / f"window-{i}.png")
             except Exception:
