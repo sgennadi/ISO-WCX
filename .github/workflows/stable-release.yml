@@ -14,6 +14,8 @@ on:
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/publish-unsigned-v0216.yml'
       - '.github/workflows/stable-release.yml'
+      - '.github/workflows/qa-live-update.yml'
+      - '.github/workflows/qa-update-package-preflight.yml'
       - 'RELEASE_NOTES.md'
       - 'CMakeLists.txt'
       - 'qa/package_stable_wim.py'
@@ -31,6 +33,8 @@ on:
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/publish-unsigned-v0216.yml'
       - '.github/workflows/stable-release.yml'
+      - '.github/workflows/qa-live-update.yml'
+      - '.github/workflows/qa-update-package-preflight.yml'
       - 'CMakeLists.txt'
       - 'pluginst.inf'
       - 'RELEASE_NOTES.md'
@@ -692,9 +696,25 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  native-update-acceptance:
+    name: Stable native Update
+    uses: ./.github/workflows/qa-live-update.yml
+
+  offline-recovery-acceptance:
+    name: Stable offline recovery
+    uses: ./.github/workflows/qa-update-package-preflight.yml
+
+  update-release-gate:
+    name: Stable offline Update and recovery acceptance
+    needs: [native-update-acceptance, offline-recovery-acceptance]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require both complete exact-source Update matrices
+        run: echo 'Native GUI Update x86/x64 and isolated crash-recovery matrices succeeded.'
+
   release-handoff:
     name: Stable candidate handoff (no publication)
-    needs: [real-tc-inf]
+    needs: [real-tc-inf, update-release-gate]
     if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
     runs-on: ubuntu-24.04
     steps:

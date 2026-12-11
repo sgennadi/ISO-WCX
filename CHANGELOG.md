@@ -1,11 +1,12 @@
 # Changelog
 
-## v0.21.6 — candidate — ISO filename compatibility and Update handoff
+## v0.21.6 — candidate — ISO filename compatibility and automatic offline Update
 
 - Decode standard extensionless primary ISO9660 identifiers without relaxing host path validation; distinguish TC argument errors from on-disc name errors.
 - Cover scaled Dell offset-16 geometry, independent Rock Ridge/Joliet files without extensions and real BIOS/UEFI optical boot.
-- Select the verified ZIP outside the archive in an existing TC instance; combine explicit checksum-only download and selection consent.
-- Require native ZIP handoff and genuine INF installation in exact-candidate real TC x86/x64 acceptance. Direct offline replacement without Associate remains separate work.
+- Install a verified newer Stable release directly from Settings, gracefully close and restart the original Total Commander, replace only unchanged members of the previous verified package, preserve associations and retain transaction recovery data. No shipped setup executable or Associate dialog for supported direct upgrades.
+- Keep verified ZIP selection/INF as an explicit fallback, including the first upgrade from v0.21.5 or older.
+- Require native GUI direct-update acceptance and independent new-process crash recovery tests on x86/x64 as well as genuine INF acceptance. A recovery core is tested; automatic recovery after all installer processes or the machine terminate remains unfinished.
 
 ## v0.21.5 — released — Hybrid ISO and selected-image export
 

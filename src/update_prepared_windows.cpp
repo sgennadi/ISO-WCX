@@ -121,6 +121,28 @@ VerifiedUpgradePlan make_verified_upgrade_plan(
     verify_plan(plan);
     return plan;
 }
+VerifiedUpgradePlan reconstruct_verified_upgrade_plan(
+    const std::vector<PackageMember>& previous,const std::vector<PackageMember>& candidate,
+    const fs::path& workspace,bool active_x64) {
+    require_tc_stopped();
+    const auto old=index(previous),next=index(candidate);
+    std::set<std::string> present;
+    for(const auto name:allowed) {
+        const auto original=read_offline_member(workspace/L"old",wide(name));
+        const auto replacement=read_offline_member(workspace/L"new",wide(name));
+        need(bool(original)==bool(replacement),"incomplete retained upgrade member pair");
+        if(original) {
+            need(*original==*old.at(std::string(name)) &&
+                 *replacement==*next.at(std::string(name)),
+                 "retained member differs from independently verified package");
+            present.insert(std::string(name));
+        }
+    }
+    auto plan=make_verified_upgrade_plan(previous,candidate,present,active_x64);
+    verify_stage_directory(workspace/L"old",plan,false);
+    verify_stage_directory(workspace/L"new",plan,true);
+    return plan;
+}
 WindowsPreparedPackage::WindowsPreparedPackage(const fs::path& install,
     const fs::path& workspace,VerifiedUpgradePlan plan,Open mode):
     install_(install),workspace_(workspace),plan_(std::move(plan)) {

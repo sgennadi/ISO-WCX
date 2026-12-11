@@ -38,5 +38,14 @@ struct WorkerRunResult {WorkerRunOutcome outcome;std::string detail;};
 WorkerRunResult execute_worker_upgrade(WorkerRequest& request,
     const OfflineWorkerContext& context,DWORD authorization_ms,DWORD shutdown_ms,
     const std::function<void()>& on_authorized = {});
+// Recovery-only entry for a NEW offline process after the original
+// worker was interrupted. The caller independently reauthorizes the
+// exact old/new package proofs, validates protected directory identity
+// and ensures the context belongs to the original installation.
+// Never trust a mutable request on disk as authorization. Never resume
+// forward installation from an applying or merely prepared journal.
+// No host shutdown, restart or cleanup is performed here.
+WorkerRunResult recover_verified_worker_upgrade(
+    const WorkerUpgradeFrame& separately_approved,const OfflineWorkerContext& context);
 }
 #endif

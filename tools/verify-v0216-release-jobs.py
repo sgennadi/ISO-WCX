@@ -10,6 +10,7 @@ REQUIRED = (
     "Verify Stable installable ZIP",
     "Actual TC INF installation - x86",
     "Actual TC INF installation - x64",
+    "Stable offline Update and recovery acceptance",
     "Stable candidate handoff (no publication)",
 )
 

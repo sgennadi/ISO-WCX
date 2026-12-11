@@ -1,7 +1,8 @@
 name: Isolated native update package preflight
 on:
+  workflow_call:
   push:
-    branches: [work/update-package-preflight, work/live-update-integration, release/v0.21.6-staging]
+    branches: [work/update-package-preflight, work/live-update-integration]
     paths:
       - 'include/iso_wcx/update_tc_process_guard.hpp'
       - 'qa/real_tc_inf_install.py'

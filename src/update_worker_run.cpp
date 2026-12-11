@@ -130,5 +130,28 @@ WorkerRunResult execute_worker_upgrade(WorkerRequest& request,
     }
     throw std::runtime_error("unknown worker transaction outcome");
 }
+
+WorkerRunResult recover_verified_worker_upgrade(
+    const WorkerUpgradeFrame& frame,const OfflineWorkerContext& c) {
+    require_tc_stopped();
+    need(c.active_x64==(sizeof(void*)==8),"recovery worker architecture mismatch");
+    auto verified=verify_worker_packages(frame.approval,c.installed_tag,c.embedded_pin,
+        frame.previous,frame.candidate);
+    // This reconstruction reads ONLY exact staged backups and the
+    // independently authenticated releases, never the possibly mixed
+    // installed files. The backend then pins installation identity and
+    // checks the immutable journal binding before permitting recovery.
+    auto plan=reconstruct_verified_upgrade_plan(verified.previous,verified.candidate,
+        c.recovery,c.active_x64);
+    WindowsPreparedPackage txn(c.installation,c.recovery,std::move(plan),
+        WindowsPreparedPackage::Open::recover);
+    const auto result=recover_offline_update(txn);
+    switch(result.outcome) {
+    case UpdateOutcome::committed:return {WorkerRunOutcome::committed,result.detail};
+    case UpdateOutcome::rolled_back:return {WorkerRunOutcome::rolled_back,result.detail};
+    case UpdateOutcome::recovery_required:return {WorkerRunOutcome::recovery_required,result.detail};
+    }
+    throw std::runtime_error("unknown worker recovery outcome");
+}
 }
 #endif

@@ -43,9 +43,20 @@ Stable and Preview/RC channels are selectable. Manual Check now remains
 available; automatic checks can be disabled in Settings.
 A provisioned build verifies the ECDSA P-256 signature of the exact
 SHA256SUMS.txt bytes and then the ZIP SHA-256. Without a configured key,
-an explicit manual download may be offered with an integrity-only warning
-and consent. A configured key requires signed verification with no fallback. Open installer / Later
-is a separate choice; installation still requires TC confirmation and restart.
+the user must explicitly approve integrity-only verification.
+A configured key requires signed verification with no checksum-only fallback.
+Starting with v0.21.6, Install update verifies the currently installed and
+newer Stable ZIPs, stages a separate copy of the trusted installed WCX,
+closes TC gracefully, replaces exact installed members transactionally and
+restarts the same executable with its active INI. Existing associations
+are not changed; no Associate dialog is needed on a supported direct upgrade.
+Close other TC instances first. An older installed version needs one normal
+ZIP/INF installation to acquire the new updater. Non-writable, customized
+or unverifiable installations can explicitly select the verified ZIP for
+normal INF installation instead. No silent elevation or forced shutdown.
+If the installer is interrupted, retain its reported recovery directory.
+Automatic recovery after complete worker/machine failure is not yet exposed
+in Settings. Do not delete backups or install over an unresolved transaction.
 Preview artifacts are opened manually through GitHub Actions.
 
 Editing and compatibility

@@ -1,7 +1,8 @@
 name: Live WCX Update integration
 on:
+  workflow_call:
   push:
-    branches: [work/live-update-integration, release/v0.21.6-staging]
+    branches: [work/live-update-integration]
   pull_request:
     paths:
       - 'src/update_*.cpp'
