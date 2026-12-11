@@ -15,6 +15,7 @@ EXPORTS
     GetPackerCaps=_GetPackerCaps@0
     ConfigurePacker=_ConfigurePacker@8
     IsoWcxAssociationFixWorkerW=_IsoWcxAssociationFixWorkerW@16
+    IsoWcxOfflineUpdateWorkerW=_IsoWcxOfflineUpdateWorkerW@16
     CanYouHandleThisFile=_CanYouHandleThisFile@4
     CanYouHandleThisFileW=_CanYouHandleThisFileW@4
 

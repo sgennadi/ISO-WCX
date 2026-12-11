@@ -499,6 +499,62 @@ if(BUILD_TESTING)
   add_executable(tc_update_handoff_tests tests/tc_update_handoff.cpp)
   target_include_directories(tc_update_handoff_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME native_tc_update_zip_selection COMMAND tc_update_handoff_tests)
+  # Development-only preflight; no update installation code is invoked.
+  add_executable(update_package_tests tests/update_package.cpp src/update_package.cpp)
+  target_include_directories(update_package_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(update_package_tests PRIVATE ${ISO_WCX_ZLIB_TARGET})
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME native_stable_zip_preflight
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_update_package.py"
+            "$<TARGET_FILE:update_package_tests>")
+  add_executable(update_transaction_tests tests/update_transaction.cpp src/update_transaction.cpp)
+  target_include_directories(update_transaction_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME native_offline_update_transaction COMMAND update_transaction_tests)
+  if(WIN32)
+    add_executable(update_member_windows_tests tests/update_member_windows.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_member_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_update_ntfs_fixture COMMAND update_member_windows_tests)
+    add_executable(update_journal_windows_tests tests/update_journal_windows.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_journal_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_update_ntfs_journal COMMAND update_journal_windows_tests)
+    set_tests_properties(native_offline_update_ntfs_journal PROPERTIES TIMEOUT 240)
+    add_executable(update_prepared_windows_tests tests/update_prepared_windows.cpp
+      src/update_prepared_windows.cpp src/update_package.cpp
+      src/update_member_windows.cpp src/update_transaction.cpp)
+    target_include_directories(update_prepared_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_sources(update_prepared_windows_tests PRIVATE src/update_worker_package.cpp
+      src/update_worker_transport.cpp src/update_worker_run.cpp)
+    add_library(update_worker_upgrade_fixture MODULE tests/update_worker_upgrade_dll.cpp
+      src/update_worker_run.cpp src/update_worker_transport.cpp src/update_worker_package.cpp
+      src/update_package.cpp src/update_prepared_windows.cpp src/update_member_windows.cpp
+      src/update_transaction.cpp)
+    target_include_directories(update_worker_upgrade_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(update_worker_upgrade_fixture PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
+    set_target_properties(update_worker_upgrade_fixture PROPERTIES PREFIX "")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND MSVC)
+      target_sources(update_worker_upgrade_fixture PRIVATE tests/update_worker_transport_x86.def)
+    endif()
+    add_dependencies(update_prepared_windows_tests update_worker_upgrade_fixture)
+    target_link_libraries(update_prepared_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
+    add_executable(update_worker_package_windows_tests tests/update_worker_package_windows.cpp
+      src/update_worker_package.cpp src/update_package.cpp)
+    target_include_directories(update_worker_package_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(update_worker_package_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
+    add_library(update_worker_transport_fixture MODULE tests/update_worker_transport_dll.cpp
+      src/update_worker_transport.cpp)
+    target_include_directories(update_worker_transport_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND MSVC)
+      target_sources(update_worker_transport_fixture PRIVATE tests/update_worker_transport_x86.def)
+    endif()
+    add_executable(update_worker_transport_windows_tests tests/update_worker_transport_windows.cpp
+      src/update_worker_transport.cpp)
+    target_include_directories(update_worker_transport_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME native_offline_worker_rundll32_transport
+      COMMAND update_worker_transport_windows_tests "$<TARGET_FILE:update_worker_transport_fixture>")
+    set_tests_properties(native_offline_worker_rundll32_transport PROPERTIES TIMEOUT 90)
+  endif()
   if(WIN32)
     add_executable(tc_update_handoff_fixture tests/tc_update_handoff_windows.cpp)
     target_include_directories(tc_update_handoff_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -549,6 +605,9 @@ if(WIN32)
                  "${CMAKE_CURRENT_BINARY_DIR}/iso_wcx_version.rc" @ONLY)
   add_library(ISO-WCX MODULE
               src/wcx.cpp src/wcx_updater.cpp src/operation_diagnostics.cpp
+              src/update_live_worker.cpp src/update_worker_run.cpp src/update_worker_transport.cpp
+              src/update_worker_package.cpp src/update_package.cpp src/update_prepared_windows.cpp
+              src/update_member_windows.cpp src/update_transaction.cpp
               src/modern_dialog.cpp src/wim_open_indicator.cpp
               src/tc_registration_audit.cpp src/tc_registration_repair.cpp
               src/universal_diagnostics_bridge.cpp
