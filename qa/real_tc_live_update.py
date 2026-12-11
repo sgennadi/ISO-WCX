@@ -107,13 +107,30 @@ def verify_dialog(host, settings):
     print("Verified Update consent:", body, flush=True)
     return warning
 
+def read_worker_report(stage):
+    # The native worker creates result.txt with share mode 0, writes and
+    # flushes it, then closes the handle. The pathname can be visible
+    # before Windows allows a reader to open it. Poll within the existing
+    # acceptance deadlines instead of aborting on that transient race.
+    try:
+        return (stage / "result.txt").read_text(encoding="utf-8")
+    except (FileNotFoundError, PermissionError):
+        return None
+
+def committed_worker_report(stage):
+    text = read_worker_report(stage)
+    if text is None:
+        return False
+    if text not in {
+        "all replacement members verified and committed",
+        "committed journal and replacement readback verified",
+    }:
+        raise RuntimeError("Offline worker refused or rolled back: " + repr(text))
+    return True
+
 def restart_window(original_pid, exe, stages):
     for stage in stages():
-        report = stage / "result.txt"
-        if report.is_file():
-            text = report.read_text(encoding="utf-8", errors="replace")
-            if "committed" not in text:
-                raise RuntimeError("Offline worker refused or rolled back: " + text)
+        committed_worker_report(stage)
     for w in h.DESK.windows(visible_only=True):
         if w.class_name().casefold() == "tassociatedlg":
             raise RuntimeError("Unexpected Associate dialog during live upgrade")
@@ -206,9 +223,7 @@ def main():
         host.startup()
         assert restarted.pid != original_pid
         h.wait_for("durable commit report", lambda: any(
-            (s / "result.txt").is_file() and
-            "committed" in (s / "result.txt").read_text(encoding="utf-8")
-            for s in stages()), 30)
+            committed_worker_report(s) for s in stages()), 30)
         assert len(stages()) == 1, stages()
         assert_bytes(plugin, new, foreign)
         assert h.digest(image) == before_image
@@ -236,9 +251,12 @@ def main():
                 pass
         for stage in stages():
             print("Worker stage files:", [p.name for p in stage.iterdir()], flush=True)
-            result = stage / "result.txt"
-            if result.is_file():
-                print("Worker diagnostic:", result.read_text(errors="replace"), flush=True)
+            try:
+                result = read_worker_report(stage)
+                print("Worker diagnostic:", result if result is not None
+                      else "result.txt not yet readable", flush=True)
+            except (OSError, UnicodeError) as error:
+                print("Worker diagnostic unavailable:", repr(error), flush=True)
         raise
     finally:
         if host.proc.poll() is None:
