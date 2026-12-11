@@ -1,0 +1,46 @@
+name: Live WCX Update integration
+on:
+  push:
+    branches: [work/live-update-integration, release/v0.21.6-staging]
+  pull_request:
+    paths:
+      - 'src/update_*.cpp'
+      - 'include/iso_wcx/update_*.hpp'
+      - 'src/wcx_updater.cpp'
+      - 'src/wcx.cpp'
+      - 'src/wcx_x86.def'
+      - 'CMakeLists.txt'
+      - '.github/workflows/qa-live-update.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Compile actual live WCX updater (${{ matrix.arch }})
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build actual WCX with native offline worker
+        run: |
+          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build build --config Release --target ISO-WCX update_worker_transport_windows_tests update_worker_transport_fixture update_policy_tests tc_update_handoff_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'WCX build failed' }
+      - name: Validate real WCX export and handoff regressions
+        shell: pwsh
+        run: |
+          $env:WCX_BINARY = (Get-ChildItem build/Release -File -Filter 'ISO-WCX.wcx*' | Select-Object -First 1).FullName
+          if (-not $env:WCX_BINARY) { throw 'WCX binary not built' }
+          python -c "import os,struct; p=os.environ['WCX_BINARY']; b=open(p,'rb').read(); assert b'IsoWcxOfflineUpdateWorkerW\0' in b, 'missing worker export'; print('PASS: actual WCX contains native offline entrypoint',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'WCX export missing' }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(native_offline_worker_rundll32_transport|native_updater_release_metadata_validation|native_tc_update_zip_selection)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Handoff regressions failed' }

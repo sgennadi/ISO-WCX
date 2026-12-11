@@ -220,6 +220,20 @@ const std::vector<std::uint8_t>& previous_module(const VerifiedPackagePair& pair
         if(m.name==(sizeof(void*)==8?"ISO-WCX.wcx64":"ISO-WCX.wcx"))return m.bytes;
     throw std::runtime_error("verified previous WCX missing");
 }
+void verify_installed_acl(const fs::path& dir,const Identity& id,const VerifiedPackagePair& pair){
+    // Directory ACLs alone do not protect an existing file with an
+    // explicitly permissive DACL. Refuse unknown installed bytes and
+    // write-capable principals before accepting the handoff.
+    for(const auto& member:pair.previous) {
+        const std::wstring name(member.name.begin(),member.name.end());
+        auto current=read_offline_member(dir,name);
+        if(current) {
+            FilePin pin(dir/name,id);
+            need(read_offline_member(dir,name)==MemberBytes(member.bytes),
+                 "installed file differs from previous release");
+        }
+    }
+}
 fs::path parent_module(DWORD pid){
     Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid));
     if(snap.h==INVALID_HANDLE_VALUE)fail("cannot inspect original TC modules");
@@ -304,6 +318,7 @@ WorkerProcess start_live_update(HINSTANCE module,const WorkerUpgradeFrame& frame
     (void)restart_command(host);
     const auto verified=verify_worker_packages(frame.approval,stable_tag(),
         ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,frame.previous,frame.candidate);
+    verify_installed_acl(source.parent_path(),id,verified);
     const auto& old=previous_module(verified);
     need(read_offline_member(source.parent_path(),module_name)==MemberBytes(old),
          "installed WCX differs from verified previous release");
@@ -341,6 +356,7 @@ void run_live_update_worker(HINSTANCE module,std::wstring_view arguments)noexcep
         const auto frame=decode_worker_upgrade(request.payload);
         const auto verified=verify_worker_packages(frame.approval,stable_tag(),
             ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,frame.previous,frame.candidate);
+        verify_installed_acl(source.parent_path(),id,verified);
         const auto& old=previous_module(verified);
         need(read_offline_member(stage,module_name)==MemberBytes(old)&&
              read_offline_member(source.parent_path(),module_name)==MemberBytes(old),

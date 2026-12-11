@@ -18,6 +18,7 @@
 #include "iso_wcx/settings_command.hpp"
 #include "iso_wcx/tc_image_selection.hpp"
 #include "iso_wcx/tc_update_handoff.hpp"
+#include "iso_wcx/update_live_worker.hpp"
 
 #include <bcrypt.h>
 #include <commdlg.h>
@@ -87,6 +88,7 @@ struct State {
     bool stable_checked=false, preview_checked=false;
     std::wstring latest_tag;
     std::optional<std::filesystem::path> verified_handoff;
+    std::optional<update::WorkerProcess> pending_worker;
     std::optional<preview_update::Build> latest_preview;
     // Scrolling is only used when DPI or a small monitor reduces the visible
     // work area. Values are dialog-client pixels, never raw monitor pixels.
@@ -336,8 +338,12 @@ bool release_key_configured() noexcept {
     std::array<std::uint8_t,64> key{};
     return signed_update::decode_public_key(ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,key);
 }
-std::filesystem::path save_verified_archive(const std::wstring& tag,
-                                            bool explicit_checksum_consent=false) {
+struct DownloadedStable {
+    std::string tag,digest;
+    std::vector<std::uint8_t> zip,manifest,signature;
+    update::ReleaseProof proof() const{return {zip,manifest,signature};}
+};
+DownloadedStable download_verified_stable(const std::wstring& tag,bool explicit_checksum_consent) {
     require(bool(update::parse_version(narrow(tag))),
             "invalid update version from GitHub");
     const auto filename=L"ISO-WCX-"+tag+L".zip";
@@ -347,13 +353,14 @@ std::filesystem::path save_verified_archive(const std::wstring& tag,
         ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,explicit_checksum_consent);
     require(trust!=update::DownloadTrust::deny,
             "trusted release key unavailable or checksum-only download not authorized");
-    const auto manifest=http_get(base+L"SHA256SUMS.txt",16384);
+    auto manifest=http_get(base+L"SHA256SUMS.txt",16384);
+    std::vector<std::uint8_t> signature;
     if(trust==update::DownloadTrust::signed_manifest){
         std::array<std::uint8_t,64> public_key{};
         require(signed_update::decode_public_key(
                     ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX,public_key),
                 "invalid pinned release key");
-        const auto signature=http_get(base+L"SHA256SUMS.txt.sig",1024);
+        signature=http_get(base+L"SHA256SUMS.txt.sig",1024);
         require(signed_update::verify_p256_sha256(manifest,signature,public_key),
                 "release signature invalid; refusing unsigned or modified update");
     }
@@ -361,10 +368,14 @@ std::filesystem::path save_verified_archive(const std::wstring& tag,
     // distinct, explicitly confirmed mode, available only with an empty pin.
     const auto expected=update::checksum(as_text(manifest),narrow(filename));
     require(bool(expected),"SHA256SUMS does not identify release ZIP");
-    const auto zip=http_get(base+filename,max_package);
+    auto zip=http_get(base+filename,max_package);
     require(sha256(zip)==*expected,
             "SHA256 verification failed; refusing untrusted archive");
-
+    return {narrow(tag),*expected,std::move(zip),std::move(manifest),std::move(signature)};
+}
+std::filesystem::path save_verified_stable(const DownloadedStable& release) {
+    const auto filename=L"ISO-WCX-"+widen(release.tag)+L".zip";
+    const auto& zip=release.zip;
     std::array<wchar_t,32768> temp{};
     const DWORD count=GetTempPathW(static_cast<DWORD>(temp.size()),temp.data());
     require(count>0 && count<temp.size(),"temporary folder unavailable");
@@ -401,6 +412,10 @@ std::filesystem::path save_verified_archive(const std::wstring& tag,
         throw;
     }
     return file;
+}
+std::filesystem::path save_verified_archive(const std::wstring& tag,
+                                            bool explicit_checksum_consent=false) {
+    return save_verified_stable(download_verified_stable(tag,explicit_checksum_consent));
 }
 bool totalcmd_path(std::wstring_view path) {
     const auto slash=path.find_last_of(L"\\/");
@@ -583,9 +598,9 @@ void offer_manual_stable(HWND owner,bool ru,const std::wstring& tag) {
 void update_channel_button(HWND dlg,const State& state){
     SetDlgItemTextW(dlg,id_install,tr(state.russian,
         state.preview_channel?L"Open RC download":
-            L"Download update",
+            L"Install update",
         state.preview_channel?L"Открыть RC":
-            L"Скачать обновление"));
+            L"Установить обновление"));
     EnableWindow(GetDlgItem(dlg,id_install),selected_update_available(state));
 }
 void update_release_labels(HWND dlg,const State& state) {
@@ -699,13 +714,13 @@ void download_and_offer(HWND dlg,State& state) {
                 tr(state.russian,L"No trusted release key",L"Нет доверенного ключа выпуска"),
                 tr(state.russian,
                    L"The ZIP will be checked against SHA-256 from the official GitHub release over HTTPS. "
-                   L"This checks integrity, not publisher identity. Download and select the verified ZIP in Total Commander?",
+                   L"This checks integrity, not publisher identity. Install the verified update after closing Total Commander?",
                    L"SHA-256 архива будет проверена по официальному выпуску GitHub через HTTPS. "
-                   L"Это проверка целостности, а не подлинности издателя. Скачать и выделить проверенный ZIP в Total Commander?"),
-                tr(state.russian,L"Download and select ZIP",L"Скачать и выделить ZIP"),
+                   L"Это проверка целостности, а не подлинности издателя. Установить проверенное обновление после закрытия Total Commander?"),
+                tr(state.russian,L"Install and restart",L"Установить и перезапустить"),
                 tr(state.russian,L"Cancel",L"Отмена"),
-                tr(state.russian,L"SHA-256 only, for this download. Close any open packer dialog, then press Enter on the ZIP to install. Restart TC afterward.",
-                                 L"Только SHA-256 для этой загрузки. Закройте окно упаковки, нажмите Enter на ZIP и перезапустите TC."))){
+                tr(state.russian,L"SHA-256 only, for this update. TC will close gracefully, update offline and restart. No association changes.",
+                                 L"Только SHA-256 для этого обновления. TC штатно закроется, обновится и перезапустится. Привязки не изменяются."))){
             update_channel_button(dlg,state);
             return;
         }
@@ -715,30 +730,46 @@ void download_and_offer(HWND dlg,State& state) {
               checksum_only?L"Скачивание Stable; проверка SHA-256...":
                             L"Скачивание Stable; проверка подписи и SHA-256..."));
         try {
-            const auto verified=save_verified_archive(state.latest_tag,checksum_only);
-            // Checksum-only consent includes selecting the archive, never
-            // executing it or overwriting any loaded plugin. Signed mode
-            // retains a separate choice after verification.
-            const bool select=checksum_only || modern_dialog::confirm(
+            const auto candidate=download_verified_stable(state.latest_tag,checksum_only);
+            const bool approved=checksum_only || modern_dialog::confirm(
                 dlg,modern_dialog::Tone::success,L"ISO-WCX Update",
                 tr(state.russian,L"Stable signature and checksum verified",
                                  L"Подпись и контрольная сумма Stable проверены"),
-                tr(state.russian,L"Select the verified ZIP in Total Commander?",
-                                 L"Выделить проверенный ZIP в Total Commander?"),
-                tr(state.russian,L"Select ZIP in TC",L"Выделить ZIP в TC"),
+                tr(state.russian,L"Install the verified update and restart Total Commander?",
+                                 L"Установить проверенное обновление и перезапустить Total Commander?"),
+                tr(state.russian,L"Install and restart",L"Установить и перезапустить"),
                 tr(state.russian,L"Later",L"Позже"),
-                tr(state.russian,L"Close any open packer dialog. Press Enter on the ZIP to start TC's installer. Restart all TC instances afterward.",
-                                 L"Закройте окно упаковки. Нажмите Enter на ZIP для установки. Затем перезапустите все окна TC."));
-            if(select){
-                // Exit Settings before passing navigation to TC; the packer
-                // dialog may still be open, so do not claim it accepted us.
-                state.verified_handoff=verified;
-                EndDialog(dlg,0);
-                return;
+                tr(state.russian,L"All TC windows must close. Existing associations are preserved.",
+                                 L"Все окна TC должны закрыться. Существующие привязки сохраняются."));
+            if(approved) {
+                try {
+                    require(ISO_WCX_RC_NUMBER==0,"automatic update from RC requires normal installer");
+                    const auto previous=download_verified_stable(version_name(installed),checksum_only);
+                    const update::ApprovedUpgrade approval{previous.tag,candidate.tag,
+                        previous.digest,candidate.digest,checksum_only};
+                    state.pending_worker.emplace(update::start_live_update(state.module,
+                        {approval,previous.proof(),candidate.proof()}));
+                    // Authorization is sent only after Settings exits.
+                    EndDialog(dlg,0);
+                    return;
+                }catch(const std::exception& e) {
+                    // Failed preflight never authorizes installed writes.
+                    // No silent fallback and no concurrent INF install.
+                    const auto reason=widen(e.what());
+                    if(modern_dialog::confirm(dlg,modern_dialog::Tone::warning,L"ISO-WCX Update",
+                        tr(state.russian,L"Direct update unavailable",L"Прямое обновление недоступно"),
+                        reason,tr(state.russian,L"Select verified ZIP",L"Выделить проверенный ZIP"),
+                        tr(state.russian,L"Cancel",L"Отмена"),
+                        tr(state.russian,L"Normal INF installation may ask Associate. Press Enter on ZIP and restart TC.",
+                                         L"Обычная INF-установка может запросить Associate. Нажмите Enter на ZIP и перезапустите TC."))){
+                        state.verified_handoff=save_verified_stable(candidate);
+                        EndDialog(dlg,0);
+                        return;
+                    }
+                }
             }
-            put_status(dlg,tr(state.russian,
-                  L"Verified Stable ZIP saved. No installer was opened.",
-                  L"Stable ZIP сохранён. Установщик не запускался."));
+            put_status(dlg,tr(state.russian,L"Update cancelled. Installed files unchanged.",
+                                           L"Обновление отменено. Установленные файлы не изменены."));
         }catch(const std::exception& ex) {
             // Preserve the exact stage/reason locally, rather than presenting
             // every trust-policy or network failure as a bad SHA-256.
@@ -1411,7 +1442,13 @@ void configure_updates(HWND parent,HINSTANCE instance) {
     (void)DialogBoxIndirectParamW(instance,
         reinterpret_cast<const DLGTEMPLATE*>(raw.data()),
         parent,dialog_proc,reinterpret_cast<LPARAM>(&state));
-    if(state.verified_handoff)
+    if(state.pending_worker) {
+        try {state.pending_worker->authorize();}
+        catch(const std::exception& e){
+            const auto message=widen(e.what());
+            MessageBoxW(parent,message.c_str(),L"ISO-WCX Update",MB_OK|MB_ICONWARNING);
+        }
+    }else if(state.verified_handoff)
         select_verified_zip(parent,*state.verified_handoff,state.russian);
 }
 } // namespace iso_wcx

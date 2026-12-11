@@ -7,12 +7,12 @@ Stable candidate. Publication requires the full exact-source Stable matrix and r
 - Correct decoding of primary ISO9660 extensionless identifiers such as README.;1, while retaining strict archive input validation and refusal of unsafe separators.
 - Distinguish TC AddList/SubPath validation failures from on-disc identifier errors in local diagnostics without logging source filenames.
 - Exercise four-view Dell-style offset-16 MBR 0xCD and appended EFI geometry, long Rock Ridge names, extensionless names and independent BIOS/UEFI optical boot.
-- Update selects the verified ZIP outside the archive in an existing Total Commander instance. Checksum-only download and selection use a single explicit consent; installation still needs Enter and normal INF confirmation, followed by TC restart. Configured signing pins remain mandatory.
+- Candidate Stable Update connects the native offline worker to Settings: verify both release archives, stage the exact installed WCX, request graceful TC exit, transactionally replace existing members, preserve associations and restart the original executable with the active INI. The verified ZIP/INF fallback is explicit when the installed layout or permissions cannot be safely validated. Configured signing pins remain mandatory.
 - Preserve the combined x86/x64 package and pinned optional wimlib 1.14.5. All existing release gates remain required.
 
 ## Limits
 
-Original Dell T560 media and USB/HDD/Secure Boot are not certified. General hybrid F5 allocation, F7/Delete, read-only Type-1 ISO/UDF reauthoring and direct offline Update without Associate remain unfinished.
+Original Dell T560 media and USB/HDD/Secure Boot are not certified. General hybrid F5 allocation, F7/Delete, read-only Type-1 ISO/UDF reauthoring remain unfinished. The new live WCX worker/UI route requires production acceptance; persistent recovery data is retained, while automatic post-crash recovery UX and cleanup are unfinished.
 
 ## Installation and publication
 

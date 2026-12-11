@@ -361,6 +361,117 @@ def install():
 
 installed, ini_bytes = install()
 
+def offline_upgrade(ini_bytes):
+    helper = Path(os.environ["TC_QA_OFFLINE_UPGRADE_HELPER"]).resolve()
+    next_zip = ROOT.parent / "ISO-WCX-v0.21.5.zip"
+    next_digest = "14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e"
+    assert candidate_version == "0.21.4" and h.digest(next_zip) == next_digest
+    assert ROOT.parent == Path(os.environ["RUNNER_TEMP"]).resolve() / "iso-wcx-offline-upgrade"
+    assert installed == exe.parent / "plugins" / "wcx" / "ISO-WCX"
+    src = ROOT / "live-source"
+    src.mkdir()
+    image = ROOT / "live.iso"
+    image.write_bytes(h.fixture(joliet=True) + bytes(9*h.B))
+    instance = CleanHost(exe, ROOT / "live-host", src, image, ini_bytes)
+    # Preserve a real installed directory, including an unrelated file.
+    foreign = installed / "foreign-plugin.wcx"
+    foreign.write_bytes(b"unrelated fixture sentinel")
+    before = {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+    command = [str(helper), "--install-real", str(archive), str(next_zip)]
+    try:
+        instance.startup()
+        print("PASS: previous WCX loaded by real TC", flush=True)
+        # Assert the worker refuses while TC still owns the old DLL.
+        blocked = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        assert blocked.returncode == 10 and "BLOCKED:" in blocked.stdout, (blocked.stdout, blocked.stderr)
+        assert not (ROOT.parent / "recovery").exists()
+        assert before == {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+        # Graceful close: no force-termination on the acceptance path.
+        h.post(instance.main.handle, 0x10)
+        assert instance.proc.wait(timeout=30) == 0, "TC did not close cleanly"
+        raw = instance.ini.read_bytes()
+        ini_digest = h.digest(instance.ini)
+        previous = parse_ini(raw)
+        # Both packages and their proofs pass through the native immutable
+        # handoff into a real rundll32 process. No test-side DLL replacement.
+        import win32api
+        import win32event
+        def native_worker(args, expected_exit):
+            launcher = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True)
+            worker = None
+            try:
+                line = launcher.stdout.readline().strip()
+                assert re.fullmatch(r"WORKER_PID [1-9][0-9]*", line), line
+                pid = int(line.split()[1])
+                worker = win32api.OpenProcess(0x00101000, False, pid)
+                tail, _ = launcher.communicate(timeout=40)
+                assert launcher.returncode == 0, tail
+                assert win32event.WaitForSingleObject(worker, 180000) == 0, "worker did not finish"
+                result = win32process.GetExitCodeProcess(worker)
+                assert result == expected_exit, (result, expected_exit, tail)
+            finally:
+                if worker is not None:
+                    worker.Close()
+                # Fixture-only cleanup; never force-close real TC.
+                if launcher.poll() is None:
+                    launcher.kill()
+                    launcher.wait(timeout=10)
+        import win32process
+        native_worker([str(helper), "--abandon-real", str(archive), str(next_zip)], 78)
+        assert not (ROOT.parent / "recovery").exists()
+        assert before == {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+        assert h.digest(instance.ini) == ini_digest
+        print("PASS: full-package native worker cancelled without installed writes", flush=True)
+        native_worker(command, 77)
+        print("PASS: full-package native rundll32 worker committed offline upgrade", flush=True)
+        assert h.digest(instance.ini) == ini_digest, "offline upgrade changed active INI"
+        assert foreign.read_bytes() == b"unrelated fixture sentinel"
+        with zipfile.ZipFile(next_zip) as z:
+            for name in before:
+                if name != foreign.name:
+                    assert (installed / name).read_bytes() == z.read(name), name
+        lock_name = ".iso-wcx-update.lock"
+        assert (installed / lock_name).read_bytes() == b""
+        assert {p.name for p in installed.iterdir() if p.is_file()} == set(before) | {lock_name}
+        # Relaunch the original executable with the SAME saved INI and
+        # target. Startup rejects any unexpected modal, including Associate.
+        os.environ["TC_QA_VERSION"] = "0.21.5"
+        instance.env["TC_QA_VERSION"] = "0.21.5"
+        # Archive the old process journal, not its diagnostics. The same
+        # persisted INI is reused, while the new process must produce a
+        # fresh successful open completion with exactly v0.21.5.
+        assert instance.log.is_file()
+        old_log = instance.log.with_name("operations-before-upgrade.jsonl")
+        assert not old_log.exists()
+        instance.log.rename(old_log)
+        assert not instance.log.exists()
+        assert h.verified_open(h.read_completed_records(old_log), "iso", "0.21.4")
+        instance.main = None
+        instance.proc = subprocess.Popen(
+            [str(exe), "/N", f"/I={instance.ini}", f"/F={instance.root / 'wcx_ftp.ini'}",
+             f"/L={src}", f"/R={image}"], env=instance.env)
+        instance.startup()
+        assert h.digest(next_zip) == next_digest
+        print("PASS: updated WCX loaded in original TC with same INI, no Associate", flush=True)
+        h.post(instance.main.handle, 0x10)
+        assert instance.proc.wait(timeout=30) == 0, "updated TC did not close cleanly"
+        after_raw = instance.ini.read_bytes()
+        after = parse_ini(after_raw)
+        # TC may itself update its capability cache at shutdown. It must
+        # retain every real association and the same plugin paths.
+        assert dict(after.items("PackerPlugins")) == dict(previous.items("PackerPlugins"))
+        print("PASS: persisted associations unchanged across offline upgrade", flush=True)
+        return after_raw
+    except Exception:
+        instance.save_evidence()
+        raise
+    finally:
+        instance.stop()  # Test cleanup only; not production shutdown logic.
+
+if os.environ.get("TC_QA_OFFLINE_UPGRADE_HELPER"):
+    ini_bytes = offline_upgrade(ini_bytes)
+
 # Reuse the actual persisted INI without writing or repairing a single
 # association. Exercise independent readback in fresh TC processes.
 def installed_host(exe, root, plugin, source, target):

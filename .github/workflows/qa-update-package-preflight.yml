@@ -1,0 +1,207 @@
+name: Isolated native update package preflight
+on:
+  push:
+    branches: [work/update-package-preflight, work/live-update-integration, release/v0.21.6-staging]
+    paths:
+      - 'include/iso_wcx/update_tc_process_guard.hpp'
+      - 'qa/real_tc_inf_install.py'
+      - 'src/update_live_worker.cpp'
+      - 'include/iso_wcx/update_live_worker.hpp'
+      - 'src/wcx_updater.cpp'
+      - 'src/update_worker_run.cpp'
+      - 'include/iso_wcx/update_worker_run.hpp'
+      - 'tests/update_worker_upgrade_dll.cpp'
+      - 'src/update_worker_transport.cpp'
+      - 'include/iso_wcx/update_worker_transport.hpp'
+      - 'tests/update_worker_transport*'
+      - 'src/update_worker_package.cpp'
+      - 'include/iso_wcx/update_worker_package.hpp'
+      - 'tests/update_worker_package_windows.cpp'
+      - 'src/update_prepared_windows.cpp'
+      - 'include/iso_wcx/update_prepared_windows.hpp'
+      - 'tests/update_prepared_windows.cpp'
+      - 'src/update_package.cpp'
+      - 'src/update_transaction.cpp'
+      - 'src/update_member_windows.cpp'
+      - 'include/iso_wcx/update_member_windows.hpp'
+      - 'tests/update_member_windows.cpp'
+      - 'tests/update_journal_windows.cpp'
+      - 'CMakeLists.txt'
+      - 'include/iso_wcx/update_transaction.hpp'
+      - 'tests/update_transaction.cpp'
+      - 'include/iso_wcx/update_package.hpp'
+      - 'include/iso_wcx/update_policy.hpp'
+      - 'tests/update_package.cpp'
+      - 'tests/test_update_package.py'
+      - 'tests/test_installer_zip.py'
+      - '.github/workflows/qa-update-package-preflight.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Native ZIP preflight and exact released package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build isolated native decoder with sanitizers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -Iinclude src/update_package.cpp tests/update_package.cpp -lz -o /tmp/update-package-test
+      - name: Independent malformed and valid ZIP fixtures
+        run: |
+          ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_update_package.py /tmp/update-package-test
+      - name: Decode exact published v0.21.4 ZIP without executing any member
+        run: |
+          curl --fail --location --proto '=https' --retry 3 --max-time 120 https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.4/ISO-WCX-v0.21.4.zip -o /tmp/ISO-WCX-v0.21.4.zip
+          echo '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40  /tmp/ISO-WCX-v0.21.4.zip' | sha256sum --check --strict
+          python3 tests/test_installer_zip.py /tmp/ISO-WCX-v0.21.4.zip 0.21.4 0 0
+          ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/update-package-test /tmp/ISO-WCX-v0.21.4.zip v0.21.4
+      - name: Test offline update transaction under sanitizers
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -Iinclude src/update_transaction.cpp tests/update_transaction.cpp -o /tmp/update-transaction-test
+          ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/update-transaction-test
+  windows:
+    name: Real NTFS offline update fixture (${{ matrix.arch }})
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build isolated Windows file primitive
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+      - name: Compile test fixture only
+        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests update_worker_package_windows_tests update_worker_transport_fixture update_worker_transport_windows_tests --parallel 2
+      - name: Exercise real file operations without touching installed TC
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_fixture$'
+          if ($LASTEXITCODE -ne 0) { throw 'NTFS member fixture failed' }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_update_ntfs_journal$'
+          if ($LASTEXITCODE -ne 0) { throw 'NTFS journal crash recovery failed' }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^native_offline_worker_rundll32_transport$'
+          if ($LASTEXITCODE -ne 0) { throw 'Native rundll32 worker handoff failed' }
+      - name: Verify complete real-package offline upgrade and restart recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'ISO-WCX-v0.21.4.zip'
+          $next = Join-Path $env:RUNNER_TEMP 'ISO-WCX-v0.21.5.zip'
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.4/ISO-WCX-v0.21.4.zip' -OutFile $old -TimeoutSec 120
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.5/ISO-WCX-v0.21.5.zip' -OutFile $next -TimeoutSec 120
+          if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40') { throw 'Previous ZIP SHA256 mismatch' }
+          if ((Get-FileHash $next -Algorithm SHA256).Hash.ToLowerInvariant() -ne '14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e') { throw 'Candidate ZIP SHA256 mismatch' }
+          & build/Release/update_worker_package_windows_tests.exe $old $next
+          if ($LASTEXITCODE -ne 0) { throw 'Worker independent trust verification failed' }
+          & build/Release/update_prepared_windows_tests.exe $old $next
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-package transaction failed' }
+  real-tc-upgrade:
+    name: Real Total Commander offline upgrade (${{ matrix.arch }})
+    runs-on: windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: Win32
+            installer: tcmd115801x32.exe
+            sha256: 8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903
+            exe: TOTALCMD.EXE
+          - arch: x64
+            installer: tcmd115801x64.exe
+            sha256: e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86
+            exe: TOTALCMD64.EXE
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build exact native offline backend
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build build --config Release --target update_prepared_windows_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Prepare isolated interactive acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: interactive Windows desktop required'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-offline-upgrade'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Extract official signed Total Commander into isolated workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TC_QA_ROOT '${{ matrix.installer }}'
+          Invoke-WebRequest -Uri 'https://totalcommander.ch/115801/${{ matrix.installer }}' -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${{ matrix.sha256 }}') { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exe = @(Get-ChildItem $tc -Filter '${{ matrix.exe }}' -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Real installed TC upgrade via full-package rundll32 worker without INF or Associate
+        shell: pwsh
+        env:
+          TC_QA_VERSION: '0.21.4'
+          TC_QA_EXPECTED_SHA256: '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40'
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:TC_QA_ROOT 'ISO-WCX-v0.21.4.zip'
+          $next = Join-Path $env:TC_QA_ROOT 'ISO-WCX-v0.21.5.zip'
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.4/ISO-WCX-v0.21.4.zip' -OutFile $old -TimeoutSec 120
+          Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.5/ISO-WCX-v0.21.5.zip' -OutFile $next -TimeoutSec 120
+          if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:TC_QA_EXPECTED_SHA256) { throw 'Previous ZIP SHA256 mismatch' }
+          if ((Get-FileHash $next -Algorithm SHA256).Hash.ToLowerInvariant() -ne '14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e') { throw 'Candidate ZIP SHA256 mismatch' }
+          $env:TC_QA_OFFLINE_UPGRADE_HELPER = (Resolve-Path 'build/Release/update_prepared_windows_tests.exe').Path
+          $key = 'HKCU:\Software\ISO-WCX\Updates'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name AutoCheck -Value 0 -PropertyType DWord -Force | Out-Null
+          python -m py_compile qa/real_tc_inf_install.py
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid QA script' }
+          python -u qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'acceptance') $old (Resolve-Path qa).Path
+          if ($LASTEXITCODE -ne 0) { throw 'Real offline upgrade failed' }
+      - name: Retain test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-offline-upgrade-${{ matrix.arch }}-evidence
+          path: |
+            ${{ runner.temp }}/iso-wcx-offline-upgrade/**/window*.png
+            ${{ runner.temp }}/iso-wcx-offline-upgrade/**/operations.jsonl
+          if-no-files-found: warn
+          retention-days: 14
