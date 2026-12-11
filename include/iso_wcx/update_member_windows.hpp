@@ -5,6 +5,7 @@
 #include <memory>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -38,11 +39,16 @@ class WindowsInstallationLock {
 public:
     explicit WindowsInstallationLock(const std::filesystem::path& install);
     ~WindowsInstallationLock();
+    // Identity of the pinned NTFS directory, not an unchecked path string.
+    std::string identity() const;
     WindowsInstallationLock(const WindowsInstallationLock&)=delete;
     WindowsInstallationLock& operator=(const WindowsInstallationLock&)=delete;
 };
 
-// Phase-only journal in a dedicated trusted, already-created NTFS workspace.
+// Phase journal in a dedicated trusted, already-created NTFS workspace.
+// An optional immutable binding ties the journal to a specific installation
+// and independently verified old/new plan. Empty bindings are reserved for
+// phase-only tests; production package transactions always supply one.
 // Caller must hold an installation-wide exclusive lock and retain separately
 // authenticated, durable old/new member records before creating the journal.
 // This class serializes access to THIS journal, not all TC installations.
@@ -53,7 +59,8 @@ class WindowsUpdateJournal {
     std::unique_ptr<Impl> impl_;
 public:
     enum class Open { create, recover };
-    WindowsUpdateJournal(const std::filesystem::path& workspace, Open mode);
+    WindowsUpdateJournal(const std::filesystem::path& workspace, Open mode,
+                         std::string_view binding = {});
     ~WindowsUpdateJournal();
     WindowsUpdateJournal(const WindowsUpdateJournal&)=delete;
     WindowsUpdateJournal& operator=(const WindowsUpdateJournal&)=delete;

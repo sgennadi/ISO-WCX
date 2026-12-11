@@ -85,7 +85,8 @@ void open_directory(Handle& guard,const fs::path& root) {
          (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)==0,
          "unsafe pinned update directory");
 }
-MemberBytes read_member(Handle& file,const fs::path& path,bool mutate) {
+MemberBytes read_member(Handle& file,const fs::path& path,bool mutate,
+                        std::size_t limit=max_size) {
     file.reset(CreateFileW(path.c_str(),GENERIC_READ|(mutate?DELETE:0),
         FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(!file.valid()) {
@@ -99,7 +100,7 @@ MemberBytes read_member(Handle& file,const fs::path& path,bool mutate) {
          !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
          info.nNumberOfLinks==1,"unsafe update member type or hard link");
     const auto size=(static_cast<std::uint64_t>(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
-    need(size<=max_size,"update member exceeds size limit");
+    need(size<=limit,"update member exceeds size limit");
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
     DWORD got=0;
     if(!bytes.empty() && (!ReadFile(file.get(),bytes.data(),
@@ -188,6 +189,7 @@ void change_offline_member(const fs::path& directory,std::wstring_view name,
 struct WindowsInstallationLock::Impl {
     std::vector<std::unique_ptr<Handle>> pins;
     Handle lock;
+    std::string directory_identity;
     explicit Impl(const fs::path& install) {
         const auto root=checked_root(install);
         std::vector<fs::path> chain;
@@ -203,6 +205,16 @@ struct WindowsInstallationLock::Impl {
             pins.push_back(std::move(guard));
         }
         (void)checked_root(root);
+        FILE_ID_INFO identity{};
+        if(!GetFileInformationByHandleEx(pins.back()->get(),FileIdInfo,
+                                          &identity,sizeof(identity)))
+            fail("cannot read pinned NTFS installation identity");
+        directory_identity=std::to_string(identity.VolumeSerialNumber)+":";
+        constexpr char digits[]="0123456789abcdef";
+        for(unsigned char byte:identity.FileId.Identifier) {
+            directory_identity+=digits[byte>>4];
+            directory_identity+=digits[byte&15];
+        }
         lock.reset(CreateFileW((root/L".iso-wcx-update.lock").c_str(),
             GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,
             FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
@@ -219,12 +231,19 @@ struct WindowsInstallationLock::Impl {
 WindowsInstallationLock::WindowsInstallationLock(const fs::path& install):
     impl_(std::make_unique<Impl>(install)){}
 WindowsInstallationLock::~WindowsInstallationLock()=default;
+std::string WindowsInstallationLock::identity() const{return impl_->directory_identity;}
 
 struct WindowsUpdateJournal::Impl {
     fs::path root;
     Handle guard,lock;
     static constexpr std::wstring_view marker=L"phase.v1";
-    explicit Impl(const fs::path& workspace,Open mode):root(checked_root(workspace)) {
+    static constexpr std::wstring_view binding_name=L"binding.v1";
+    MemberBytes expected_binding;
+    explicit Impl(const fs::path& workspace,Open mode,std::string_view binding):
+        root(checked_root(workspace)) {
+        need(binding.size()<=4096,"oversized transaction binding");
+        if(!binding.empty())
+            expected_binding=std::vector<std::uint8_t>(binding.begin(),binding.end());
         open_directory(guard,root);
         const auto file=root/L"phase.lock";
         lock.reset(CreateFileW(file.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
@@ -238,7 +257,22 @@ struct WindowsUpdateJournal::Impl {
              info.nNumberOfLinks==1 && info.nFileSizeLow==0 && info.nFileSizeHigh==0,
              "unsafe phase lock file");
         if(mode==Open::create) {
-            need(!read_marker(),"phase journal already exists");
+            need(!read_marker() && !read_binding(),"phase journal already exists");
+            // Bind the immutable, independently verified plan BEFORE
+            // creating the prepared marker. A partial binding without a
+            // prepared marker cannot authorize installation or recovery.
+            if(expected_binding) {
+                Handle file(CreateFileW((root/fs::path(binding_name)).c_str(),
+                    GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+                if(!file.valid())fail("cannot create transaction binding");
+                DWORD written=0;
+                const auto bytes=static_cast<DWORD>(expected_binding->size());
+                if(!WriteFile(file.get(),expected_binding->data(),bytes,&written,nullptr) ||
+                   written!=bytes || !FlushFileBuffers(file.get()))
+                    fail("cannot persist transaction binding");
+                file.reset();
+            }
+            verify_binding();
             // Backups and authenticated replacement records must be durable
             // BEFORE this first marker is created, as required by the caller.
             write_marker(UpdatePhase::prepared,std::nullopt);
@@ -261,7 +295,16 @@ struct WindowsUpdateJournal::Impl {
         Handle file;
         return read_member(file,root/fs::path(marker),false);
     }
+    MemberBytes read_binding() const {
+        Handle file;
+        return read_member(file,root/fs::path(binding_name),false,4096);
+    }
+    void verify_binding() const {
+        need(read_binding()==expected_binding,
+             "transaction binding differs from verified installation and plan");
+    }
     UpdatePhase phase() const {
+        verify_binding();
         const auto bytes=read_marker();
         for(auto p:{UpdatePhase::prepared,UpdatePhase::applying,
                     UpdatePhase::committed,UpdatePhase::rolled_back})
@@ -294,6 +337,7 @@ struct WindowsUpdateJournal::Impl {
         readback(stage,bytes);
         // Trusted workspace and the exclusive lock are prerequisites.
         // No overwrite of an unexpected marker or unvalidated path.
+        verify_binding();
         need(read_marker()==expected,"phase marker changed before commit");
         const DWORD flags=MOVEFILE_WRITE_THROUGH |
             (expected?MOVEFILE_REPLACE_EXISTING:0u);
@@ -312,8 +356,8 @@ struct WindowsUpdateJournal::Impl {
     }
 };
 
-WindowsUpdateJournal::WindowsUpdateJournal(const fs::path& workspace,Open mode)
-    :impl_(std::make_unique<Impl>(workspace,mode)){}
+WindowsUpdateJournal::WindowsUpdateJournal(const fs::path& workspace,Open mode,
+    std::string_view binding):impl_(std::make_unique<Impl>(workspace,mode,binding)){}
 WindowsUpdateJournal::~WindowsUpdateJournal()=default;
 UpdatePhase WindowsUpdateJournal::phase() const{return impl_->phase();}
 void WindowsUpdateJournal::persist(UpdatePhase next){impl_->persist(next);}

@@ -204,7 +204,36 @@ int wmain(int argc,wchar_t** argv){
                 need(refused,"hardlinked installation lock accepted");
                 fs::remove(alias);
                 {WindowsInstallationLock reopened(root/L"installed");}
-                std::cout<<"PASS: install-wide cross-process lock, reopen and hardlink refusal\\n";
+                std::cout<<"PASS: install-wide cross-process lock, reopen and hardlink refusal\n";
+            }
+            if(scenario==0) {
+                const auto other=root/L"other-install";
+                need(fs::create_directory(other),"cannot create second install fixture");
+                for(const auto& m:p)
+                    change_offline_member(other,m.name,std::nullopt,m.original);
+                bool refused=false;
+                try {WindowsPreparedPackage wrong(other,root/L"recovery",p,
+                        WindowsPreparedPackage::Open::recover);}
+                catch(const std::runtime_error&){refused=true;}
+                need(refused,"recovery accepted a different installation");
+                for(const auto& m:p)
+                    need(read_offline_member(other,m.name)==m.original,
+                         "wrong-install recovery modified a member");
+                fs::remove_all(other);
+                const auto binding=root/L"recovery"/L"journal"/L"binding.v1";
+                const auto saved=read(binding);
+                {std::ofstream out(binding,std::ios::binary|std::ios::trunc);
+                 out<<"tampered binding";}
+                refused=false;
+                try {WindowsPreparedPackage wrong(root/L"installed",root/L"recovery",p,
+                        WindowsPreparedPackage::Open::recover);}
+                catch(const std::runtime_error&){refused=true;}
+                need(refused,"tampered binding accepted");
+                {std::ofstream out(binding,std::ios::binary|std::ios::trunc);
+                 out.write(reinterpret_cast<const char*>(saved.data()),
+                           static_cast<std::streamsize>(saved.size()));}
+                verify(root,p,false);
+                std::cout<<"PASS: wrong-install and tampered journal binding refused without changing files\n";
             }
             if(scenario!=0)spawn(root,a,b);
             if(scenario==2) {

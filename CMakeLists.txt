@@ -521,7 +521,7 @@ if(BUILD_TESTING)
       src/update_prepared_windows.cpp src/update_package.cpp
       src/update_member_windows.cpp src/update_transaction.cpp)
     target_include_directories(update_prepared_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_link_libraries(update_prepared_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET})
+    target_link_libraries(update_prepared_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
   endif()
 endif()
 
