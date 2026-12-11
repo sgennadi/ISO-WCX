@@ -187,7 +187,7 @@ def install():
                               if w.class_name().upper() == "TTOTAL_CMD"}
             assert before_windows == {instance.main.handle}, "not an isolated TC desktop"
             subprocess.run([helper, str(exe), str(selected_zip)], check=True, timeout=15)
-            def selected():
+            def verified_zip_selected():
                 if not instance.main.is_enabled() or instance.query(1000) != 1:
                     return False
                 # Use TC itself to query the exact selected full path.
@@ -213,9 +213,9 @@ def install():
                     return actual.strip().strip('"').casefold() == str(selected_zip).casefold()
                 except RuntimeError:
                     return False
-            h.wait_for("native Update handoff selects exact ZIP outside archive", selected, 30)
+            h.wait_for("native Update handoff selects exact ZIP outside archive", verified_zip_selected, 30)
             time.sleep(2)
-            assert selected(), "selected ZIP changed after handoff"
+            assert verified_zip_selected(), "selected ZIP changed after handoff"
             after_windows = {w.handle for w in h.DESK.windows(visible_only=True)
                              if w.class_name().upper() == "TTOTAL_CMD"}
             assert after_windows == before_windows, "Update opened an extra TC instance"
