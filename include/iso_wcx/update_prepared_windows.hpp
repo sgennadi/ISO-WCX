@@ -21,6 +21,15 @@ VerifiedUpgradePlan make_verified_upgrade_plan(
     const std::vector<PackageMember>& candidate,
     const std::set<std::string>& installed_names,bool active_x64);
 
+// Reconstruct a lost plan from separately authenticated old/new packages
+// and the retained staging directories. No installed writes. A presence
+// set inferred from staging is NOT authoritative until the journal's
+// immutable installation/plan binding has also been checked by Open::recover.
+VerifiedUpgradePlan reconstruct_verified_upgrade_plan(
+    const std::vector<PackageMember>& previous,
+    const std::vector<PackageMember>& candidate,
+    const std::filesystem::path& workspace,bool active_x64);
+
 // Composes the native member and phase primitives into a complete
 // package transaction. The caller must supply an independently verified,
 // immutable plan (including the original presence set) on every reopen,

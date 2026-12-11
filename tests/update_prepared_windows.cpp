@@ -182,6 +182,28 @@ int wmain(int argc,wchar_t** argv){
             catch(const std::runtime_error&){return 77;}
             return 2;
         }
+        if(argc==5 && std::wstring_view(argv[1])==L"--recover") {
+            // No surviving plan in memory from the interrupted process.
+            // Freshly verify the exact pinned releases, reconstruct the
+            // original installed subset, and recover ONLY the journal's
+            // own installation. The fixture cannot operate on user paths.
+            const fs::path root(argv[2]);check_root(root);
+            const ApprovedUpgrade approved{"v0.21.4","v0.21.5",
+                "3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40",
+                "14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e",true};
+            const auto old_zip=read(argv[3]),new_zip=read(argv[4]);
+            const auto manifest=[](std::string_view tag,std::string_view digest){
+                const auto s=std::string(digest)+"  ISO-WCX-"+std::string(tag)+".zip\n";
+                return std::vector<std::uint8_t>(s.begin(),s.end());
+            };
+            const auto a=manifest(approved.previous_tag,approved.previous_sha256);
+            const auto b=manifest(approved.candidate_tag,approved.candidate_sha256);
+            const auto result=recover_verified_worker_upgrade(
+                {approved,{old_zip,a,{}},{new_zip,b,{}}},
+                {root/L"installed",root/L"recovery","v0.21.4","",x64});
+            need(result.outcome==WorkerRunOutcome::rolled_back,result.detail.c_str());
+            return 77;
+        }
         if(argc==5 && std::wstring_view(argv[1])==L"--interrupt") {
             fs::path root(argv[2]);check_root(root);
             auto p=plan(argv[3],argv[4]);
@@ -279,6 +301,14 @@ int wmain(int argc,wchar_t** argv){
                 // Restore fixture backup solely for a second valid recovery.
                 const MemberBytes corrupt=std::vector<std::uint8_t>{'t','a','m','p','e','r','e','d'};
                 change_offline_member(root/L"recovery"/L"old",it->name,corrupt,it->original);
+            }
+            if(scenario!=0) {
+                // Deliberately leave all recovery to a newly started
+                // process. It receives paths to the pinned old/new ZIPs,
+                // but no serialized plan, presence list or installed bytes.
+                spawn(root,a,b,L"--recover");
+                verify(root,p,false);
+                std::cout<<"PASS: new process reconstructed verified plan and restored interrupted update\n";
             }
             {
                 WindowsPreparedPackage txn(root/L"installed",root/L"recovery",p,
