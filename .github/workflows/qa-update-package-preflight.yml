@@ -5,6 +5,9 @@ on:
     paths:
       - 'include/iso_wcx/update_tc_process_guard.hpp'
       - 'qa/real_tc_inf_install.py'
+      - 'src/update_worker_package.cpp'
+      - 'include/iso_wcx/update_worker_package.hpp'
+      - 'tests/update_worker_package_windows.cpp'
       - 'src/update_prepared_windows.cpp'
       - 'include/iso_wcx/update_prepared_windows.hpp'
       - 'tests/update_prepared_windows.cpp'
@@ -68,7 +71,7 @@ jobs:
       - name: Build isolated Windows file primitive
         run: cmake -S . -B build -G "Visual Studio 18 2026" -A ${{ matrix.arch }} -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
       - name: Compile test fixture only
-        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests --parallel 2
+        run: cmake --build build --config Release --target update_member_windows_tests update_journal_windows_tests update_prepared_windows_tests update_worker_package_windows_tests --parallel 2
       - name: Exercise real file operations without touching installed TC
         shell: pwsh
         run: |
@@ -86,6 +89,8 @@ jobs:
           Invoke-WebRequest -Uri 'https://github.com/sgennadi/ISO-WCX/releases/download/v0.21.5/ISO-WCX-v0.21.5.zip' -OutFile $next -TimeoutSec 120
           if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40') { throw 'Previous ZIP SHA256 mismatch' }
           if ((Get-FileHash $next -Algorithm SHA256).Hash.ToLowerInvariant() -ne '14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e') { throw 'Candidate ZIP SHA256 mismatch' }
+          & build/Release/update_worker_package_windows_tests.exe $old $next
+          if ($LASTEXITCODE -ne 0) { throw 'Worker independent trust verification failed' }
           & build/Release/update_prepared_windows_tests.exe $old $next
           if ($LASTEXITCODE -ne 0) { throw 'Exact-package transaction failed' }
   real-tc-upgrade:

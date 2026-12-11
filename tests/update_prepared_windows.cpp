@@ -1,6 +1,7 @@
 // Disposable CI-only transaction using the exact released package bytes.
 #include "iso_wcx/update_prepared_windows.hpp"
 #include "iso_wcx/update_tc_process_guard.hpp"
+#include "iso_wcx/update_worker_package.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,8 +25,20 @@ std::vector<std::uint8_t> read(const fs::path& p) {
 }
 VerifiedUpgradePlan plan(const fs::path& a,const fs::path& b) {
     // The workflow independently pins both immutable ZIP SHA-256 digests.
-    auto old=decode_stable_package(read(a),"v0.21.4");
-    auto next=decode_stable_package(read(b),"v0.21.5");
+    const ApprovedUpgrade approved{"v0.21.4","v0.21.5",
+        "3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40",
+        "14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e",true};
+    const auto old_zip=read(a),new_zip=read(b);
+    const auto make_manifest=[](std::string_view tag,std::string_view digest){
+        const auto s=std::string(digest)+"  ISO-WCX-"+std::string(tag)+".zip\n";
+        return std::vector<std::uint8_t>(s.begin(),s.end());
+    };
+    const auto old_manifest=make_manifest(approved.previous_tag,approved.previous_sha256);
+    const auto new_manifest=make_manifest(approved.candidate_tag,approved.candidate_sha256);
+    auto verified=verify_worker_packages(approved,"v0.21.4","",
+        {old_zip,old_manifest,{}},{new_zip,new_manifest,{}});
+    auto& old=verified.previous;
+    auto& next=verified.candidate;
     std::set<std::string> installed;
     for(const auto& m:old) {
         if(m.name==(x64?"ISO-WCX.wcx":"ISO-WCX.wcx64") ||
@@ -121,8 +134,20 @@ int install_real_fixture(const fs::path& a,const fs::path& b) {
         std::cout<<"BLOCKED: running Total Commander; no installation changes\n";
         return 10;
     }
-    auto old=decode_stable_package(read(a),"v0.21.4");
-    auto next=decode_stable_package(read(b),"v0.21.5");
+    const ApprovedUpgrade approved{"v0.21.4","v0.21.5",
+        "3af30518a3974e98c74bd59c94808c1e477fba5ebbe62f144e3d238c4a7fac40",
+        "14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e",true};
+    const auto old_zip=read(a),new_zip=read(b);
+    const auto make_manifest=[](std::string_view tag,std::string_view digest){
+        const auto s=std::string(digest)+"  ISO-WCX-"+std::string(tag)+".zip\n";
+        return std::vector<std::uint8_t>(s.begin(),s.end());
+    };
+    const auto old_manifest=make_manifest(approved.previous_tag,approved.previous_sha256);
+    const auto new_manifest=make_manifest(approved.candidate_tag,approved.candidate_sha256);
+    auto verified=verify_worker_packages(approved,"v0.21.4","",
+        {old_zip,old_manifest,{}},{new_zip,new_manifest,{}});
+    auto& old=verified.previous;
+    auto& next=verified.candidate;
     std::set<std::string> installed;
     for(const auto& m:old) {
         std::wstring name(m.name.begin(),m.name.end());
