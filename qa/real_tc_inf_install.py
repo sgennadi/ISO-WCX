@@ -306,6 +306,74 @@ def install():
 
 installed, ini_bytes = install()
 
+def offline_upgrade(ini_bytes):
+    helper = Path(os.environ["TC_QA_OFFLINE_UPGRADE_HELPER"]).resolve()
+    next_zip = ROOT.parent / "ISO-WCX-v0.21.5.zip"
+    next_digest = "14048c39bd994e46d45222f75dbfb0f144f7ff0a1656a69d989f338fcd8c0c7e"
+    assert candidate_version == "0.21.4" and h.digest(next_zip) == next_digest
+    assert ROOT.parent == Path(os.environ["RUNNER_TEMP"]).resolve() / "iso-wcx-offline-upgrade"
+    assert installed == exe.parent / "plugins" / "wcx" / "ISO-WCX"
+    src = ROOT / "live-source"
+    src.mkdir()
+    image = ROOT / "live.iso"
+    image.write_bytes(h.fixture(joliet=True) + bytes(9*h.B))
+    instance = CleanHost(exe, ROOT / "live-host", src, image, ini_bytes)
+    # Preserve a real installed directory, including an unrelated file.
+    foreign = installed / "foreign-plugin.wcx"
+    foreign.write_bytes(b"unrelated fixture sentinel")
+    before = {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+    command = [str(helper), "--install-real", str(archive), str(next_zip)]
+    try:
+        instance.startup()
+        print("PASS: previous WCX loaded by real TC", flush=True)
+        # Assert the worker refuses while TC still owns the old DLL.
+        blocked = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        assert blocked.returncode == 10 and "BLOCKED:" in blocked.stdout, (blocked.stdout, blocked.stderr)
+        assert not (ROOT.parent / "recovery").exists()
+        assert before == {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+        # Graceful close: no force-termination on the acceptance path.
+        h.post(instance.main.handle, 0x10)
+        assert instance.proc.wait(timeout=30) == 0, "TC did not close cleanly"
+        raw = instance.ini.read_bytes()
+        ini_digest = h.digest(instance.ini)
+        previous = parse_ini(raw)
+        subprocess.run(command, check=True, timeout=180)
+        assert h.digest(instance.ini) == ini_digest, "offline upgrade changed active INI"
+        assert foreign.read_bytes() == b"unrelated fixture sentinel"
+        with zipfile.ZipFile(next_zip) as z:
+            for name in before:
+                if name != foreign.name:
+                    assert (installed / name).read_bytes() == z.read(name), name
+        assert {p.name for p in installed.iterdir() if p.is_file()} == set(before)
+        # Relaunch the original executable with the SAME saved INI and
+        # target. Startup rejects any unexpected modal, including Associate.
+        os.environ["TC_QA_VERSION"] = "0.21.5"
+        instance.env["TC_QA_VERSION"] = "0.21.5"
+        instance.main = None
+        instance.proc = subprocess.Popen(
+            [str(exe), "/N", f"/I={instance.ini}", f"/F={instance.root / 'wcx_ftp.ini'}",
+             f"/L={src}", f"/R={image}"], env=instance.env)
+        instance.startup()
+        assert h.digest(next_zip) == next_digest
+        print("PASS: updated WCX loaded in original TC with same INI, no Associate", flush=True)
+        h.post(instance.main.handle, 0x10)
+        assert instance.proc.wait(timeout=30) == 0, "updated TC did not close cleanly"
+        after_raw = instance.ini.read_bytes()
+        after = parse_ini(after_raw)
+        # TC may itself update its capability cache at shutdown. It must
+        # retain every real association and the same plugin paths.
+        assert dict(after.items("PackerPlugins")) == dict(previous.items("PackerPlugins"))
+        print("PASS: persisted associations unchanged across offline upgrade", flush=True)
+        return after_raw
+    except Exception:
+        instance.save_evidence()
+        raise
+    finally:
+        instance.stop()  # Test cleanup only; not production shutdown logic.
+
+if os.environ.get("TC_QA_OFFLINE_UPGRADE_HELPER"):
+    ini_bytes = offline_upgrade(ini_bytes)
+
 # Reuse the actual persisted INI without writing or repairing a single
 # association. Exercise independent readback in fresh TC processes.
 def installed_host(exe, root, plugin, source, target):

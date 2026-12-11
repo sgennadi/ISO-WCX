@@ -1,5 +1,6 @@
 // Disposable CI-only transaction using the exact released package bytes.
 #include "iso_wcx/update_prepared_windows.hpp"
+#include "iso_wcx/update_tc_process_guard.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -84,8 +85,71 @@ void spawn(const fs::path& root,const fs::path& a,const fs::path& b){
     need(ok && code==77,"child did not reach interruption");
 }
 }
+// Only the isolated official-TC installation in this exact CI directory.
+// No general-purpose production installer CLI is supplied.
+namespace {
+fs::path real_fixture_root() {
+    wchar_t ci[16]{},runner[32768]{};
+    need(GetEnvironmentVariableW(L"GITHUB_ACTIONS",ci,16)==4 &&
+         std::wstring_view(ci)==L"true","real install fixture requires GitHub Actions");
+    const auto n=GetEnvironmentVariableW(L"RUNNER_TEMP",runner,32768);
+    need(n>0 && n<32768,"runner temp unavailable");
+    auto root=fs::path(runner)/L"iso-wcx-offline-upgrade";
+    need(root.is_absolute() && root==root.lexically_normal() && fs::is_directory(root),
+         "invalid real install fixture root");
+    return root;
+}
+struct GuardedPackage final:OfflineUpdateBackend {
+    WindowsPreparedPackage& b;
+    explicit GuardedPackage(WindowsPreparedPackage& value):b(value){}
+    std::size_t member_count()const override{return b.member_count();}
+    UpdatePhase phase()override{require_tc_stopped();return b.phase();}
+    void persist(UpdatePhase p)override{require_tc_stopped();b.persist(p);}
+    MemberState observe(std::size_t i)override{require_tc_stopped();return b.observe(i);}
+    void replace(std::size_t i)override{require_tc_stopped();b.replace(i);}
+    void restore(std::size_t i)override{require_tc_stopped();b.restore(i);}
+};
+int install_real_fixture(const fs::path& a,const fs::path& b) {
+    const auto root=real_fixture_root();
+    const auto install=root/L"totalcmd"/L"plugins"/L"wcx"/L"ISO-WCX";
+    const auto workspace=root/L"recovery";
+    need(a==root/L"ISO-WCX-v0.21.4.zip" && b==root/L"ISO-WCX-v0.21.5.zip",
+         "fixture accepts only pinned release archives");
+    // Refuse BEFORE any backup creation or installed-member inspection.
+    if(total_commander_running()) {
+        std::cout<<"BLOCKED: running Total Commander; no installation changes\n";
+        return 10;
+    }
+    auto old=decode_stable_package(read(a),"v0.21.4");
+    auto next=decode_stable_package(read(b),"v0.21.5");
+    std::set<std::string> installed;
+    for(const auto& m:old) {
+        std::wstring name(m.name.begin(),m.name.end());
+        const auto actual=read_offline_member(install,name);
+        if(actual) {
+            need(*actual==m.bytes,"real installed member differs from old package");
+            installed.insert(m.name);
+        }
+    }
+    auto p=make_verified_upgrade_plan(old,next,installed,x64);
+    require_tc_stopped();
+    need(fs::create_directory(workspace),"recovery workspace already exists");
+    // A unique workspace is sufficient in this disposable, single-runner
+    // test; the production worker must also implement an install-wide lock.
+    WindowsPreparedPackage txn(install,workspace,p,WindowsPreparedPackage::Open::prepare);
+    GuardedPackage guarded(txn);
+    const auto result=apply_offline_update(guarded);
+    need(result.outcome==UpdateOutcome::committed,result.detail.c_str());
+    for(const auto& m:p)
+        need(read_offline_member(install,m.name)==m.replacement,"real installed readback mismatch");
+    std::cout<<"PASS: exact real TC installed-member transaction, no INF or association wizard\n";
+    return 0;
+}
+}
 int wmain(int argc,wchar_t** argv){
     try{
+        if(argc==4 && std::wstring_view(argv[1])==L"--install-real")
+            return install_real_fixture(argv[2],argv[3]);
         if(argc==5 && std::wstring_view(argv[1])==L"--interrupt") {
             fs::path root(argv[2]);check_root(root);
             auto p=plan(argv[3],argv[4]);
