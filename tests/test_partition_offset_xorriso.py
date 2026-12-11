@@ -178,6 +178,8 @@ def main(editor: str, xorriso: str) -> None:
             untouched = b"independent unchanged file"
             (source/logical).write_bytes(marker)
             (source/"data/unchanged.txt").write_bytes(untouched)
+            (source/"data/README").write_bytes(b"extensionless Dell payload")
+            (source/"data/firmware").write_bytes(b"extensionless second payload")
             # Long RR name exercises real mastering metadata.
             (source/"data"/("long-"+"x"*180+".txt")).write_bytes(b"long name")
             image = root/(mode+".iso")
@@ -233,6 +235,9 @@ def main(editor: str, xorriso: str) -> None:
                 image.write_bytes(original)
             partition = root/(mode+"-partition.iso")
             partition_image(original, partition)
+            # Independently mastered ISO9660 includes NAME.;1 aliases
+            # for extensionless files; prove this regression really exists.
+            assert b"README.;1" in original
             at, fields = target_records(original, marker)
             assert extract(xorriso, image, logical, root) == marker
             assert extract(xorriso, partition, logical, root) == marker
@@ -284,6 +289,22 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso, view, "data/unchanged.txt", root) == untouched
                 current = replacement
                 no_workspace_leak(root)
+            # Replacing a file with no extension must work as well;
+            # the literal ISO identifier stays byte-for-byte unchanged.
+            ext_at, ext_fields = target_records(image.read_bytes(),
+                                                 b"extensionless Dell payload")
+            before = image.read_bytes()
+            replacement = b"R"*len(b"extensionless Dell payload")
+            incoming.write_bytes(replacement)
+            execute(editor, image, "add", "data/README", incoming)
+            expected = bytearray(before)
+            expected[ext_at:ext_at+len(replacement)] = replacement
+            assert len(ext_fields)==4 and image.read_bytes()==expected
+            partition_image(expected, partition)
+            for view in (image, partition):
+                assert extract(xorriso, view, "data/README", root)==replacement
+                assert extract(xorriso, view, "data/firmware", root)==b"extensionless second payload"
+            no_workspace_leak(root)
             if appended:
                 # Dell's long firmware names can differ between Rock Ridge
                 # and Joliet. Resolve by extent ownership rather than
