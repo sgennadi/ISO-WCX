@@ -2,6 +2,7 @@
 #include "iso_wcx/update_prepared_windows.hpp"
 #include "iso_wcx/update_tc_process_guard.hpp"
 #include "iso_wcx/update_worker_package.hpp"
+#include "iso_wcx/update_worker_run.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -113,20 +114,8 @@ fs::path real_fixture_root() {
          "invalid real install fixture root");
     return root;
 }
-struct GuardedPackage final:OfflineUpdateBackend {
-    WindowsPreparedPackage& b;
-    explicit GuardedPackage(WindowsPreparedPackage& value):b(value){}
-    std::size_t member_count()const override{return b.member_count();}
-    UpdatePhase phase()override{require_tc_stopped();return b.phase();}
-    void persist(UpdatePhase p)override{require_tc_stopped();b.persist(p);}
-    MemberState observe(std::size_t i)override{require_tc_stopped();return b.observe(i);}
-    void replace(std::size_t i)override{require_tc_stopped();b.replace(i);}
-    void restore(std::size_t i)override{require_tc_stopped();b.restore(i);}
-};
-int install_real_fixture(const fs::path& a,const fs::path& b) {
+int install_real_fixture(const fs::path& a,const fs::path& b,bool authorize) {
     const auto root=real_fixture_root();
-    const auto install=root/L"totalcmd"/L"plugins"/L"wcx"/L"ISO-WCX";
-    const auto workspace=root/L"recovery";
     need(a==root/L"ISO-WCX-v0.21.4.zip" && b==root/L"ISO-WCX-v0.21.5.zip",
          "fixture accepts only pinned release archives");
     // Refuse BEFORE any backup creation or installed-member inspection.
@@ -144,38 +133,49 @@ int install_real_fixture(const fs::path& a,const fs::path& b) {
     };
     const auto old_manifest=make_manifest(approved.previous_tag,approved.previous_sha256);
     const auto new_manifest=make_manifest(approved.candidate_tag,approved.candidate_sha256);
-    auto verified=verify_worker_packages(approved,"v0.21.4","",
-        {old_zip,old_manifest,{}},{new_zip,new_manifest,{}});
-    auto& old=verified.previous;
-    auto& next=verified.candidate;
-    std::set<std::string> installed;
-    for(const auto& m:old) {
-        std::wstring name(m.name.begin(),m.name.end());
-        const auto actual=read_offline_member(install,name);
-        if(actual) {
-            need(*actual==m.bytes,"real installed member differs from old package");
-            installed.insert(m.name);
-        }
+    auto payload=encode_worker_upgrade({approved,{old_zip,old_manifest,{}},
+        {new_zip,new_manifest,{}}});
+    {
+        const auto decoded=decode_worker_upgrade(payload);
+        need(decoded.approval.candidate_tag==approved.candidate_tag &&
+             decoded.candidate.zip.size()==new_zip.size(),"worker frame roundtrip mismatch");
+        auto refuse=[](std::span<const std::uint8_t> bytes){
+            bool refused=false;
+            try{(void)decode_worker_upgrade(bytes);}catch(const std::runtime_error&){refused=true;}
+            need(refused,"malformed worker frame accepted");
+        };
+        refuse(std::span<const std::uint8_t>(payload).first(payload.size()-1));
+        payload.push_back(0);refuse(payload);payload.pop_back();
+        payload[8]=2;refuse(payload);payload[8]=1;
+        auto corrupt=payload;
+        for(unsigned i=9;i<13;++i)corrupt[i]=255;
+        refuse(corrupt);
     }
-    auto p=make_verified_upgrade_plan(old,next,installed,x64);
-    require_tc_stopped();
-    need(fs::create_directory(workspace),"recovery workspace already exists");
-    // The backend additionally owns the exclusive install-wide lock.
-    // This fixture never modifies registration or starts the updater UI.
-    WindowsPreparedPackage txn(install,workspace,p,WindowsPreparedPackage::Open::prepare);
-    GuardedPackage guarded(txn);
-    const auto result=apply_offline_update(guarded);
-    need(result.outcome==UpdateOutcome::committed,result.detail.c_str());
-    for(const auto& m:p)
-        need(read_offline_member(install,m.name)==m.replacement,"real installed readback mismatch");
-    std::cout<<"PASS: exact real TC installed-member transaction, no INF or association wizard\n";
+    wchar_t exe[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,exe,32768);
+    need(n>0 && n<32768,"cannot locate trusted CI worker fixture");
+    const auto dll=fs::path(exe).parent_path()/L"update_worker_upgrade_fixture.dll";
+    need(fs::is_regular_file(dll),"missing CI worker module");
+    auto worker=launch_update_worker(dll,payload);
+    if(!worker.wait_ready(30000)) {
+        DWORD code=0;GetExitCodeProcess(worker.process,&code);
+        throw std::runtime_error("worker preflight failed, exit="+std::to_string(code));
+    }
+    std::cout<<"WORKER_PID "<<GetProcessId(worker.process)<<std::endl;
+    if(authorize)worker.authorize();
+    // Supervisor pins the exact worker process before this parent exits.
+    need(WaitForSingleObject(worker.process,500)==WAIT_TIMEOUT,
+         "worker wrote before its parent exited");
+    Sleep(1500);
     return 0;
 }
 }
 int wmain(int argc,wchar_t** argv){
     try{
         if(argc==4 && std::wstring_view(argv[1])==L"--install-real")
-            return install_real_fixture(argv[2],argv[3]);
+            return install_real_fixture(argv[2],argv[3],true);
+        if(argc==4 && std::wstring_view(argv[1])==L"--abandon-real")
+            return install_real_fixture(argv[2],argv[3],false);
         if(argc==5 && std::wstring_view(argv[1])==L"--lock-probe") {
             fs::path root(argv[2]);check_root(root);
             try {WindowsInstallationLock competing(root/L"installed");}

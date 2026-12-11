@@ -337,7 +337,39 @@ def offline_upgrade(ini_bytes):
         raw = instance.ini.read_bytes()
         ini_digest = h.digest(instance.ini)
         previous = parse_ini(raw)
-        subprocess.run(command, check=True, timeout=180)
+        # Both packages and their proofs pass through the native immutable
+        # handoff into a real rundll32 process. No test-side DLL replacement.
+        import win32api
+        import win32event
+        def native_worker(args, expected_exit):
+            launcher = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True)
+            worker = None
+            try:
+                line = launcher.stdout.readline().strip()
+                assert re.fullmatch(r"WORKER_PID [1-9][0-9]*", line), line
+                pid = int(line.split()[1])
+                worker = win32api.OpenProcess(0x00101000, False, pid)
+                tail, _ = launcher.communicate(timeout=40)
+                assert launcher.returncode == 0, tail
+                assert win32event.WaitForSingleObject(worker, 180000) == 0, "worker did not finish"
+                result = win32process.GetExitCodeProcess(worker)
+                assert result == expected_exit, (result, expected_exit, tail)
+            finally:
+                if worker is not None:
+                    worker.Close()
+                # Fixture-only cleanup; never force-close real TC.
+                if launcher.poll() is None:
+                    launcher.kill()
+                    launcher.wait(timeout=10)
+        import win32process
+        native_worker([str(helper), "--abandon-real", str(archive), str(next_zip)], 78)
+        assert not (ROOT.parent / "recovery").exists()
+        assert before == {p.name: h.digest(p) for p in installed.iterdir() if p.is_file()}
+        assert h.digest(instance.ini) == ini_digest
+        print("PASS: full-package native worker cancelled without installed writes", flush=True)
+        native_worker(command, 77)
+        print("PASS: full-package native rundll32 worker committed offline upgrade", flush=True)
         assert h.digest(instance.ini) == ini_digest, "offline upgrade changed active INI"
         assert foreign.read_bytes() == b"unrelated fixture sentinel"
         with zipfile.ZipFile(next_zip) as z:

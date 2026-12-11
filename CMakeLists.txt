@@ -521,7 +521,19 @@ if(BUILD_TESTING)
       src/update_prepared_windows.cpp src/update_package.cpp
       src/update_member_windows.cpp src/update_transaction.cpp)
     target_include_directories(update_prepared_windows_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_sources(update_prepared_windows_tests PRIVATE src/update_worker_package.cpp)
+    target_sources(update_prepared_windows_tests PRIVATE src/update_worker_package.cpp
+      src/update_worker_transport.cpp src/update_worker_run.cpp)
+    add_library(update_worker_upgrade_fixture MODULE tests/update_worker_upgrade_dll.cpp
+      src/update_worker_run.cpp src/update_worker_transport.cpp src/update_worker_package.cpp
+      src/update_package.cpp src/update_prepared_windows.cpp src/update_member_windows.cpp
+      src/update_transaction.cpp)
+    target_include_directories(update_worker_upgrade_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(update_worker_upgrade_fixture PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
+    set_target_properties(update_worker_upgrade_fixture PROPERTIES PREFIX "")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND MSVC)
+      target_sources(update_worker_upgrade_fixture PRIVATE tests/update_worker_transport_x86.def)
+    endif()
+    add_dependencies(update_prepared_windows_tests update_worker_upgrade_fixture)
     target_link_libraries(update_prepared_windows_tests PRIVATE ${ISO_WCX_ZLIB_TARGET} bcrypt)
     add_executable(update_worker_package_windows_tests tests/update_worker_package_windows.cpp
       src/update_worker_package.cpp src/update_package.cpp)

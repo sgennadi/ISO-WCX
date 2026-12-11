@@ -5,6 +5,9 @@ on:
     paths:
       - 'include/iso_wcx/update_tc_process_guard.hpp'
       - 'qa/real_tc_inf_install.py'
+      - 'src/update_worker_run.cpp'
+      - 'include/iso_wcx/update_worker_run.hpp'
+      - 'tests/update_worker_upgrade_dll.cpp'
       - 'src/update_worker_transport.cpp'
       - 'include/iso_wcx/update_worker_transport.hpp'
       - 'tests/update_worker_transport*'
@@ -166,7 +169,7 @@ jobs:
           if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
           Get-FileHash $exe[0].FullName -Algorithm SHA256
           "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Real installed TC upgrade without INF or Associate
+      - name: Real installed TC upgrade via full-package rundll32 worker without INF or Associate
         shell: pwsh
         env:
           TC_QA_VERSION: '0.21.4'
