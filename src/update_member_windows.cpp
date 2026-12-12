@@ -1,5 +1,8 @@
 #include "iso_wcx/update_member_windows.hpp"
 #ifdef _WIN32
+#if defined(_MSC_VER) && !defined(_CPPUNWIND)
+#error ISO-WCX offline transactions require C++ stack unwinding (/EHsc)
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
