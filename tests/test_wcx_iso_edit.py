@@ -15,6 +15,7 @@ from test_images import B
 from test_iso_edit import (fixture, emulated_boot_fixture, read_image,
                            rrip_hybrid_fixture, partition_offset_fixture, validate_path_tables)
 from test_udf_bridge_edit import descriptor_bridge
+from test_partition_offset_xorriso import target_records
 
 
 def main(plugin, runner):
@@ -144,7 +145,34 @@ def main(plugin, runner):
         assert edit("pack","OFFSET-NEW.TXT")==0
         assert len(image.read_bytes())==len(original_offset)
         assert image.read_bytes()[:35*B]==original_offset[:35*B]
-        assert read_image(image,True)["OFFSET-NEW.TXT"]==b"WCX partition-offset creation"
+        # This bootable fixture has its first Joliet descriptor at LBA
+        # 18, not 17 (which is El Torito). The ordinary read_image helper
+        # assumes a nonbootable descriptor sequence. Independently walk
+        # all four trees, using their actual descriptors and LBA bases.
+        payload=b"WCX partition-offset creation"
+        updated_offset=image.read_bytes()
+        payload_at,fields=target_records(updated_offset,payload)
+        assert len(fields)==4 and len(set(fields))==4
+        assert payload_at==64*B
+        primary_names=[]
+        joliet_names=[]
+        for index,field in enumerate(fields):
+            length=updated_offset[field+22]
+            ident=updated_offset[field+23:field+23+length]
+            if index%2==0:
+                primary_names.append(ident.decode("ascii"))
+            else:
+                joliet_names.append(ident.decode("utf-16-be"))
+        assert len(primary_names)==2 and primary_names[0]==primary_names[1]
+        assert joliet_names==["OFFSET-NEW.TXT;1"]*2
+        expected_offset=bytearray(original_offset)
+        expected_offset[payload_at:payload_at+len(payload)]=payload
+        for directory in (40,41,42,43):
+            start=directory*B
+            expected_offset[start:start+B]=updated_offset[start:start+B]
+        assert updated_offset==expected_offset
+        old_at,old_fields=target_records(updated_offset,b"world")
+        assert old_at==60*B and len(old_fields)==4
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,
