@@ -590,6 +590,35 @@ def main(editor: str, xorriso: str) -> None:
                         assert extract(xorriso,view,logical,root)==replacement
                         assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
                     no_workspace_leak(root)
+                # Repeated add/delete cycles after directory retirement
+                # must preserve old nonzero data and use only the suffix.
+                previous_at=None
+                for index in range(2):
+                    name=f"data/cycle-{index}.txt"
+                    payload=f"independent retired payload {index}".encode()
+                    incoming.write_bytes(payload)
+                    before=image.read_bytes()
+                    execute(editor,image,"add",name,incoming)
+                    added=image.read_bytes()
+                    at,_=target_records(added,payload)
+                    if previous_at is not None:
+                        assert at>=previous_at+B
+                    assert not any(before[at:at+B])
+                    partition_image(added,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,logical,root)==replacement
+                    execute(editor,image,"delete",name)
+                    retired=image.read_bytes()
+                    assert retired[at:at+B]==added[at:at+B]
+                    if previous_at is not None:
+                        assert retired[previous_at:previous_at+B]==before[previous_at:previous_at+B]
+                    previous_at=at
+                    partition_image(retired,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root) is None
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
         path_table_growth(editor,xorriso,root)
         directory_growth(editor,xorriso,root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")

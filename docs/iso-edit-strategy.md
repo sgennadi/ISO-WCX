@@ -495,8 +495,10 @@ when the replacement no longer fits its old allocation. The writer
 updates the both-endian LBA and length in all absolute and relative
 Primary/Joliet records. Allocation begins after every known payload,
 directory, path table, SUSP continuation, boot extent and protected
-partition intersecting the shortest declared view. The entire candidate
-tail must be zero and at most 256 MiB; no interior holes are inferred.
+partition intersecting the shortest declared view. The candidate tail
+is bounded to 256 MiB. A backwards scan locates its contiguous zero
+suffix after the last nonzero sector, preserving all earlier bytes,
+including retired data. No interior holes are inferred or reclaimed.
 Old payload, original image length, partition map and boot data remain
 byte-exact. The staged image is independently reparsed and checked against
 all four physical mappings and the complete overlay before atomic commit.
@@ -583,3 +585,16 @@ payload-to-parent mappings. Topology-changing operations that also need
 directory allocation growth, images without sufficient common zero tail,
 and arbitrary partition expansion remain unsupported. Synthetic root and
 independent nested-directory growth regressions verify the new plan.
+
+## Repeated partition-offset edits after retirement
+
+The common allocator now finds the sector-aligned zero suffix after
+all known extents and the final nonzero sector. Deleted files and
+retired directory/table sectors no longer block subsequent edits if
+a sufficiently large zero suffix remains. Nonzero sectors, partially
+occupied sectors and all earlier interior holes remain untouched.
+The 256 MiB scan budget, shortest-view bound, protected regions and
+full transactional readback remain unchanged. Regressions cover
+repeated F5/Delete after F7/rmdir, an unreferenced nonzero marker at
+the end of a sector, insufficient space, and cancellation. This is
+not free-space reclamation or partition expansion.

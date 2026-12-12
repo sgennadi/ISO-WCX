@@ -2194,16 +2194,26 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
             for(const auto& [at,len]:*ranges)include(at,len);
         need(first<=limit && limit-first<=256ull*1024*1024,
              "partition-offset relocation has no bounded common zero tail");
-        // Inspect the entire tail once, before allocating anything.
-        // This preserves unreferenced nonzero vendor/boot data too.
-        for(auto at=first;at<limit;) {
+        // Find the contiguous, sector-aligned zero suffix after all
+        // known extents. Scan backwards: deleted/relocated files and
+        // directories may have left nonzero, unreferenced sectors.
+        // Preserve every such sector, and all earlier holes. Do not
+        // reclaim retired bytes or assume any interior space is free.
+        for(auto end=limit;end>first;) {
             edit_tick(progress);
             const auto count=static_cast<std::size_t>(
-                std::min<std::uint64_t>(256u*1024u,limit-at));
+                std::min<std::uint64_t>(256u*1024u,end-first));
+            const auto at=end-count;
             const auto data=image.read(at,count);
-            need(std::all_of(data.begin(),data.end(),[](auto c){return c==0;}),
-                 "partition-offset relocation tail contains nonzero data");
-            at+=count;
+            const auto last=std::find_if(data.rbegin(),data.rend(),
+                                         [](auto c){return c!=0;});
+            if(last!=data.rend()) {
+                const auto occupied_end=at+static_cast<std::uint64_t>(
+                    last.base()-data.begin());
+                first=(occupied_end+block-1)/block*block;
+                break;
+            }
+            end=at;
         }
         offset_tail=std::make_pair(first,limit);
     }

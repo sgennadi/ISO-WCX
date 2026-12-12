@@ -1195,6 +1195,35 @@ def main(binary, reader=None):
             assert result.returncode==0,(result.stdout,result.stderr)
             assert not (out/'NEW-DIR').exists()
             assert (out/'rr-file').read_bytes()==b'world'
+        # Removing the last files and directories leaves nonzero retired
+        # sectors after all live extents. A subsequent F5 must start after
+        # the last occupied sector, not overwrite those bytes or reject
+        # the entire otherwise usable zero suffix.
+        source.write_bytes(b'after retirement')
+        run('add','AFTER.TXT')
+        again=image.read_bytes()
+        expected=bytearray(after)
+        for directory in (40,41,42,43):
+            expected[directory*B:(directory+1)*B]=again[directory*B:(directory+1)*B]
+        expected[73*B:73*B+len(b'after retirement')]=b'after retirement'
+        assert again==expected
+        run('delete','AFTER.TXT')
+        retired_again=image.read_bytes()
+        source.write_bytes(b'next payload')
+        run('add','NEXT.TXT')
+        again=image.read_bytes()
+        expected=bytearray(retired_again)
+        for directory in (40,41,42,43):
+            expected[directory*B:(directory+1)*B]=again[directory*B:(directory+1)*B]
+        expected[74*B:74*B+len(b'next payload')]=b'next payload'
+        assert again==expected
+        if reader:
+            out=root/'offset-after-retirement'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert not (out/'NEW-DIR').exists() and not (out/'AFTER.TXT').exists()
+            assert (out/'NEXT.TXT').read_bytes()==b'next payload'
+            assert (out/'rr-file').read_bytes()==b'world'
         image.write_bytes(made)
         result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
                                'delete','NEW-DIR'],
@@ -1328,6 +1357,28 @@ def main(binary, reader=None):
                                   capture_output=True)
             assert result.returncode==0,(result.stdout,result.stderr)
             assert (out/'rr-file').read_bytes()==incoming
+        # A nonzero byte inside an otherwise free tail excludes its
+        # entire sector and all earlier interior holes. Allocation may
+        # continue only in the contiguous suffix after that sector.
+        marker=bytearray(offset)
+        marker[70*B+B-1]=0x5a
+        image.write_bytes(marker)
+        run('add','rr-file')
+        expected=bytearray(marker)
+        expected[71*B:71*B+len(incoming)]=incoming
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+2,71-base)
+            both(expected,pos+10,len(incoming))
+        assert image.read_bytes()==expected
+        image.write_bytes(marker)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','rr-file',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==marker
+        assert not list(root.glob('.iso-wcx-edit-*'))
         # No room inside the shortest view, even though physical padding
         # extends past it. Nonzero unexplained tail is also immutable.
         image.write_bytes(offset)
