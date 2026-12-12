@@ -26,7 +26,7 @@ jobs:
           ref: 93ee0d41272165f10eee1369322b655815d994e0
           path: source-b35
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Validate paired benchmark

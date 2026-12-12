@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v7
       # ctypes cannot load a Win32 WCX from the runner's default 64-bit Python.
       # Match the Python process bitness to the WCX DLL for genuine ABI testing.
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
           architecture: ${{ matrix.arch == 'Win32' && 'x86' || 'x64' }}
