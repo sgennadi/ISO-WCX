@@ -1,4 +1,4 @@
-"""Build the combined v0.21.5 Stable-channel candidate, never publish it."""
+"""Build the combined v0.21.6 Stable-channel candidate, never publish it."""
 import argparse
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -9,7 +9,7 @@ from package_fast_wim import pinned, upstream_runtime
 from verify_fast_wim_package import RUNTIMES, pe
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.21.5"
+VERSION = "0.21.6"
 
 def build(inputs, output):
     files = {}
@@ -21,6 +21,11 @@ def build(inputs, output):
             ("x64", 0x8664, "ISO-WCX.wcx64", "x86_64")):
         files[wcx] = (inputs / wcx).read_bytes()
         pe(files[wcx], machine, wcx)
+        # Never package a binary whose HTTP retrieval was substituted
+        # for local fixture transport in the disposable GUI-test checkout.
+        if (b"ISO-WCX-TEST-ONLY-LOCAL-RELEASE-TRANSPORT" in files[wcx] or
+                "ISO_WCX_QA_RELEASES".encode("utf-16le") in files[wcx]):
+            raise ValueError("Refusing disposable Update GUI fixture: " + wcx)
         upstream = upstream_runtime(inputs / f"wimlib-1.14.5-windows-{suffix}-bin.zip", arch, machine)
         name = f"ISO-WCX-libwim-{arch}.dll"
         data = upstream.pop(name)

@@ -40,7 +40,7 @@ FAST_PINS = {
 FAST_STABLE_FILES = STABLE_FILES | set(FAST_PINS) | {"WIMLIB-NOTICES.txt", "WIMLIB-REBUILD.md"}
 # Explicit release profile: an absent wimlib runtime must never silently
 # downgrade a Fast WIM release to the legacy package schema.
-FAST_STABLE_VERSIONS = frozenset({"0.21.3", "0.21.4", "0.21.5"})
+FAST_STABLE_VERSIONS = frozenset({"0.21.3", "0.21.4", "0.21.5", "0.21.6"})
 REQUIRED_EXTENSIONS = frozenset({"iso", "udf", "wim", "esd", "swm",
                                  "flp", "bif", "imz"})
 PREVIEW_EXTENSIONS = frozenset({"fdi", "hdi", "nhd"})

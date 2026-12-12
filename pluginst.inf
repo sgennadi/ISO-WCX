@@ -1,6 +1,6 @@
 [plugininstall]
-description=ISO-WCX v0.21.5 Stable: Hybrid ISO, Export, Fast WIM, Update
-version=0.21.5
+description=ISO-WCX v0.21.6 Stable: Hybrid ISO, Export, Fast WIM, Update
+version=0.21.6
 type=wcx
 file=ISO-WCX.wcx
 defaultdir=ISO-WCX

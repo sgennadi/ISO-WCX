@@ -297,6 +297,30 @@ def main(binary, reader=None):
             assert read_image(image)['HELLO.TXT']==b'RENEW'
             if joliet:
                 assert read_image(image,True)[target]==b'RENEW'
+        # Primary ISO9660 file names without an extension are written
+        # as NAME.;1. This is legal on-disc syntax, not an unsafe host
+        # path. Preserve that literal identifier during payload updates.
+        original=bytearray(fixture())
+        record=iso_record(21,5,0,b'README.;1')
+        original[20*B+68:21*B]=bytes(B-68)
+        original[20*B+68:20*B+68+len(record)]=record
+        image.write_bytes(original)
+        source.write_bytes(b'RENEW')
+        run('add','README')
+        expected=bytearray(original)
+        expected[21*B:21*B+5]=b'RENEW'
+        assert image.read_bytes()==expected
+        for unsafe in ('README.', '../README', 'README/../README'):
+            run('add',unsafe,ok=False)
+        # A literal separator in an ISO file identifier cannot become
+        # a nested archive path via the generic path normalizer.
+        for invalid in (b'A/B;1', b'A\\B;1', b'..;1', b'README..;1'):
+            malformed=bytearray(original)
+            record=iso_record(21,5,0,invalid)
+            malformed[20*B+68:21*B]=bytes(B-68)
+            malformed[20*B+68:20*B+68+len(record)]=record
+            image.write_bytes(malformed)
+            run('add','README',ok=False)
         # A shorter replacement can reuse its old extent in plain ISO.
         # Apart from the new payload and both-endian length fields, every
         # byte (including old payload tail, path tables and padding) stays.

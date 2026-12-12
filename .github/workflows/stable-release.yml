@@ -1,19 +1,21 @@
-name: ISO-WCX Stable v0.21.5
+name: ISO-WCX Stable v0.21.6
 
 on:
   push:
-    branches: [main, release/v0.21.5-staging]
+    branches: [main, release/v0.21.6-staging]
     paths:
       - 'src/**'
       - 'include/**'
       - 'tests/**'
       - 'qa/**'
       - 'tools/verify-unsigned-v0213.py'
-      - 'tools/verify-stable-v0215.py'
-      - 'tools/verify-v0215-release-jobs.py'
+      - 'tools/verify-stable-v0216.py'
+      - 'tools/verify-v0216-release-jobs.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
-      - '.github/workflows/publish-unsigned-v0215.yml'
+      - '.github/workflows/publish-unsigned-v0216.yml'
       - '.github/workflows/stable-release.yml'
+      - '.github/workflows/qa-live-update.yml'
+      - '.github/workflows/qa-update-package-preflight.yml'
       - 'RELEASE_NOTES.md'
       - 'CMakeLists.txt'
       - 'qa/package_stable_wim.py'
@@ -26,11 +28,13 @@ on:
     paths:
       - 'qa/**'
       - 'tools/verify-unsigned-v0213.py'
-      - 'tools/verify-stable-v0215.py'
-      - 'tools/verify-v0215-release-jobs.py'
+      - 'tools/verify-stable-v0216.py'
+      - 'tools/verify-v0216-release-jobs.py'
       - '.github/workflows/publish-unsigned-v0213.yml'
-      - '.github/workflows/publish-unsigned-v0215.yml'
+      - '.github/workflows/publish-unsigned-v0216.yml'
       - '.github/workflows/stable-release.yml'
+      - '.github/workflows/qa-live-update.yml'
+      - '.github/workflows/qa-update-package-preflight.yml'
       - 'CMakeLists.txt'
       - 'pluginst.inf'
       - 'RELEASE_NOTES.md'
@@ -55,14 +59,14 @@ permissions:
 concurrency:
   # PR runs serialize per pull request; separate main commits may build in
   # parallel, so one stalled Windows runner cannot block a newer release.
-  # Publication remains a separate protected workflow; v0.21.5 alone has
-  # explicit maintainer authorization for an automatic unsigned handoff.
-  group: iso-wcx-v0.21.5-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  # Publication remains a separate protected workflow. Authorization for
+  # unsigned v0.21.5 does not extend to v0.21.6.
+  group: iso-wcx-v0.21.6-stable-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ISO_WCX_RELEASE_TAG: v0.21.5
-  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.5.zip
+  ISO_WCX_RELEASE_TAG: v0.21.6
+  ISO_WCX_RELEASE_FILE: ISO-WCX-v0.21.6.zip
 
 jobs:
   diagnostics:
@@ -92,8 +96,8 @@ jobs:
       - name: Test candidate provenance rules
         run: |
           python3 tests/test_release_candidate.py
-          python3 tools/verify-stable-v0215.py --selftest
-          python3 tools/verify-v0215-release-jobs.py --selftest
+          python3 tools/verify-stable-v0216.py --selftest
+          python3 tools/verify-v0216-release-jobs.py --selftest
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions
@@ -508,11 +512,11 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           set -euo pipefail
-          python3 tests/test_release_metadata.py 0.21.5
-          grep -Fxq 'version=0.21.5' pluginst.inf
+          python3 tests/test_release_metadata.py 0.21.6
+          grep -Fxq 'version=0.21.6' pluginst.inf
           grep -Fq 'defaultextension=iso,udf,' pluginst.inf
           grep -Fq 'flp,bif,imz' pluginst.inf
-          grep -Fq 'VERSION 0.21.5' CMakeLists.txt
+          grep -Fq 'VERSION 0.21.6' CMakeLists.txt
           python3 qa/package_stable_wim.py --inputs binaries --output "${ISO_WCX_RELEASE_FILE}"
           unzip -t "${ISO_WCX_RELEASE_FILE}"
           unzip -Z1 "${ISO_WCX_RELEASE_FILE}" | grep -Fxq 'ISO-WCX.wcx'
@@ -528,9 +532,9 @@ jobs:
       - name: Upload Stable candidate for offline signing
         uses: actions/upload-artifact@v7
         with:
-          name: ISO-WCX-Installable-v0.21.5-Stable
+          name: ISO-WCX-Installable-v0.21.6-Stable
           path: |
-            ISO-WCX-v0.21.5.zip
+            ISO-WCX-v0.21.6.zip
             SHA256SUMS.txt
             RELEASE_CANDIDATE.json
           if-no-files-found: error
@@ -540,7 +544,7 @@ jobs:
     needs: [package, diagnostics]
     name: Actual TC INF installation - ${{ matrix.arch }}
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -586,7 +590,7 @@ jobs:
           Write-Host 'Interactive desktop preflight PASS (not yet GUI acceptance)'
       - uses: actions/download-artifact@v8
         with:
-          name: ISO-WCX-Installable-v0.21.5-Stable
+          name: ISO-WCX-Installable-v0.21.6-Stable
           path: qa-download
       - uses: actions/setup-python@v6
         with:
@@ -599,17 +603,17 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ needs.diagnostics.outputs.public_key }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $digest = python tools/verify-stable-v0215.py qa-download $env:CANDIDATE_COMMIT $env:EXPECTED_DIGEST
+          $digest = python tools/verify-stable-v0216.py qa-download $env:CANDIDATE_COMMIT $env:EXPECTED_DIGEST
           if ($LASTEXITCODE -ne 0 -or $digest -cne $env:EXPECTED_DIGEST) { throw 'Candidate identity mismatch' }
-          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.5.zip').Path
-          python tests/test_installer_zip.py $archive 0.21.5 0 0
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.6.zip').Path
+          python tests/test_installer_zip.py $archive 0.21.6 0 0
           if ($LASTEXITCODE -ne 0) { throw 'Stable ZIP verification failed' }
           $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-real-tc'
           New-Item -ItemType Directory -Path $root | Out-Null
           python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
           if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
           "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "TC_QA_VERSION=0.21.5" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TC_QA_VERSION=0.21.6" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "TC_QA_EXPECTED_SHA256=$digest" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Remove-Item Env:ISO_WCX_OPTICAL_ASYNC_VERIFY -ErrorAction SilentlyContinue
       - name: Extract official signed Total Commander into isolated workspace
@@ -638,13 +642,32 @@ jobs:
           if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
           Get-FileHash $exe[0].FullName -Algorithm SHA256
           "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Actual TC INF installer and post-restart ISO/WIM edits
+      - name: Build exact-source native Update handoff fixture
         shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = '${{ matrix.arch }}'
+          if ($arch -eq 'x86') { $arch = 'Win32' }
+          cmake -S . -B build-handoff -G "Visual Studio 18 2026" -A $arch -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Handoff configure failed' }
+          cmake --build build-handoff --config Release --target tc_update_handoff_fixture tc_update_handoff_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Handoff build failed' }
+          ctest --test-dir build-handoff -C Release --output-on-failure --no-tests=error -R '^native_tc_update_zip_selection$'
+          if ($LASTEXITCODE -ne 0) { throw 'Handoff unit test failed' }
+          "TC_QA_HANDOFF_HELPER=$((Resolve-Path 'build-handoff/Release/tc_update_handoff_fixture.exe').Path)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $key = 'HKCU:\Software\ISO-WCX\Updates'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name AutoCheck -Value 0 -PropertyType DWord -Force | Out-Null
+      - name: Actual TC Update handoff, INF installer and post-restart ISO/WIM edits
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           python -m py_compile qa/real_tc_inf_install.py
           if ($LASTEXITCODE -ne 0) { throw 'INF test syntax failure' }
-          python -u qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.5.zip').Path (Resolve-Path 'qa').Path
+          python -u qa/real_tc_inf_install.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'inf') (Resolve-Path 'qa-download/ISO-WCX-v0.21.6.zip').Path (Resolve-Path 'qa').Path
           if ($LASTEXITCODE -ne 0) { throw 'Exact candidate INF acceptance failed or blocked' }
       - name: Actual TC caret-selected export with exact accepted Stable binaries
         shell: pwsh
@@ -653,7 +676,7 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.5.zip').Path
+          $archive = (Resolve-Path 'qa-download/ISO-WCX-v0.21.6.zip').Path
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:TC_QA_EXPECTED_SHA256) { throw 'Candidate changed before export test' }
           $plugin = Join-Path $env:TC_QA_ROOT 'export-plugin'
           Expand-Archive -LiteralPath $archive -DestinationPath $plugin
@@ -665,7 +688,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: real-tc-stable-v0215-inf-${{ matrix.arch }}-evidence
+          name: real-tc-stable-v0216-inf-${{ matrix.arch }}-evidence
           path: |
             ${{ runner.temp }}/iso-wcx-real-tc/**/window*.png
             ${{ runner.temp }}/iso-wcx-real-tc/**/operations.jsonl
@@ -673,14 +696,30 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  native-update-acceptance:
+    name: Stable native Update
+    uses: ./.github/workflows/qa-live-update.yml
+
+  offline-recovery-acceptance:
+    name: Stable offline recovery
+    uses: ./.github/workflows/qa-update-package-preflight.yml
+
+  update-release-gate:
+    name: Stable offline Update and recovery acceptance
+    needs: [native-update-acceptance, offline-recovery-acceptance]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require both complete exact-source Update matrices
+        run: echo 'Native GUI Update x86/x64 and isolated crash-recovery matrices succeeded.'
+
   release-handoff:
     name: Stable candidate handoff (no publication)
-    needs: [real-tc-inf]
+    needs: [real-tc-inf, update-release-gate]
     if: github.ref == 'refs/heads/main' && github.repository == 'sgennadi/ISO-WCX'
     runs-on: ubuntu-24.04
     steps:
       - name: Hand off exact accepted candidate to protected publication workflow
         run: |
           echo "Candidate built from $GITHUB_SHA in run $GITHUB_RUN_ID."
-          echo "For v0.21.5 only, the authorized unsigned publisher checks this successful main run, an empty signing-key configuration and protected environment. Signed publication still requires offline signing."
+          echo "Publish signed Stable with offline signing, or use the protected v0.21.6-only unsigned publisher after explicit authorization."
           echo "This workflow has read-only permissions and cannot publish a release."

@@ -114,8 +114,25 @@ std::string decode(const Bytes& name,bool joliet,bool directory) {
             }
         }
     }
-    if(!directory && s.ends_with(";1"))s.resize(s.size()-2);
-    return edit_path(s);
+    // ECMA-119 primary file identifiers use a mandatory separator
+    // before the extension, even when the extension is empty (README.;1).
+    // The Disc reader already displays these names without the separator.
+    // Normalize only this on-disc identifier syntax, never an incoming
+    // filesystem path, Rock Ridge NM, directory or arbitrary Joliet name.
+    if(!directory && s.ends_with(";1")) {
+        s.resize(s.size()-2);
+        if(!joliet && s.size()>1 && s.back()=='.' &&
+           s.find('.')==s.size()-1)
+            s.pop_back();
+    }
+    need(s.find_first_of("/\\\\")==std::string::npos,
+         "ISO directory identifier contains a path separator");
+    try {
+        return edit_path(s);
+    } catch(const EditUnsupported& e) {
+        throw EditUnsupported(std::string(joliet?"Joliet":"ISO9660")+
+            " on-disc identifier: "+e.what());
+    }
 }
 struct FileSection {
     std::uint32_t lba{},length{};
@@ -1409,7 +1426,14 @@ public:
                     [&](std::uint64_t offset,std::size_t length) {
                         return read(offset,length);
                     });
-                if(rr.alternate_name)n->logical=edit_path(*rr.alternate_name);
+                if(rr.alternate_name) {
+                    need(rr.alternate_name->find_first_of("/\\\\")==std::string::npos,
+                         "Rock Ridge identifier contains a path separator");
+                    try {n->logical=edit_path(*rr.alternate_name);}
+                    catch(const EditUnsupported& e) {
+                        throw EditUnsupported(std::string("Rock Ridge on-disc identifier: ")+e.what());
+                    }
+                }
                 need(n->logical.find('/')==std::string::npos,
                      "invalid Rock Ridge filename component");
                 n->rr_uneditable|=rr.symlink;
