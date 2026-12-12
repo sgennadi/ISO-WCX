@@ -97,7 +97,7 @@ jobs:
       - name: Verify Windows RC version resource and installer identity
         shell: pwsh
         run: pwsh -NoProfile -File tests/test_rc_version.ps1 -Arch ${{ matrix.arch }} -ExpectedBuild ${{ github.run_number }} -ExpectedRC 1
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Prepare isolated real TC export acceptance
