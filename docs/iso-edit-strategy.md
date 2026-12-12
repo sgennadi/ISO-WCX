@@ -556,3 +556,16 @@ tables must retain their rounded allocation size; RRIP continuation
 retirement, nonempty directory deletion, alias ambiguity and protected
 ranges remain fail-closed. The complete overlay and independent parser
 must agree before commit. No retired data is reclaimed or securely erased.
+
+## Partition-offset path-table relocation (development)
+
+F7 can grow a literal L/M path table across its original rounded sector
+capacity by allocating a new table in the verified common zero tail.
+All mandatory and present optional table pointers are updated with the
+correct byte order and LBA base. Old table sectors remain unchanged.
+Rmdir can shrink a table across a sector boundary without reclaiming
+retired sectors. Staged reparsing must reproduce the exact planned
+auxiliary extent set and all surviving directory and payload mappings.
+Existing directory allocation growth and partition expansion remain
+outside this change. Independent xorriso regression forces a real Joliet
+path table to cross the 2048-byte boundary and then shrink back.

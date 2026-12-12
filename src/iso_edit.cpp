@@ -2325,6 +2325,7 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
     auto expected_descriptors=image.descriptors;
     auto expected_offset_descriptors=image.offset_descriptors;
     auto expected_directory_regions=image.offset_directory_regions;
+    auto expected_auxiliary_regions=image.iso_auxiliary_regions;
     std::map<std::uint64_t,Bytes> auxiliary_writes;
     auto expected_payloads=image.offset_payload_views;
     auto expected_records=image.offset_file_records;
@@ -2332,8 +2333,9 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
     for(const auto& item:original.items())
         need(before_items.emplace(upper(item.path),&item).second,
              "partition-offset creation ambiguous visible namespace");
-    // Add or unlink a single empty directory without moving any existing
-    // tree or path table. Each literal L/M table retains its allocation.
+    // Add or unlink a single empty directory. Path tables may grow
+    // into newly allocated common zero tail sectors. Never move an
+    // existing directory, boot resource or partition for this purpose.
     const auto plan_path_tables=[&](const View& view,std::uint64_t parent_at,
                                     std::uint64_t child_at,const Bytes& new_id,
                                     bool remove=false) {
@@ -2342,12 +2344,14 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         const auto new_entry_bytes=8+new_id.size()+(new_id.size()%2);
         const auto padded=(std::uint64_t(old_bytes)+block-1)/block*block;
         need(old_bytes && old_bytes<=16u*1024*1024 &&
-             (remove ? new_entry_bytes<old_bytes : new_entry_bytes<=padded-old_bytes),
-             "partition-offset directory change exceeds path-table capacity");
+             (remove ? new_entry_bytes<old_bytes : new_entry_bytes<=16u*1024*1024-old_bytes),
+             "partition-offset directory change exceeds path-table budget");
         const auto new_bytes=static_cast<std::uint32_t>(
             remove?old_bytes-new_entry_bytes:old_bytes+new_entry_bytes);
-        need((std::uint64_t(new_bytes)+block-1)/block*block==padded,
-             "partition-offset directory change requires a different path-table allocation");
+        const auto new_padded=(std::uint64_t(new_bytes)+block-1)/block*block;
+        const bool relocate=new_padded>padded;
+        Bytes updated_vd=vd;
+        both(updated_vd,132,new_bytes);
         const Image::OffsetIdentifierLess less;
         for(const std::size_t field:{140u,144u,148u,152u}) {
             const bool big=field>=148;
@@ -2449,8 +2453,25 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
             Bytes result;
             for(const auto& e:entries)result.insert(result.end(),e.begin(),e.end());
             need(result.size()==new_bytes,"partition-offset mkdir path-table size differs");
-            result.resize(static_cast<std::size_t>(padded),0);
-            need(auxiliary_writes.emplace(at,std::move(result)).second,
+            result.resize(static_cast<std::size_t>(new_padded),0);
+            const auto destination=relocate?
+                allocate_partition_offset_tail(image,tail,new_padded,progress):at;
+            if(relocate) {
+                need(destination/block>=view.base &&
+                     destination/block-view.base<=0xffffffffull,
+                     "partition-offset relocated path-table LBA invalid");
+                put(updated_vd,field,static_cast<std::uint32_t>(
+                    destination/block-view.base),4,big);
+            }
+            if(relocate || new_padded!=padded) {
+                need(std::erase(expected_auxiliary_regions,
+                    std::make_pair(at,padded))==1,
+                    "partition-offset path-table allocation is not unique");
+                expected_auxiliary_regions.emplace_back(destination,new_padded);
+            }
+            // On growth preserve the whole retired table. On shrink
+            // preserve every retired sector beyond the new rounded size.
+            need(auxiliary_writes.emplace(destination,std::move(result)).second,
                  "partition-offset mkdir path tables share a writable range");
         }
         auto& descriptors=view.base?expected_offset_descriptors:expected_descriptors;
@@ -2458,9 +2479,10 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
             [&](const auto& pair){return pair.second[0]==(view.joliet?2u:1u);});
         need(descriptor!=descriptors.end(),"partition-offset mkdir descriptor missing");
         const auto field_at=std::uint64_t(descriptor->first)*block+132;
+        const std::uint64_t field_bytes=relocate?24u:8u;
         unsigned owners=0;
         for(const auto& [begin,len]:image.iso_auxiliary_regions) {
-            if(!intersect(field_at,8,begin,len))continue;
+            if(!intersect(field_at,field_bytes,begin,len))continue;
             need(begin==16ull*block && len>=19ull*block,
                  "partition-offset mkdir descriptor overlaps unrelated auxiliary data");
             ++owners;
@@ -2469,15 +2491,15 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         for(const auto* ranges:{&image.offset_directory_regions,
                                &image.hybrid_protected_regions,&image.boot_regions})
             for(const auto& [begin,len]:*ranges)
-                need(!intersect(field_at,8,begin,len),
+                need(!intersect(field_at,field_bytes,begin,len),
                      "partition-offset mkdir descriptor overlaps protected data");
         for(const auto& payloads:image.offset_payload_views)
             for(const auto& [begin,len]:payloads)
-                need(!intersect(field_at,8,begin,len),
+                need(!intersect(field_at,field_bytes,begin,len),
                      "partition-offset mkdir descriptor overlaps payload");
-        Bytes field(8);
-        both(field,0,new_bytes);
-        both(descriptor->second,132,new_bytes);
+        Bytes field(updated_vd.begin()+132,
+                    updated_vd.begin()+132+static_cast<std::ptrdiff_t>(field_bytes));
+        descriptor->second=std::move(updated_vd);
         need(auxiliary_writes.emplace(field_at,std::move(field)).second,
              "partition-offset mkdir duplicate descriptor update");
     };
@@ -2929,12 +2951,15 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         auto actual_directories=verified.offset_directory_regions;
         std::sort(actual_directories.begin(),actual_directories.end());
         std::sort(expected_directory_regions.begin(),expected_directory_regions.end());
+        auto actual_auxiliary=verified.iso_auxiliary_regions;
+        std::sort(actual_auxiliary.begin(),actual_auxiliary.end());
+        std::sort(expected_auxiliary_regions.begin(),expected_auxiliary_regions.end());
         need(verified.size==image.size && verified.descriptors==expected_descriptors &&
              verified.offset_descriptors==expected_offset_descriptors &&
              verified.offset_partition_blocks==image.offset_partition_blocks &&
              verified.offset_partition_end==image.offset_partition_end &&
              actual_directories==expected_directory_regions &&
-             verified.iso_auxiliary_regions==image.iso_auxiliary_regions &&
+             actual_auxiliary==expected_auxiliary_regions &&
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
              verified.boot_entries==image.boot_entries &&
              verified.boot_lbas==image.boot_lbas &&

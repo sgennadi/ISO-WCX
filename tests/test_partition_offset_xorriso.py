@@ -163,6 +163,92 @@ def dell_report_geometry(data: bytes) -> bytes:
     return bytes(result)
 
 
+def path_table_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
+    """Force real independent Joliet L/M tables to cross a block boundary.
+
+    The destination parent is small. The table must relocate without
+    changing existing directory locations or any old table bytes.
+    """
+    source=root/"table-growth-source"
+    (source/"data").mkdir(parents=True)
+    marker=b"payload through path table growth"
+    (source/"data"/"unchanged.txt").write_bytes(marker)
+    names=[f"d{i:02d}-"+"a"*26 for i in range(29)]
+    for name in names:
+        assert len(name)==30
+        (source/name).mkdir()
+    image=root/"table-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    original.extend(bytes(64*B))
+    blocks=len(original)//B
+    for i in range(4):
+        entry=446+16*i
+        if original[entry+4]==0x17:
+            assert struct.unpack_from("<I",original,entry+8)[0]==BASE*4
+            struct.pack_into("<I",original,entry+12,(blocks-BASE)*4)
+        else:
+            assert original[entry+4]==0
+    views=descriptors(original,0)+descriptors(original,BASE)
+    for base,lba in views:
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    leaf="new-"+"b"*36
+    logical="data/"+leaf
+    joliet_views=[(base,lba) for base,lba in views if original[lba*B]==2]
+    assert len(joliet_views)==2
+    old_tables={}
+    for base,lba in joliet_views:
+        size=mirrored(original,lba*B+132)
+        assert size<=B<size+8+len(leaf.encode("utf-16-be")),size
+        for field,order in ((140,"little"),(148,"big")):
+            at=(base+int.from_bytes(original[lba*B+field:lba*B+field+4],order))*B
+            old_tables[base,lba,field]=(at,size)
+    execute(editor,image,"mkdir",logical)
+    grown=image.read_bytes()
+    assert len(grown)==len(original) and grown[:16*B]==original[:16*B]
+    assert target_records(grown,marker)[0]==target_records(original,marker)[0]
+    new_tables={}
+    for base,lba in joliet_views:
+        size=mirrored(grown,lba*B+132)
+        assert B<size<=2*B
+        for field,order in ((140,"little"),(148,"big")):
+            old_at,old_size=old_tables[base,lba,field]
+            at=(base+int.from_bytes(grown[lba*B+field:lba*B+field+4],order))*B
+            assert at!=old_at and grown[old_at:old_at+B]==original[old_at:old_at+B]
+            new_tables[base,lba,field]=at
+    partition=root/"table-growth-partition.iso"
+    partition_image(grown,partition)
+    for index,view in enumerate((image,partition)):
+        out=root/f"table-grown-{index}"
+        execute(xorriso,"-osirrox","on","-indev",view,"-extract","/"+logical,out)
+        assert out.is_dir() and not list(out.iterdir())
+        assert extract(xorriso,view,"data/unchanged.txt",root)==marker
+    # Shrinking the table across the same boundary must preserve the
+    # retired second sector and the relocated table's physical start.
+    execute(editor,image,"delete",logical)
+    shrunk=image.read_bytes()
+    assert len(shrunk)==len(grown) and shrunk[:16*B]==grown[:16*B]
+    for base,lba in joliet_views:
+        assert mirrored(shrunk,lba*B+132)==old_tables[base,lba,140][1]
+        for field,order in ((140,"little"),(148,"big")):
+            at=(base+int.from_bytes(shrunk[lba*B+field:lba*B+field+4],order))*B
+            assert at==new_tables[base,lba,field]
+            assert shrunk[at+B:at+2*B]==grown[at+B:at+2*B]
+    partition_image(shrunk,partition)
+    for index,view in enumerate((image,partition)):
+        assert extract(xorriso,view,"data/unchanged.txt",root)==marker
+        out=root/f"table-removed-{index}"
+        execute(xorriso,"-osirrox","on","-indev",view,"-extract","/"+logical,out,
+                expect_success=False)
+        assert not out.exists()
+    no_workspace_leak(root)
+    print("PASS: partition-offset path table growth and shrink",flush=True)
+
+
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
@@ -430,6 +516,7 @@ def main(editor: str, xorriso: str) -> None:
                         assert extract(xorriso,view,logical,root)==replacement
                         assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
                     no_workspace_leak(root)
+        path_table_growth(editor,xorriso,root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")
 
 
