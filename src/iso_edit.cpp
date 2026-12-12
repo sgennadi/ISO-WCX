@@ -2332,19 +2332,22 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
     for(const auto& item:original.items())
         need(before_items.emplace(upper(item.path),&item).second,
              "partition-offset creation ambiguous visible namespace");
-    // Add a single empty directory without relocating existing trees or
-    // path tables. Each literal L/M table is rebuilt in its existing
-    // allocation, including parent-number fixups after ordered insertion.
+    // Add or unlink a single empty directory without moving any existing
+    // tree or path table. Each literal L/M table retains its allocation.
     const auto plan_path_tables=[&](const View& view,std::uint64_t parent_at,
-                                    std::uint64_t child_at,const Bytes& new_id) {
+                                    std::uint64_t child_at,const Bytes& new_id,
+                                    bool remove=false) {
         const auto& vd=*view.vd;
         const auto old_bytes=le(vd,132);
         const auto new_entry_bytes=8+new_id.size()+(new_id.size()%2);
         const auto padded=(std::uint64_t(old_bytes)+block-1)/block*block;
         need(old_bytes && old_bytes<=16u*1024*1024 &&
-             new_entry_bytes<=padded-old_bytes,
-             "partition-offset mkdir requires path-table growth");
-        const auto new_bytes=static_cast<std::uint32_t>(old_bytes+new_entry_bytes);
+             (remove ? new_entry_bytes<old_bytes : new_entry_bytes<=padded-old_bytes),
+             "partition-offset directory change exceeds path-table capacity");
+        const auto new_bytes=static_cast<std::uint32_t>(
+            remove?old_bytes-new_entry_bytes:old_bytes+new_entry_bytes);
+        need((std::uint64_t(new_bytes)+block-1)/block*block==padded,
+             "partition-offset directory change requires a different path-table allocation");
         const Image::OffsetIdentifierLess less;
         for(const std::size_t field:{140u,144u,148u,152u}) {
             const bool big=field>=148;
@@ -2394,9 +2397,10 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                 }
                 pos+=length;
             }
-            need(parent_index && !entries.empty() && entries.size()<65535,
-                 "partition-offset mkdir path table has no unique parent or is full");
+            need(parent_index && !entries.empty() && (remove || entries.size()<65535),
+                 "partition-offset path table has no unique parent or is full");
             std::size_t insert=entries.size();
+            std::size_t erase_index=entries.size();
             // In the ECMA-119 ordering the root is first; children are
             // grouped by parent directory number, then identifier.
             std::uint32_t prev_parent=0;
@@ -2410,22 +2414,38 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                 if(insert==entries.size() &&
                    (p>parent_index || (p==parent_index && less(new_id,name))))
                     insert=i;
-                need(p!=parent_index || name!=new_id,
-                     "partition-offset mkdir path-table name collision");
+                if(p==parent_index && name==new_id) {
+                    need(remove && erase_index==entries.size() &&
+                         (std::uint64_t(view.base)+get(entries[i],2,4))*block==child_at,
+                         "partition-offset directory path-table name collision or wrong extent");
+                    erase_index=i;
+                }
                 prev_parent=p;prev_name=name;
             }
-            const auto new_index=static_cast<std::uint32_t>(insert+1);
-            need(parent_index<new_index,"partition-offset mkdir would precede its parent");
-            for(auto& entry:entries) {
-                const auto p=get(entry,6,2);
-                if(p>=new_index)put(entry,6,p+1,2,big);
+            if(remove) {
+                need(erase_index>0 && erase_index<entries.size(),
+                     "partition-offset rmdir target missing from path table");
+                const auto old_index=static_cast<std::uint32_t>(erase_index+1);
+                for(auto& entry:entries) {
+                    const auto p=get(entry,6,2);
+                    need(p!=old_index,"partition-offset rmdir target still has a child directory");
+                    if(p>old_index)put(entry,6,p-1,2,big);
+                }
+                entries.erase(entries.begin()+static_cast<std::ptrdiff_t>(erase_index));
+            } else {
+                const auto new_index=static_cast<std::uint32_t>(insert+1);
+                need(parent_index<new_index,"partition-offset mkdir would precede its parent");
+                for(auto& entry:entries) {
+                    const auto p=get(entry,6,2);
+                    if(p>=new_index)put(entry,6,p+1,2,big);
+                }
+                Bytes entry(new_entry_bytes,0);
+                entry[0]=static_cast<unsigned char>(new_id.size());
+                put(entry,2,static_cast<std::uint32_t>(child_at/block-view.base),4,big);
+                put(entry,6,parent_index,2,big);
+                std::copy(new_id.begin(),new_id.end(),entry.begin()+8);
+                entries.insert(entries.begin()+static_cast<std::ptrdiff_t>(insert),std::move(entry));
             }
-            Bytes entry(new_entry_bytes,0);
-            entry[0]=static_cast<unsigned char>(new_id.size());
-            put(entry,2,static_cast<std::uint32_t>(child_at/block-view.base),4,big);
-            put(entry,6,parent_index,2,big);
-            std::copy(new_id.begin(),new_id.end(),entry.begin()+8);
-            entries.insert(entries.begin()+static_cast<std::ptrdiff_t>(insert),std::move(entry));
             Bytes result;
             for(const auto& e:entries)result.insert(result.end(),e.begin(),e.end());
             need(result.size()==new_bytes,"partition-offset mkdir path-table size differs");
@@ -2487,7 +2507,10 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
     for(const auto& change:changes) {
         edit_tick(progress);
         const auto key=edit_path(change.path);
-        if(change.remove) {
+        const auto existing=before_items.find(upper(key));
+        const bool rmdir=change.remove && existing!=before_items.end() &&
+                         existing->second->directory;
+        if(change.remove && !rmdir) {
             const auto found=before_items.find(upper(key));
             need(found!=before_items.end() && found->second->path==key &&
                  !change.directory && !found->second->directory,
@@ -2590,12 +2613,21 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
             need(removed_paths.insert(key).second,"duplicate partition-offset deletion");
             continue;
         }
-        const bool mkdir=change.directory;
-        need(!before_items.contains(upper(key)) &&
-             (mkdir ? changes.size()==1 :
-              std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source))),
-             "partition-offset creation requires new regular files or a single empty directory");
-        const auto bytes=mkdir?std::uint64_t(block):std::filesystem::file_size(change.source);
+        const bool mkdir=change.directory && !change.remove;
+        const bool directory_change=mkdir || rmdir;
+        if(rmdir) {
+            need(changes.size()==1 && existing->second->path==key &&
+                 std::none_of(original.items().begin(),original.items().end(),
+                     [&](const Item& item){return item.path.starts_with(key+"/");}),
+                 "partition-offset rmdir requires one empty directory");
+        } else {
+            need(!before_items.contains(upper(key)) &&
+                 (mkdir ? changes.size()==1 :
+                  std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source))),
+                 "partition-offset creation requires new regular files or a single empty directory");
+        }
+        const auto bytes=directory_change?std::uint64_t(block):
+                         std::filesystem::file_size(change.source);
         need(bytes && bytes<=iso_max_section,
              "partition-offset new file requires a nonempty single extent");
         const auto slash=key.rfind('/');
@@ -2610,19 +2642,22 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         // Use a normal portable primary identifier when possible and a
         // deterministic short alias otherwise. All relative views use
         // precisely the same identifier. Never overwrite an old alias.
-        Bytes primary_id;
-        try {
-            primary_id=identifier(leaf,false,mkdir);
-            if(33+primary_id.size()+1+36+5+leaf.size()>255)
-                throw EditUnsupported("short primary alias required");
-        } catch(const EditUnsupported&) {
-            primary_id=identifier(iso_alias(leaf,mkdir),false,mkdir);
+        Bytes primary_id,joliet_id;
+        if(!rmdir) {
+            try {
+                primary_id=identifier(leaf,false,mkdir);
+                if(33+primary_id.size()+1+36+5+leaf.size()>255)
+                    throw EditUnsupported("short primary alias required");
+            } catch(const EditUnsupported&) {
+                primary_id=identifier(iso_alias(leaf,mkdir),false,mkdir);
+            }
+            joliet_id=identifier(leaf,true,mkdir);
         }
-        const auto joliet_id=identifier(leaf,true,mkdir);
         // Regular files are shared by all views; each new directory has
         // independent records and uses its own physical sector.
-        const auto at=mkdir?0:allocate_partition_offset_tail(image,tail,bytes,progress);
+        const auto at=directory_change?0:allocate_partition_offset_tail(image,tail,bytes,progress);
         std::vector<Bytes> primary_path,joliet_path;
+        Bytes removed_primary_id,removed_joliet_id;
         for(std::size_t vi=0;vi<views.size();++vi) {
             const auto& view=views[vi];
             const auto& vd=*view.vd;
@@ -2677,13 +2712,62 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                      upper(name_of(view,rec))!=upper(leaf),
                      "partition-offset new file collides with an existing name or alias");
             };
-            for(const auto& rec:dir.records)check_collision(rec);
-            for(const auto& rec:dir.additions)check_collision(rec);
+            Bytes removed_record;
+            std::uint64_t removed_at=0,removed_bytes=0;
+            if(rmdir) {
+                for(const auto& rec:dir.records) {
+                    if(dot(rec) || upper(name_of(view,rec))!=upper(leaf))continue;
+                    need(removed_record.empty() && name_of(view,rec)==leaf && (rec[25]&2u),
+                         "partition-offset rmdir directory is ambiguous");
+                    removed_record=rec;
+                }
+                need(!removed_record.empty(),"partition-offset rmdir target missing in a view");
+                auto& paired_id=view.joliet?removed_joliet_id:removed_primary_id;
+                if(vi%2==0)paired_id=id(removed_record);
+                else need(id(removed_record)==paired_id,
+                          "partition-offset rmdir relative identifier differs");
+                removed_at=(std::uint64_t(view.base)+le(removed_record,2))*block;
+                removed_bytes=le(removed_record,10);
+                require_parent(removed_at,removed_bytes);
+                const auto children=read_dir(removed_at,removed_bytes);
+                // The raw directory, not only the visible Rock Ridge
+                // listing, must be empty; hidden/special entries count.
+                need(children.size()==2,"partition-offset rmdir target is not empty");
+                if(!view.joliet) {
+                    const auto reject_ce=[&](const Bytes& rec) {
+                        const auto rr=rr_read(view,rec);
+                        need(!rr.symlink && !rr.relocated && !rr.child_link &&
+                             (!rr.posix_mode || (*rr.posix_mode&0170000u)==0040000u),
+                             "partition-offset rmdir target has special RRIP metadata");
+                        const auto n=std::size_t(rec[32]);
+                        for(auto pos=33+n+(n%2==0?1u:0u);
+                            pos+4<=rec.size() && rec[pos];) {
+                            const auto length=std::size_t(rec[pos+2]);
+                            need(length>=4 && length<=rec.size()-pos,
+                                 "partition-offset rmdir invalid SUSP record");
+                            need(!(rec[pos]=='C' && rec[pos+1]=='E'),
+                                 "partition-offset rmdir cannot retire RRIP continuation data");
+                            if(rec[pos]=='S' && rec[pos+1]=='T')break;
+                            pos+=length;
+                        }
+                    };
+                    reject_ce(removed_record);
+                    for(const auto& rec:children)reject_ce(rec);
+                }
+                dir.removals.push_back(removed_record);
+                need(std::erase(expected_directory_regions,
+                     std::make_pair(removed_at,removed_bytes))==1,
+                     "partition-offset rmdir directory extent is not unique");
+            } else {
+                for(const auto& rec:dir.records)check_collision(rec);
+                for(const auto& rec:dir.additions)check_collision(rec);
+            }
             Node n;
             n.logical=leaf;n.record.resize(34,0);
             n.record[18]=126;n.record[19]=1;n.record[20]=1;
-            if(mkdir) {
-                const auto child_at=allocate_partition_offset_tail(image,tail,block,progress);
+            if(directory_change) {
+                const auto child_at=rmdir?removed_at:
+                    allocate_partition_offset_tail(image,tail,block,progress);
                 const auto view_index=view.joliet?1u:0u;
                 n.directory=true;
                 n.new_lba[view_index]=static_cast<std::uint32_t>(child_at/block-view.base);
@@ -2696,7 +2780,8 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                 const auto subdirs=static_cast<std::uint32_t>(std::count_if(
                     dir.records.begin()+2,dir.records.end(),
                     [](const auto& rec){return bool(rec[25]&2u);}));
-                const auto links=subdirs+3u;
+                need(!rmdir || subdirs>0,"partition-offset rmdir parent child count invalid");
+                const auto links=subdirs+(rmdir?1u:3u);
                 if(!view.joliet) {
                     // Parent "." and (for root) ".." describe the same
                     // inode; nonroot parents also have a directory entry
@@ -2718,7 +2803,7 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                     }
                     for(std::size_t i=2;i<dir.records.size();++i) {
                         const auto& rec=dir.records[i];
-                        if(!(rec[25]&2u))continue;
+                        if(!(rec[25]&2u) || (rmdir && rec==removed_record))continue;
                         const auto rr=rr_read(view,rec);
                         need(!rr.symlink && !rr.relocated && !rr.child_link,
                              "partition-offset mkdir existing child is a special directory");
@@ -2732,6 +2817,12 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                             "partition-offset mkdir child aliases another directory");
                     }
                     parent_node.rr_dot=dir.records[0];
+                }
+                if(rmdir) {
+                    // Leave the retired directory sectors byte-exact.
+                    // They are neither zeroed nor reclaimed.
+                    plan_path_tables(view,dir_at,child_at,id(removed_record),true);
+                    continue;
                 }
                 dir.additions.push_back(record(n,new_id,view_index,nullptr,nullptr,
                                     false,n.rr?&n.rr_record:nullptr));
@@ -2763,6 +2854,8 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
             }
         }
         if(mkdir)new_directories.insert(key);
+        else if(rmdir)need(removed_paths.insert(key).second,
+                          "duplicate partition-offset directory deletion");
         else patches.push_back({key,change.source,at,bytes});
     }
     // Preserve the relative ordering of surviving original records.
@@ -10048,8 +10141,7 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
             if(image.joliet && image.iso_system_use && !changes.empty() &&
                (std::all_of(changes.begin(),changes.end(),[](const auto& c){
                     return !c.directory;
-                }) || (changes.size()==1 && changes.front().directory &&
-                       !changes.front().remove))) {
+                }) || (changes.size()==1 && changes.front().directory))) {
                 const Disc original(path);
                 if(original.format()=="Rock Ridge" &&
                    std::all_of(changes.begin(),changes.end(),[&](const auto& c){
@@ -10057,7 +10149,8 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
                        const auto found=std::find_if(original.items().begin(),original.items().end(),
                            [&](const Item& item){return upper(item.path)==key;});
                        return c.remove ?
-                           found!=original.items().end() && !found->directory :
+                           found!=original.items().end() &&
+                               (!found->directory || changes.size()==1) :
                            found==original.items().end();
                    })) {
                     edit_partition_offset_files(path,image,original,changes,progress);

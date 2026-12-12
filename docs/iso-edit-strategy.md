@@ -544,3 +544,15 @@ geometry remain verified. Multiple new directories in one batch, path
 table or parent directory growth, missing parents, and PX link counts
 stored in CE continuations remain refused. No actual Dell vendor media
 is included in these tests.
+
+## Partition-offset empty directory deletion (development)
+
+A single empty directory can be unlinked from all four trees. Literal
+records must contain only dot and parent entries, even when the visible
+Rock Ridge listing hides special files. The writer retains the retired
+sectors, removes the path-table entry, decrements subsequent parent
+indices and updates the surviving inline parent PX counts. Existing path
+tables must retain their rounded allocation size; RRIP continuation
+retirement, nonempty directory deletion, alias ambiguity and protected
+ranges remain fail-closed. The complete overlay and independent parser
+must agree before commit. No retired data is reclaimed or securely erased.

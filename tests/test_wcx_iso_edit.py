@@ -196,6 +196,15 @@ def main(plugin, runner):
         (source/"OFFSET-DIR"/"FILE.TXT").write_bytes(b"F7 then F5")
         assert edit("pack","OFFSET-DIR\\FILE.TXT")==0
         assert len(target_records(image.read_bytes(),b"F7 then F5")[1])==4
+        before_rmdir=image.read_bytes()
+        assert edit("delete","OFFSET-DIR")!=0
+        assert image.read_bytes()==before_rmdir
+        assert edit("delete","OFFSET-DIR\\FILE.TXT")==0
+        retired=image.read_bytes()
+        assert edit("delete","OFFSET-DIR\\*.*")==0
+        expected=bytearray(original_offset)
+        expected[64*B:]=retired[64*B:]
+        assert image.read_bytes()==expected
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,

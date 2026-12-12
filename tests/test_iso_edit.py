@@ -1168,6 +1168,34 @@ def main(binary, reader=None):
             assert (out/'rr-file').read_bytes()==b'world'
         run('mkdir','NEW-DIR',False)
         run('delete','NEW-DIR',False)
+        run('delete','NEW-DIR/NESTED',False)
+        run('delete','NEW-DIR/NESTED/FILE.TXT')
+        retired=image.read_bytes()
+        run('delete','NEW-DIR/NESTED')
+        run('delete','NEW-DIR')
+        after=image.read_bytes()
+        assert len(after)==len(offset)
+        assert after[:16*B]==offset[:16*B]
+        assert after[64*B:]==retired[64*B:]
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            assert struct.unpack_from('<I',after,vd*B+132)[0]==10
+            for field in (140,148):
+                order='little' if field==140 else 'big'
+                table=base+int.from_bytes(after[vd*B+field:vd*B+field+4],order)
+                assert after[table*B:(table+1)*B]==offset[table*B:(table+1)*B]
+        if reader:
+            out=root/'offset-rmdir-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert not (out/'NEW-DIR').exists()
+            assert (out/'rr-file').read_bytes()==b'world'
+        image.write_bytes(made)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'delete','NEW-DIR'],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==made
+        assert not list(root.glob('.iso-wcx-edit-*'))
         image.write_bytes(offset)
         run('mkdir','missing/NEW-DIR',False)
         for op,name in (('delete','MISSING.TXT'),
