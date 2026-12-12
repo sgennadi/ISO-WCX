@@ -2881,12 +2881,10 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         else patches.push_back({key,change.source,at,bytes});
     }
     // Preserve the relative ordering of surviving original records.
-    // Unlink selected literal records, insert new identifiers and repack
-    // on sector boundaries without moving a directory or path table.
     // Deleted payloads remain byte-identical, never reused by this edit.
-    std::map<std::uint64_t,Bytes> directory_writes;
     const Image::OffsetIdentifierLess less;
     for(auto& [at,dir]:dirs) {
+        (void)at;
         edit_tick(progress);
         for(const auto& removal:dir.removals) {
             const auto found=std::find(dir.records.begin()+2,dir.records.end(),removal);
@@ -2899,16 +2897,224 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                 [&](const Bytes& existing){return less(name,id(existing));});
             dir.records.insert(pos,std::move(addition));
         }
+    }
+    const auto packed_size=[&](const DirectoryPatch& dir) {
+        std::uint64_t bytes=0;
+        for(const auto& rec:dir.records) {
+            if(bytes%block+rec.size()>block)bytes=(bytes/block+1)*block;
+            bytes+=rec.size();
+            need(bytes<=64ull*1024*1024,"partition-offset directory exceeds size budget");
+        }
+        return (bytes+block-1)/block*block;
+    };
+    struct Growth {
+        std::uint64_t old_bytes{},at{},bytes{};
+    };
+    std::map<std::uint64_t,Growth> growth;
+    for(const auto& [at,dir]:dirs) {
+        const auto required=packed_size(dir);
+        if(required<=dir.bytes)continue;
+        // The first relocation profile handles add-only F5. Do not
+        // combine it with F7/rmdir path-table topology changes yet.
+        need(new_directories.empty() && removed_paths.empty() &&
+             auxiliary_writes.empty(),
+             "partition-offset directory growth requires an add-only F5 batch");
+        const auto destination=allocate_partition_offset_tail(image,tail,required,progress);
+        need(growth.emplace(at,Growth{dir.bytes,destination,required}).second &&
+             std::erase(expected_directory_regions,std::make_pair(at,dir.bytes))==1,
+             "partition-offset directory relocation ownership is ambiguous");
+        expected_directory_regions.emplace_back(destination,required);
+    }
+    if(!growth.empty()) {
+        // The original Image parser already cross-proved each mandatory
+        // and optional L/M path table against its directory graph. Use
+        // that proof to locate every reference in each individual view,
+        // including a root PVD/SVD record and Joliet's self-parent quirk.
+        std::map<std::uint64_t,std::uint64_t> old_dirs;
+        for(const auto& [at,bytes]:image.offset_directory_regions) {
+            const auto [it,inserted]=old_dirs.emplace(at,bytes);
+            need(inserted || it->second==bytes,
+                 "partition-offset relocation conflicting directory lengths");
+        }
+        std::set<std::uint64_t> accounted;
+        for(std::size_t vi=0;vi<views.size();++vi) {
+            edit_tick(progress);
+            const auto& view=views[vi];
+            const auto& vd=*view.vd;
+            const auto table_bytes=le(vd,132);
+            const auto table_at=(std::uint64_t(view.base)+le(vd,140))*block;
+            const auto table=image.read(table_at,table_bytes);
+            const auto walk_table=[&](const Bytes& data,bool big,const auto& visit) {
+                const auto get=[&](std::size_t at) {
+                    if(!big)return le(data,at);
+                    need(at+4<=data.size(),"partition-offset relocation truncated path-table LBA");
+                    std::uint32_t v=0;
+                    for(unsigned i=0;i<4;++i)v=(v<<8)|data[at+i];
+                    return v;
+                };
+                for(std::size_t pos=0;pos<table_bytes;) {
+                    need(table_bytes-pos>=8 && data[pos],
+                         "partition-offset relocation invalid path-table record");
+                    const auto n=std::size_t(data[pos]);
+                    const auto length=8+n+n%2;
+                    need(length<=table_bytes-pos,
+                         "partition-offset relocation truncated path-table record");
+                    visit(pos,(std::uint64_t(view.base)+get(pos+2))*block);
+                    pos+=length;
+                }
+            };
+            std::vector<std::uint64_t> members;
+            std::set<std::uint64_t> moved;
+            walk_table(table,false,[&](std::size_t,std::uint64_t at) {
+                need(old_dirs.contains(at),"partition-offset relocation unknown directory");
+                members.push_back(at);
+                if(growth.contains(at)) {
+                    need(accounted.insert(at).second && moved.insert(at).second,
+                         "partition-offset relocation directory is shared by views");
+                }
+            });
+            if(moved.empty())continue;
+            const auto new_lba=[&](const Growth& g) {
+                need(g.at/block>=view.base && g.at/block-view.base<=0xffffffffull,
+                     "partition-offset relocated directory LBA invalid");
+                return static_cast<std::uint32_t>(g.at/block-view.base);
+            };
+            // Change directory record references only, retaining the
+            // complete identifier, timestamp and System Use bytes.
+            const auto fix_records=[&](std::vector<Bytes>& records) {
+                bool changed=false;
+                for(auto& rec:records) {
+                    if(!(rec[25]&2u))continue;
+                    const auto at=(std::uint64_t(view.base)+le(rec,2))*block;
+                    if(!moved.contains(at))continue;
+                    const auto& g=growth.at(at);
+                    need(le(rec,10)==g.old_bytes,
+                         "partition-offset relocation directory reference size differs");
+                    both(rec,2,new_lba(g));
+                    both(rec,10,static_cast<std::uint32_t>(g.bytes));
+                    changed=true;
+                }
+                return changed;
+            };
+            for(const auto at:members) {
+                edit_tick(progress);
+                const auto bytes=old_dirs.at(at);
+                auto it=dirs.find(at);
+                if(it!=dirs.end()) {
+                    need(it->second.bytes==bytes,
+                         "partition-offset relocation directory size differs");
+                    (void)fix_records(it->second.records);
+                } else {
+                    auto records=read_dir(at,bytes);
+                    if(!fix_records(records))continue;
+                    require_parent(at,bytes);
+                    need(dirs.emplace(at,DirectoryPatch{at,bytes,
+                        std::move(records),{},{}}).second,
+                        "partition-offset relocation duplicate reference patch");
+                }
+            }
+            // Every path table retains its size, ordering and parent
+            // numbers. Only the location fields of moved directories
+            // change, in that table's own byte order and LBA base.
+            const auto padded=(std::uint64_t(table_bytes)+block-1)/block*block;
+            for(const std::size_t field:{140u,144u,148u,152u}) {
+                const bool big=field>=148;
+                std::uint32_t lba=0;
+                if(big)for(unsigned i=0;i<4;++i)lba=(lba<<8)|vd[field+i];
+                else lba=le(vd,field);
+                if(!lba)continue;
+                const auto at=(std::uint64_t(view.base)+lba)*block;
+                unsigned owners=0;
+                for(const auto& [begin,len]:image.iso_auxiliary_regions) {
+                    if(!intersect(at,padded,begin,len))continue;
+                    need(begin==at && len==padded,
+                         "partition-offset relocation path table overlaps auxiliary data");
+                    ++owners;
+                }
+                need(owners==1,"partition-offset relocation path table ownership ambiguous");
+                for(const auto* ranges:{&image.offset_directory_regions,
+                                       &image.boot_regions,&image.hybrid_protected_regions})
+                    for(const auto& [begin,len]:*ranges)
+                        need(!intersect(at,padded,begin,len),
+                             "partition-offset relocation path table overlaps protected data");
+                for(const auto& payloads:image.offset_payload_views)
+                    for(const auto& [begin,len]:payloads)
+                        need(!intersect(at,padded,begin,len),
+                             "partition-offset relocation path table overlaps payload");
+                auto data=image.read(at,static_cast<std::size_t>(padded));
+                std::set<std::uint64_t> found;
+                walk_table(data,big,[&](std::size_t pos,std::uint64_t physical) {
+                    if(!moved.contains(physical))return;
+                    need(found.insert(physical).second,
+                         "partition-offset relocation duplicate path-table reference");
+                    put(data,pos+2,new_lba(growth.at(physical)),4,big);
+                });
+                need(found==moved &&
+                     auxiliary_writes.emplace(at,std::move(data)).second,
+                     "partition-offset relocation incomplete path-table references");
+            }
+            const auto root_at=(std::uint64_t(view.base)+le(vd,158))*block;
+            if(moved.contains(root_at)) {
+                auto& descriptors=view.base?expected_offset_descriptors:expected_descriptors;
+                const auto descriptor=std::find_if(descriptors.begin(),descriptors.end(),
+                    [&](const auto& entry){return entry.second[0]==(view.joliet?2u:1u);});
+                need(descriptor!=descriptors.end(),"partition-offset relocated root descriptor missing");
+                const auto field_at=std::uint64_t(descriptor->first)*block+158;
+                unsigned owners=0;
+                for(const auto& [begin,len]:image.iso_auxiliary_regions) {
+                    if(!intersect(field_at,16,begin,len))continue;
+                    need(begin==16ull*block && len>=19ull*block,
+                         "partition-offset relocated root overlaps auxiliary data");
+                    ++owners;
+                }
+                need(owners==1,"partition-offset relocated root ownership ambiguous");
+                for(const auto* ranges:{&image.offset_directory_regions,
+                                       &image.hybrid_protected_regions,&image.boot_regions})
+                    for(const auto& [begin,len]:*ranges)
+                        need(!intersect(field_at,16,begin,len),
+                             "partition-offset relocated root overlaps protected data");
+                for(const auto& payloads:image.offset_payload_views)
+                    for(const auto& [begin,len]:payloads)
+                        need(!intersect(field_at,16,begin,len),
+                             "partition-offset relocated root overlaps payload");
+                const auto& g=growth.at(root_at);
+                need(le(vd,166)==g.old_bytes,"partition-offset original root length differs");
+                both(descriptor->second,158,new_lba(g));
+                both(descriptor->second,166,static_cast<std::uint32_t>(g.bytes));
+                Bytes field(descriptor->second.begin()+158,descriptor->second.begin()+174);
+                need(auxiliary_writes.emplace(field_at,std::move(field)).second,
+                     "partition-offset duplicate relocated root update");
+            }
+            // Existing and newly inserted file records have identical
+            // payload mappings; only their parent allocation may move.
+            for(auto& rec:expected_records[vi]) {
+                if(!moved.contains(rec.parent_at))continue;
+                const auto& g=growth.at(rec.parent_at);
+                need(rec.parent_bytes==g.old_bytes,
+                     "partition-offset relocated file parent length differs");
+                rec.parent_at=g.at;rec.parent_bytes=g.bytes;
+            }
+        }
+        need(accounted.size()==growth.size(),
+             "partition-offset relocation directory missing from all views");
+    }
+    std::map<std::uint64_t,Bytes> directory_writes;
+    for(auto& [at,dir]:dirs) {
+        edit_tick(progress);
+        const auto moved=growth.find(at);
+        const auto destination=moved==growth.end()?at:moved->second.at;
+        const auto capacity=moved==growth.end()?dir.bytes:moved->second.bytes;
         Bytes out;
         for(const auto& rec:dir.records) {
             if(out.size()%block+rec.size()>block)
                 out.resize((out.size()/block+1)*block);
-            need(out.size()<=dir.bytes && rec.size()<=dir.bytes-out.size(),
-                 "partition-offset creation requires directory growth");
+            need(out.size()<=capacity && rec.size()<=capacity-out.size(),
+                 "partition-offset directory exceeds planned capacity");
             out.insert(out.end(),rec.begin(),rec.end());
         }
-        out.resize(static_cast<std::size_t>(dir.bytes),0);
-        directory_writes.emplace(at,std::move(out));
+        out.resize(static_cast<std::size_t>(capacity),0);
+        need(directory_writes.emplace(destination,std::move(out)).second,
+             "partition-offset directory write allocation is not unique");
     }
     std::vector<OpticalOverlay> overlays;
     for(const auto& [at,data]:directory_writes)

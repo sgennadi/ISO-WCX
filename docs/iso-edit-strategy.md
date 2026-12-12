@@ -569,3 +569,17 @@ auxiliary extent set and all surviving directory and payload mappings.
 Existing directory allocation growth and partition expansion remain
 outside this change. Independent xorriso regression forces a real Joliet
 path table to cross the 2048-byte boundary and then shrink back.
+
+## Partition-offset directory allocation growth (development)
+
+Add-only F5 batches may relocate an existing full directory into a larger
+allocation in the verified common zero tail. The plan updates all four
+views' directory records, dot/parent references, mandatory and optional
+path-table LBA fields, and a moved root's descriptor record. It preserves
+original directory sectors, original file payloads, CE areas, table
+allocation sizes, boot resources and partition geometry. The staged
+parser must reproduce exactly the planned directory extent set and all
+payload-to-parent mappings. Topology-changing operations that also need
+directory allocation growth, images without sufficient common zero tail,
+and arbitrary partition expansion remain unsupported. Synthetic root and
+independent nested-directory growth regressions verify the new plan.

@@ -1241,6 +1241,52 @@ def main(binary, reader=None):
         source.write_bytes(b'B'*B)
         run('add','BIOS.IMG',False)
         run('add','EFI.IMG',False)
+        # Force all four root directories to relocate in one add-only
+        # batch, retaining the old directory sectors and boot bytes.
+        expanded=bytearray(offset)
+        expanded.extend(bytes(256*B-len(expanded)))
+        struct.pack_into('<II',expanded,454,64,(256-16)*4)
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            both(expanded,vd*B+80,256-base)
+        image.write_bytes(expanded)
+        source.write_bytes(b'growth payload')
+        names=[f'ROOT-{i:02d}-'+'X'*32+'.TXT' for i in range(24)]
+        args=[part for name in names for part in ('add',name,str(source))]
+        batch(*args)
+        grown=image.read_bytes()
+        assert len(grown)==len(expanded)
+        assert grown[:16*B]==expanded[:16*B]
+        assert grown[40*B:44*B]==expanded[40*B:44*B]
+        assert grown[55*B:61*B]==expanded[55*B:61*B]
+        for vd,base,old_root in ((16,0,40),(18,0,41),(32,16,42),(33,16,43)):
+            # The actual view order is independent of the order in which
+            # the new physical directories are allocated.
+            new_root=base+struct.unpack_from('<I',grown,vd*B+158)[0]
+            size=struct.unpack_from('<I',grown,vd*B+166)[0]
+            assert new_root!=old_root and size>B
+            assert new_root==base+struct.unpack_from('>I',grown,vd*B+162)[0]
+            for field,order in ((140,'little'),(148,'big')):
+                table=base+int.from_bytes(grown[vd*B+field:vd*B+field+4],order)
+                assert new_root==base+int.from_bytes(grown[table*B+2:table*B+6],order)
+            dot=new_root*B
+            parent=dot+grown[dot]
+            for pos in (dot,parent):
+                assert base+struct.unpack_from('<I',grown,pos+2)[0]==new_root
+                assert struct.unpack_from('<I',grown,pos+10)[0]==size
+        if reader:
+            out=root/'offset-grown-root'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            for name in names:assert (out/name).read_bytes()==b'growth payload'
+            assert (out/'rr-file').read_bytes()==b'world'
+        image.write_bytes(expanded)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',*args],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==expanded
+        assert not list(root.glob('.iso-wcx-edit-*'))
+        image.write_bytes(offset)
+        batch(*args,ok=False)
         # Grow only into zero padding inside the last allocated sector.
         # The same physical extent is visible through all four views.
         image.write_bytes(offset)

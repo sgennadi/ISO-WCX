@@ -249,6 +249,80 @@ def path_table_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
     print("PASS: partition-offset path table growth and shrink",flush=True)
 
 
+def directory_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
+    """Real RRIP/Joliet nested directory with an existing child.
+
+    Grow its allocation using one F5 batch. Verify both namespaces,
+    literal path-table relocation references and surviving child paths.
+    """
+    source=root/"directory-growth-source"
+    (source/"data"/"child").mkdir(parents=True)
+    marker=b"surviving nested payload"
+    child_marker=b"surviving child payload"
+    (source/"data"/"original.txt").write_bytes(marker)
+    (source/"data"/"child"/"keep.txt").write_bytes(child_marker)
+    image=root/"directory-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    original.extend(bytes(128*B))
+    blocks=len(original)//B
+    for i in range(4):
+        entry=446+16*i
+        if original[entry+4]==0x17:
+            assert struct.unpack_from("<I",original,entry+8)[0]==BASE*4
+            struct.pack_into("<I",original,entry+12,(blocks-BASE)*4)
+        else:
+            assert original[entry+4]==0
+    views=descriptors(original,0)+descriptors(original,BASE)
+    for base,lba in views:
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    def parent_locations(data):
+        locations=[]
+        for base,lba in views:
+            at=(base+mirrored(data,lba*B+158))*B
+            end=at+mirrored(data,lba*B+166)
+            found=[]
+            while at<end:
+                n=data[at]
+                if not n:
+                    at=(at//B+1)*B
+                    continue
+                ident=data[at+33:at+33+data[at+32]]
+                if data[at+25]&2 and ident not in (b"\\0",b"\\1"):
+                    found.append(((base+mirrored(data,at+2))*B,mirrored(data,at+10)))
+                at+=n
+            assert len(found)==1,found
+            locations.append(found[0])
+        return locations
+    old=parent_locations(original)
+    assert all(size==B for _,size in old)
+    incoming=root/"directory-growth-input"
+    incoming.write_bytes(b"new nested file")
+    names=["data/"+f"item-{i:02d}-"+"x"*40+".txt" for i in range(24)]
+    args=[part for name in names for part in ("add",name,incoming)]
+    execute(editor,image,"batch",*args)
+    grown=image.read_bytes()
+    assert len(grown)==len(original) and grown[:16*B]==original[:16*B]
+    for (old_at,old_size),(new_at,new_size) in zip(old,parent_locations(grown)):
+        assert new_at!=old_at and new_size>old_size
+        assert grown[old_at:old_at+old_size]==original[old_at:old_at+old_size]
+    for payload in (marker,child_marker):
+        assert target_records(grown,payload)[0]==target_records(original,payload)[0]
+    partition=root/"directory-growth-partition.iso"
+    partition_image(grown,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/original.txt",root)==marker
+        assert extract(xorriso,view,"data/child/keep.txt",root)==child_marker
+        for name in (names[0],names[-1]):
+            assert extract(xorriso,view,name,root)==incoming.read_bytes()
+    no_workspace_leak(root)
+    print("PASS: partition-offset directory allocation growth",flush=True)
+
+
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
@@ -517,6 +591,7 @@ def main(editor: str, xorriso: str) -> None:
                         assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
                     no_workspace_leak(root)
         path_table_growth(editor,xorriso,root)
+        directory_growth(editor,xorriso,root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")
 
 
