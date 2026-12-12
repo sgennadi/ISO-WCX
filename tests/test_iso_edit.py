@@ -1101,8 +1101,52 @@ def main(binary, reader=None):
         run('add','rr-file',False)
         image.write_bytes(offset)
         source.write_bytes(b'RENEW')
-        for op,name in (('add','NEW.TXT'),('mkdir','NEW-DIR'),('delete','rr-file')):
+        # New regular files fit the existing four directories and the
+        # common zero tail; directory topology changes remain refused.
+        run('add','NEW.TXT')
+        added=image.read_bytes()
+        assert len(added)==len(offset)
+        assert added[64*B:64*B+5]==b'RENEW'
+        for at in (40,41,42,43):
+            data=added[at*B:(at+1)*B]
+            assert data!=offset[at*B:(at+1)*B]
+        expected=bytearray(offset)
+        for at in (40,41,42,43):
+            expected[at*B:(at+1)*B]=added[at*B:(at+1)*B]
+        expected[64*B:64*B+5]=b'RENEW'
+        assert added==expected
+        if reader:
+            out=root/'offset-new-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'NEW.TXT').read_bytes()==b'RENEW'
+            assert (out/'rr-file').read_bytes()==b'world'
+        source.write_bytes(b'second')
+        run('add','Z-SECOND.BIN')
+        if reader:
+            out=root/'offset-second-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'NEW.TXT').read_bytes()==b'RENEW'
+            assert (out/'Z-SECOND.BIN').read_bytes()==b'second'
+        image.write_bytes(offset)
+        for op,name in (('mkdir','NEW-DIR'),('delete','rr-file'),
+                        ('add','missing/NEW.TXT')):
             run(op,name,False)
+        bad=bytearray(offset)
+        bad[40*B+1900]=0x5a
+        image.write_bytes(bad)
+        run('add','NEW.TXT',False)
+        image.write_bytes(offset)
+        source.write_bytes(b'R'* (27*B))
+        run('add','NEW.TXT',False)
+        source.write_bytes(b'RENEW')
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','NEW.TXT',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset
+        assert not list(root.glob('.iso-wcx-edit-*'))
         source.write_bytes(b'B'*B)
         run('add','BIOS.IMG',False)
         run('add','EFI.IMG',False)

@@ -369,6 +369,22 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso,view,logical,root)==replacement
                     assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
                 no_workspace_leak(root)
+                # Add both a nested and a root file to existing directories.
+                # Each independent filesystem must retain the old payloads.
+                for name,payload in (("data/new-file.txt",b"nested new file"),
+                                     ("new-root.bin",b"root new file")):
+                    incoming.write_bytes(payload)
+                    before=image.read_bytes()
+                    execute(editor,image,"add",name,incoming)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before)
+                    assert updated[:35*B]==before[:35*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
 
 

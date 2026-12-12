@@ -13,7 +13,7 @@ import tempfile
 
 from test_images import B
 from test_iso_edit import (fixture, emulated_boot_fixture, read_image,
-                           rrip_hybrid_fixture, validate_path_tables)
+                           rrip_hybrid_fixture, partition_offset_fixture, validate_path_tables)
 from test_udf_bridge_edit import descriptor_bridge
 
 
@@ -135,6 +135,16 @@ def main(plugin, runner):
         assert edit("delete", "rr-file") != 0, (
             "WCX allowed unsafe RRIP hybrid file deletion")
         assert image.read_bytes() == rr_after
+
+        # Actual WCX ABI for new-file creation in four partition-offset
+        # views, rather than only the native archive editor.
+        original_offset=partition_offset_fixture()
+        image.write_bytes(original_offset)
+        (source / "OFFSET-NEW.TXT").write_bytes(b"WCX partition-offset creation")
+        assert edit("pack","OFFSET-NEW.TXT")==0
+        assert len(image.read_bytes())==len(original_offset)
+        assert image.read_bytes()[:35*B]==original_offset[:35*B]
+        assert read_image(image,True)["OFFSET-NEW.TXT"]==b"WCX partition-offset creation"
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,

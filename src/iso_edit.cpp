@@ -2154,6 +2154,402 @@ void protect_hybrid_target(const Node& node,const Image& image) {
     for(const auto& child:node.children)protect_hybrid_target(*child,image);
 }
 
+// Common allocator for relocation and new payloads; never use interior holes.
+std::uint64_t allocate_partition_offset_tail(Image& image,
+        std::optional<std::pair<std::uint64_t,std::uint64_t>>& offset_tail,
+        std::uint64_t bytes,const EditProgress& progress) {
+    need(image.offset_partition_blocks && image.boot_regions_bounded,
+         "partition-offset relocation requires bounded boot resources");
+    if(!offset_tail) {
+        std::uint64_t limit=image.offset_partition_end/block*block;
+        for(const auto& [lba,vd]:image.descriptors) {
+            (void)lba;
+            limit=std::min(limit,std::uint64_t(le(vd,80))*block);
+        }
+        for(const auto& [lba,vd]:image.offset_descriptors) {
+            (void)lba;
+            limit=std::min(limit,(std::uint64_t(le(vd,80))+
+                image.offset_partition_blocks)*block);
+        }
+        std::uint64_t first=64ull*block;
+        const auto include=[&](std::uint64_t at,std::uint64_t len) {
+            need(at<=image.size && len<=image.size-at,
+                 "partition-offset relocation extent is out of bounds");
+            if(len && at<limit)
+                first=std::max(first,std::min(limit,
+                    (at+len+block-1)/block*block));
+        };
+        std::vector<const Node*> nodes{image.root.get()};
+        for(std::size_t i=0;i<nodes.size();++i) {
+            each_extent(*nodes[i],include);
+            for(const auto& child:nodes[i]->children)nodes.push_back(child.get());
+            need(nodes.size()<=200000,"partition-offset namespace exceeds budget");
+        }
+        for(const auto& view:image.offset_payload_views)
+            for(const auto& [at,len]:view)include(at,len);
+        for(const auto* ranges:{&image.offset_directory_regions,
+                &image.iso_auxiliary_regions,&image.joliet_regions,
+                &image.joliet_directory_regions,&image.boot_regions,
+                &image.hybrid_protected_regions})
+            for(const auto& [at,len]:*ranges)include(at,len);
+        need(first<=limit && limit-first<=256ull*1024*1024,
+             "partition-offset relocation has no bounded common zero tail");
+        // Inspect the entire tail once, before allocating anything.
+        // This preserves unreferenced nonzero vendor/boot data too.
+        for(auto at=first;at<limit;) {
+            edit_tick(progress);
+            const auto count=static_cast<std::size_t>(
+                std::min<std::uint64_t>(256u*1024u,limit-at));
+            const auto data=image.read(at,count);
+            need(std::all_of(data.begin(),data.end(),[](auto c){return c==0;}),
+                 "partition-offset relocation tail contains nonzero data");
+            at+=count;
+        }
+        offset_tail=std::make_pair(first,limit);
+    }
+    auto& [first,limit]=*offset_tail;
+    const auto rounded=(bytes+block-1)/block*block;
+    need(rounded<=limit-first,
+         "partition-offset relocation has insufficient common zero tail");
+    const auto at=first;
+    first+=rounded;
+    return at;
+}
+
+// The add-only profile retains the existing directory extents and path
+// tables. It copies literal directory records without altering their
+// identifiers, timestamps, RRIP metadata, CE addresses or payload LBAs.
+// Every directory in all four views must have adequate record capacity.
+void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
+        const Disc& original,const std::vector<ArchiveChange>& changes,
+        const EditProgress& progress) {
+    need(image.offset_partition_blocks && image.joliet && image.iso_system_use &&
+         original.format()=="Rock Ridge" && image.boot_regions_bounded &&
+         image.offset_descriptors.size()==2 && image.offset_payload_views.size()==4 &&
+         image.offset_file_records.size()==4 && !changes.empty(),
+         "partition-offset creation requires four verified RRIP/Joliet views");
+    struct View {
+        const Bytes* vd;
+        std::uint32_t base;
+        bool joliet;
+    };
+    std::vector<View> views;
+    for(const bool joliet:{false,true}) {
+        const auto type=joliet?2u:1u;
+        const auto found=std::find_if(image.descriptors.begin(),image.descriptors.end(),
+            [&](const auto& entry){return entry.second[0]==type;});
+        need(found!=image.descriptors.end(),"partition-offset absolute descriptor missing");
+        views.push_back({&found->second,0,joliet});
+        views.push_back({&image.offset_descriptors[joliet?1:0].second,
+                         image.offset_partition_blocks,joliet});
+    }
+    struct DirectoryPatch {
+        std::uint64_t at{},bytes{};
+        std::vector<Bytes> records;
+        std::vector<Bytes> additions;
+    };
+    std::map<std::uint64_t,DirectoryPatch> dirs;
+    const auto id=[](const Bytes& rec) {
+        const auto n=std::size_t(rec.at(32));
+        need(n && n<=rec.size()-33,"partition-offset creation identifier invalid");
+        return Bytes(rec.begin()+33,rec.begin()+33+static_cast<std::ptrdiff_t>(n));
+    };
+    const auto dot=[&](const Bytes& rec) {
+        const auto name=id(rec);
+        return name.size()==1 && name.front()<=1;
+    };
+    auto read_dir=[&](std::uint64_t at,std::uint64_t bytes) {
+        need(bytes && bytes%block==0 && bytes<=64ull*1024*1024 &&
+             at<=image.size && bytes<=image.size-at,
+             "partition-offset creation parent exceeds bounds");
+        const auto data=image.read(at,static_cast<std::size_t>(bytes));
+        std::vector<Bytes> records;
+        for(std::size_t pos=0;pos<data.size();) {
+            const auto n=std::size_t(data[pos]);
+            if(!n) {
+                const auto end=(pos/block+1)*block;
+                need(std::all_of(data.begin()+static_cast<std::ptrdiff_t>(pos),
+                     data.begin()+static_cast<std::ptrdiff_t>(end),[](auto b){return b==0;}),
+                     "partition-offset directory contains nonzero padding");
+                pos=end;
+                continue;
+            }
+            need(n>=34 && n<=data.size()-pos && n<=block-pos%block &&
+                 records.size()<200000,"partition-offset creation directory record invalid");
+            records.emplace_back(data.begin()+static_cast<std::ptrdiff_t>(pos),
+                                 data.begin()+static_cast<std::ptrdiff_t>(pos+n));
+            pos+=n;
+        }
+        need(records.size()>=2 && id(records[0])==Bytes{0} && id(records[1])==Bytes{1},
+             "partition-offset creation parent lacks dot records");
+        return records;
+    };
+    const auto rr_read=[&](const View& view,const Bytes& rec) {
+        return rock_ridge_entry(rec,0,[&](std::uint64_t at,std::size_t n) {
+            const auto base=std::uint64_t(view.base)*block;
+            need(at<=image.size-base && n<=image.size-base-at,
+                 "partition-offset RRIP continuation outside image");
+            return image.read(base+at,n);
+        });
+    };
+    const auto name_of=[&](const View& view,const Bytes& rec) {
+        auto name=decode(id(rec),view.joliet,bool(rec[25]&2u));
+        if(!view.joliet) {
+            const auto rr=rr_read(view,rec);
+            if(rr.alternate_name)name=edit_path(*rr.alternate_name);
+        }
+        need(name.find('/')==std::string::npos,"partition-offset creation unsafe identifier");
+        return name;
+    };
+    const auto require_parent=[&](std::uint64_t at,std::uint64_t bytes) {
+        unsigned owners=0;
+        for(const auto& [begin,len]:image.offset_directory_regions) {
+            if(!intersect(at,bytes,begin,len))continue;
+            need(at==begin && bytes==len,"partition-offset parent overlaps another directory");
+            ++owners;
+        }
+        need(owners==1,"partition-offset parent is not uniquely owned");
+        for(const auto* ranges:{&image.iso_auxiliary_regions,
+                               &image.hybrid_protected_regions,&image.boot_regions})
+            for(const auto& [begin,len]:*ranges)
+                need(!intersect(at,bytes,begin,len),
+                     "partition-offset parent overlaps protected metadata");
+        for(const auto& payloads:image.offset_payload_views)
+            for(const auto& [begin,len]:payloads)
+                need(!intersect(at,bytes,begin,len),
+                     "partition-offset parent overlaps a file payload");
+    };
+    std::optional<std::pair<std::uint64_t,std::uint64_t>> tail;
+    std::vector<BridgePatch> patches;
+    auto expected_payloads=image.offset_payload_views;
+    auto expected_records=image.offset_file_records;
+    std::map<std::string,const Item*> before_items;
+    for(const auto& item:original.items())
+        need(before_items.emplace(upper(item.path),&item).second,
+             "partition-offset creation ambiguous visible namespace");
+    for(const auto& change:changes) {
+        edit_tick(progress);
+        const auto key=edit_path(change.path);
+        need(!change.remove && !change.directory &&
+             !before_items.contains(upper(key)) &&
+             std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
+             "partition-offset creation requires new regular files only");
+        const auto bytes=std::filesystem::file_size(change.source);
+        need(bytes && bytes<=iso_max_section,
+             "partition-offset new file requires a nonempty single extent");
+        const auto slash=key.rfind('/');
+        const auto leaf=slash==std::string::npos?key:key.substr(slash+1);
+        const auto parent=slash==std::string::npos?std::string{}:key.substr(0,slash);
+        if(!parent.empty()) {
+            const auto found=before_items.find(upper(parent));
+            need(found!=before_items.end() && found->second->directory &&
+                 found->second->path==parent,
+                 "partition-offset creation parent must already exist in Rock Ridge");
+        }
+        // Use a normal portable primary identifier when possible and a
+        // deterministic short alias otherwise. All relative views use
+        // precisely the same identifier. Never overwrite an old alias.
+        Bytes primary_id;
+        try {
+            primary_id=identifier(leaf,false,false);
+            if(33+primary_id.size()+1+36+5+leaf.size()>255)
+                throw EditUnsupported("short primary alias required");
+        } catch(const EditUnsupported&) {
+            primary_id=identifier(iso_alias(leaf,false),false,false);
+        }
+        const auto joliet_id=identifier(leaf,true,false);
+        const auto at=allocate_partition_offset_tail(image,tail,bytes,progress);
+        std::vector<Bytes> primary_path,joliet_path;
+        for(std::size_t vi=0;vi<views.size();++vi) {
+            const auto& view=views[vi];
+            const auto& vd=*view.vd;
+            auto dir_at=(std::uint64_t(view.base)+le(vd,158))*block;
+            auto dir_bytes=std::uint64_t(le(vd,166));
+            auto records=read_dir(dir_at,dir_bytes);
+            if(!view.joliet) {
+                const auto skip=rock_ridge_skip(records[0]);
+                need(skip && *skip==0 && rr_read(view,records[0]).extension,
+                     "partition-offset creation requires recognized RRIP in both primary views");
+            }
+            std::vector<Bytes> raw_path;
+            std::istringstream components(parent);
+            std::string part;
+            while(std::getline(components,part,'/')) {
+                edit_tick(progress);
+                const Bytes* found=nullptr;
+                for(const auto& rec:records) {
+                    if(dot(rec) || upper(name_of(view,rec))!=upper(part))continue;
+                    need(!found && name_of(view,rec)==part && (rec[25]&2u),
+                         "partition-offset parent path is ambiguous or not a directory");
+                    if(!view.joliet) {
+                        const auto rr=rr_read(view,rec);
+                        need(!rr.symlink && !rr.relocated && !rr.child_link,
+                             "partition-offset parent is a special Rock Ridge entry");
+                    }
+                    found=&rec;
+                }
+                need(found,"partition-offset parent is missing in one namespace");
+                raw_path.push_back(id(*found));
+                dir_at=(std::uint64_t(view.base)+le(*found,2))*block;
+                dir_bytes=le(*found,10);
+                records=read_dir(dir_at,dir_bytes);
+            }
+            auto& paired_path=view.joliet?joliet_path:primary_path;
+            if(vi%2==0)paired_path=raw_path;
+            else need(raw_path==paired_path,"partition-offset relative parent path differs");
+            require_parent(dir_at,dir_bytes);
+            auto [it,inserted]=dirs.try_emplace(dir_at,DirectoryPatch{dir_at,dir_bytes,{},{}});
+            auto& dir=it->second;
+            if(inserted)dir.records=std::move(records);
+            else need(dir.bytes==dir_bytes && dir.records==records,
+                      "partition-offset creation directory mapping differs");
+            const auto& new_id=view.joliet?joliet_id:primary_id;
+            const auto check_collision=[&](const Bytes& rec) {
+                if(dot(rec))return;
+                need(id(rec)!=new_id &&
+                     upper(decode(id(rec),view.joliet,bool(rec[25]&2u)))!=upper(leaf) &&
+                     upper(name_of(view,rec))!=upper(leaf),
+                     "partition-offset new file collides with an existing name or alias");
+            };
+            for(const auto& rec:dir.records)check_collision(rec);
+            for(const auto& rec:dir.additions)check_collision(rec);
+            Node n;
+            n.logical=leaf;n.lba=static_cast<std::uint32_t>(at/block-view.base);
+            n.size=bytes;n.record.resize(34,0);
+            n.record[18]=126;n.record[19]=1;n.record[20]=1;
+            dir.additions.push_back(record(n,new_id,view.joliet?1u:0u,
+                                    nullptr,nullptr,false,view.joliet?nullptr:&n.rr_record));
+            expected_payloads[vi].emplace_back(at,bytes);
+            expected_records[vi].push_back({at,bytes,0,dir_at,dir_bytes});
+        }
+        patches.push_back({key,change.source,at,bytes});
+    }
+    // Preserve the relative ordering of all original records. Insert
+    // new identifiers in the existing order and repack on sector
+    // boundaries, without moving any directory extent or path table.
+    std::map<std::uint64_t,Bytes> directory_writes;
+    const Image::OffsetIdentifierLess less;
+    for(auto& [at,dir]:dirs) {
+        edit_tick(progress);
+        for(auto& addition:dir.additions) {
+            const auto name=id(addition);
+            const auto pos=std::find_if(dir.records.begin()+2,dir.records.end(),
+                [&](const Bytes& existing){return less(name,id(existing));});
+            dir.records.insert(pos,std::move(addition));
+        }
+        Bytes out;
+        for(const auto& rec:dir.records) {
+            if(out.size()%block+rec.size()>block)
+                out.resize((out.size()/block+1)*block);
+            need(out.size()<=dir.bytes && rec.size()<=dir.bytes-out.size(),
+                 "partition-offset creation requires directory growth");
+            out.insert(out.end(),rec.begin(),rec.end());
+        }
+        out.resize(static_cast<std::size_t>(dir.bytes),0);
+        directory_writes.emplace(at,std::move(out));
+    }
+    std::vector<OpticalOverlay> overlays;
+    for(const auto& [at,data]:directory_writes)
+        overlays.push_back({at,data.size(),nullptr,std::span<const unsigned char>(data)});
+    for(const auto& patch:patches)
+        overlays.push_back({patch.at,patch.bytes,&patch.source,{}});
+    std::sort(overlays.begin(),overlays.end(),
+        [](const auto& a,const auto& b){return a.at<b.at;});
+    std::uint64_t end=0;
+    for(const auto& overlay:overlays) {
+        need(overlay.at>=end && overlay.at<=image.size &&
+             overlay.bytes<=image.size-overlay.at,
+             "partition-offset creation overlapping mutations");
+        end=overlay.at+overlay.bytes;
+    }
+    EditTransaction tx(path);
+    auto output=prepare_iso_stage(tx,path,image.file,image.size,progress);
+    for(const auto& overlay:overlays) {
+        edit_tick(progress);
+        output.seekp(static_cast<std::streamoff>(overlay.at));
+        need(bool(output),"partition-offset creation seek failed");
+        if(overlay.source) {
+            std::ifstream input(*overlay.source,std::ios::binary);
+            need(bool(input),"partition-offset creation source unavailable");
+            copy_bytes(input,output,overlay.bytes,progress);
+            need(input.peek()==std::char_traits<char>::eof() && !input.bad(),
+                 "partition-offset creation source grew or became unreadable");
+        } else {
+            output.write(reinterpret_cast<const char*>(overlay.field.data()),
+                         static_cast<std::streamsize>(overlay.field.size()));
+            need(bool(output),"partition-offset creation metadata write failed");
+        }
+    }
+    output.flush();need(bool(output),"partition-offset creation flush failed");
+    output.close();image.file.close();
+    {
+        Image verified(tx.output,true);
+        need(verified.size==image.size && verified.descriptors==image.descriptors &&
+             verified.offset_descriptors==image.offset_descriptors &&
+             verified.offset_partition_blocks==image.offset_partition_blocks &&
+             verified.offset_partition_end==image.offset_partition_end &&
+             verified.offset_directory_regions==image.offset_directory_regions &&
+             verified.iso_auxiliary_regions==image.iso_auxiliary_regions &&
+             verified.hybrid_protected_regions==image.hybrid_protected_regions &&
+             verified.boot_entries==image.boot_entries &&
+             verified.boot_lbas==image.boot_lbas &&
+             verified.boot_regions==image.boot_regions &&
+             verified.boot_regions_bounded && !verified.udf_bridge,
+             "partition-offset creation changed boot or namespace geometry");
+        need(verified.offset_payload_views.size()==4 && verified.offset_file_records.size()==4,
+             "partition-offset creation lost namespace views");
+        const auto mappings=[](const auto& records) {
+            std::vector<std::array<std::uint64_t,4>> result;
+            for(const auto& rec:records)
+                result.push_back({rec.data_at,rec.data_bytes,rec.parent_at,rec.parent_bytes});
+            std::sort(result.begin(),result.end());
+            return result;
+        };
+        for(std::size_t vi=0;vi<4;++vi) {
+            auto actual=verified.offset_payload_views[vi];
+            auto& expected=expected_payloads[vi];
+            std::sort(actual.begin(),actual.end());std::sort(expected.begin(),expected.end());
+            need(actual==expected &&
+                 mappings(verified.offset_file_records[vi])==mappings(expected_records[vi]),
+                 "partition-offset creation physical mapping differs from plan");
+        }
+        const Disc independent(tx.output);
+        need(independent.format()=="Rock Ridge" &&
+             independent.items().size()==original.items().size()+patches.size(),
+             "partition-offset creation visible namespace differs");
+        std::map<std::string,const Item*> actual;
+        for(const auto& item:independent.items())
+            need(actual.emplace(item.path,&item).second,
+                 "partition-offset creation duplicate visible path");
+        for(const auto& old:original.items()) {
+            const auto it=actual.find(old.path);
+            need(it!=actual.end(),"partition-offset creation lost original path");
+            const auto& item=*it->second;
+            need(item.directory==old.directory && item.size==old.size &&
+                 item.attributes==old.attributes && item.dos_time==old.dos_time &&
+                 item.extents.size()==old.extents.size() &&
+                 item.inline_data==old.inline_data && item.direct_source==old.direct_source,
+                 "partition-offset creation modified original entry");
+            for(std::size_t j=0;j<old.extents.size();++j)
+                need(item.extents[j].offset==old.extents[j].offset &&
+                     item.extents[j].length==old.extents[j].length &&
+                     item.extents[j].sparse==old.extents[j].sparse,
+                     "partition-offset creation moved an original payload");
+        }
+        for(const auto& patch:patches) {
+            const auto it=actual.find(patch.path);
+            need(it!=actual.end() && !it->second->directory &&
+                 it->second->size==patch.bytes && it->second->extents.size()==1 &&
+                 it->second->extents[0].offset==patch.at &&
+                 it->second->extents[0].length==patch.bytes &&
+                 !it->second->extents[0].sparse,
+                 "partition-offset creation new file readback differs");
+        }
+    }
+    verify_optical_overlay(path,tx.output,image.size,overlays,progress);
+    tx.commit(progress);
+}
+
 // A non-UDF ISO with a real MBR cannot use the append/rebuild path without
 // risking a desynchronized partition/boot map. Only equal-length edits to
 // already named, non-shared ISO file extents are allowed here.
@@ -2233,61 +2629,8 @@ bool edit_iso_equal_length(
             });
         }
     };
-    // Only use the common, sector-aligned zero tail after EVERY known
-    // extent in all absolute/relative views. Never infer free interior
-    // holes, grow the partition, move an ESP, or overwrite retired data.
     const auto allocate_offset_tail=[&](std::uint64_t bytes) {
-        need(image.offset_partition_blocks && image.boot_regions_bounded,
-             "partition-offset relocation requires bounded boot resources");
-        if(!offset_tail) {
-            std::uint64_t limit=image.offset_partition_end/block*block;
-            for(const auto& [lba,vd]:image.descriptors) {
-                (void)lba;
-                limit=std::min(limit,std::uint64_t(le(vd,80))*block);
-            }
-            for(const auto& [lba,vd]:image.offset_descriptors) {
-                (void)lba;
-                limit=std::min(limit,(std::uint64_t(le(vd,80))+
-                    image.offset_partition_blocks)*block);
-            }
-            std::uint64_t first=64ull*block;
-            const auto include=[&](std::uint64_t at,std::uint64_t len) {
-                need(at<=image.size && len<=image.size-at,
-                     "partition-offset relocation extent is out of bounds");
-                if(len && at<limit)
-                    first=std::max(first,std::min(limit,
-                        (at+len+block-1)/block*block));
-            };
-            for(const auto* n:nodes)each_extent(*n,include);
-            for(const auto& view:image.offset_payload_views)
-                for(const auto& [at,len]:view)include(at,len);
-            for(const auto* ranges:{&image.offset_directory_regions,
-                    &image.iso_auxiliary_regions,&image.joliet_regions,
-                    &image.joliet_directory_regions,&image.boot_regions,
-                    &image.hybrid_protected_regions})
-                for(const auto& [at,len]:*ranges)include(at,len);
-            need(first<=limit && limit-first<=256ull*1024*1024,
-                 "partition-offset relocation has no bounded common zero tail");
-            // Inspect the entire tail once, before allocating anything.
-            // This preserves unreferenced nonzero vendor/boot data too.
-            for(auto at=first;at<limit;) {
-                edit_tick(progress);
-                const auto count=static_cast<std::size_t>(
-                    std::min<std::uint64_t>(256u*1024u,limit-at));
-                const auto data=image.read(at,count);
-                need(std::all_of(data.begin(),data.end(),[](auto c){return c==0;}),
-                     "partition-offset relocation tail contains nonzero data");
-                at+=count;
-            }
-            offset_tail=std::make_pair(first,limit);
-        }
-        auto& [first,limit]=*offset_tail;
-        const auto rounded=(bytes+block-1)/block*block;
-        need(rounded<=limit-first,
-             "partition-offset relocation has insufficient common zero tail");
-        const auto at=first;
-        first+=rounded;
-        return at;
+        return allocate_partition_offset_tail(image,offset_tail,bytes,progress);
     };
     for(const auto& change:changes) {
         edit_tick(progress);
@@ -9335,6 +9678,21 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
             // The partition-offset profile must never reach the ordinary
             // single-descriptor remaster. Its bounded writer can relocate
             // regular files only within a verified common zero tail.
+            if(image.joliet && image.iso_system_use && !changes.empty() &&
+               std::all_of(changes.begin(),changes.end(),[](const auto& c){
+                   return !c.remove && !c.directory;
+               })) {
+                const Disc original(path);
+                if(original.format()=="Rock Ridge" &&
+                   std::all_of(changes.begin(),changes.end(),[&](const auto& c){
+                       const auto key=upper(edit_path(c.path));
+                       return std::none_of(original.items().begin(),original.items().end(),
+                           [&](const Item& item){return upper(item.path)==key;});
+                   })) {
+                    edit_partition_offset_add(path,image,original,changes,progress);
+                    return;
+                }
+            }
             (void)edit_iso_equal_length(path,image,changes,progress);
             return;
         }

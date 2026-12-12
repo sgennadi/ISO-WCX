@@ -503,3 +503,17 @@ all four physical mappings and the complete overlay before atomic commit.
 No new files, directories, deletions, partition movement or arbitrary
 vendor remastering are enabled by this change. Images without a sufficiently
 large common zero tail continue to refuse relocation.
+
+## Partition-offset new regular files (development)
+
+An add-only F5 batch can create nonempty single-extent files in existing
+RRIP/Joliet directories when all four absolute/relative views resolve the
+same parent names, each existing directory has enough record capacity,
+and a common verified zero tail can hold the payloads. Original directory
+records are repacked without altering their literal bytes, path tables or
+addresses. Directory padding must be zero. All original payload mappings,
+visible Rock Ridge entries, boot structures, MBR/ESP and unmodified bytes
+are checked before atomic commit. Mixed add/replace, missing directories,
+empty files, ambiguous names, directory growth, deletion and arbitrary
+partition remastering remain refused. Real vendor media with no common
+zero tail still requires a separate remastering profile.
