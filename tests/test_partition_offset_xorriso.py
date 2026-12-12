@@ -328,9 +328,24 @@ def main(editor: str, xorriso: str) -> None:
             incoming.write_bytes(b"X"*(len(committed)+1))
             execute(editor, image, "add", logical, incoming, expect_success=False)
             assert image.read_bytes() == committed
-            execute(editor, image, "delete", logical, expect_success=False)
-            assert image.read_bytes() == committed
+            # Unlink a regular file in each independently mastered layout,
+            # including the scaled Dell ESP geometry. Keep its old bytes.
+            deleted_at,deleted_fields=target_records(committed,current)
+            execute(editor,image,"delete",logical)
+            deleted=image.read_bytes()
+            assert len(deleted)==len(committed) and deleted[:35*B]==committed[:35*B]
+            assert deleted[deleted_at:deleted_at+len(current)]==current
+            partition_image(deleted,partition)
+            for view in (image,partition):
+                assert extract(xorriso,view,logical,root) is None
+                assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+            if appended:
+                esp_at=esp_entry[1]*512
+                esp_bytes=esp_entry[2]*512
+                assert deleted[esp_at:esp_at+esp_bytes]==committed[esp_at:esp_at+esp_bytes]
             no_workspace_leak(root)
+            # Restore the independent fixture for the relocation/add tests.
+            image.write_bytes(committed)
             if mode == "data-only":
                 # Give the independently mastered data-only volume a
                 # deterministic common zero tail; no partitions move.

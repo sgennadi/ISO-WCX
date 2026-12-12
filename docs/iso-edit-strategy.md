@@ -517,3 +517,15 @@ are checked before atomic commit. Mixed add/replace, missing directories,
 empty files, ambiguous names, directory growth, deletion and arbitrary
 partition remastering remain refused. Real vendor media with no common
 zero tail still requires a separate remastering profile.
+
+## Partition-offset regular-file deletion (development)
+
+The four-view editor also unlinks existing, uniquely owned nonempty
+single-extent regular files, retaining every old payload byte. It locates
+all four literal records by physical ownership (including differing
+Joliet aliases), rejects boot resources and overlapping/special/hard-linked
+entries, then repacks only the existing parent directory extents. No
+partition geometry, path table, directory LBA or allocation is changed.
+Deletion of files with RRIP continuations, directory deletion, empty or
+fragmented files and replacement mixed with namespace edits remain outside
+this profile. Original deleted data is not securely erased or reclaimed.

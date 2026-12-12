@@ -2216,11 +2216,11 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
     return at;
 }
 
-// The add-only profile retains the existing directory extents and path
+// The regular-file directory editor retains the existing directory extents and path
 // tables. It copies literal directory records without altering their
 // identifiers, timestamps, RRIP metadata, CE addresses or payload LBAs.
 // Every directory in all four views must have adequate record capacity.
-void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
+void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         const Disc& original,const std::vector<ArchiveChange>& changes,
         const EditProgress& progress) {
     need(image.offset_partition_blocks && image.joliet && image.iso_system_use &&
@@ -2246,7 +2246,7 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
     struct DirectoryPatch {
         std::uint64_t at{},bytes{};
         std::vector<Bytes> records;
-        std::vector<Bytes> additions;
+        std::vector<Bytes> additions,removals;
     };
     std::map<std::uint64_t,DirectoryPatch> dirs;
     const auto id=[](const Bytes& rec) {
@@ -2321,6 +2321,7 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
     };
     std::optional<std::pair<std::uint64_t,std::uint64_t>> tail;
     std::vector<BridgePatch> patches;
+    std::set<std::string> removed_paths;
     auto expected_payloads=image.offset_payload_views;
     auto expected_records=image.offset_file_records;
     std::map<std::string,const Item*> before_items;
@@ -2330,7 +2331,110 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
     for(const auto& change:changes) {
         edit_tick(progress);
         const auto key=edit_path(change.path);
-        need(!change.remove && !change.directory &&
+        if(change.remove) {
+            const auto found=before_items.find(upper(key));
+            need(found!=before_items.end() && found->second->path==key &&
+                 !change.directory && !found->second->directory,
+                 "partition-offset deletion requires an existing regular file");
+            const auto& item=*found->second;
+            need(item.size && item.extents.size()==1 && !item.extents[0].sparse &&
+                 item.extents[0].length==item.size &&
+                 item.extents[0].offset%block==0 && item.inline_data.empty() &&
+                 item.direct_source.empty(),
+                 "partition-offset deletion requires one nonempty physical extent");
+            const auto at=item.extents[0].offset,bytes=item.size;
+            need(at<=image.size && bytes<=image.size-at,
+                 "partition-offset deletion extent is out of bounds");
+            const auto reject_overlap=[&](const auto& ranges) {
+                for(const auto& [begin,len]:ranges)
+                    need(!intersect(at,bytes,begin,len),
+                         "partition-offset deletion aliases protected data or a special entry");
+            };
+            reject_overlap(image.iso_auxiliary_regions);
+            reject_overlap(image.offset_directory_regions);
+            reject_overlap(image.hybrid_protected_regions);
+            reject_overlap(image.boot_regions);
+            for(const auto lba:image.boot_lbas)
+                need(!intersect(at,bytes,std::uint64_t(lba)*block,block),
+                     "partition-offset deletion targets an El Torito resource");
+            const auto slash=key.rfind('/');
+            const auto leaf=slash==std::string::npos?key:key.substr(slash+1);
+            for(std::size_t vi=0;vi<views.size();++vi) {
+                const auto& view=views[vi];
+                unsigned owners=0;
+                for(const auto& [begin,len]:image.offset_payload_views[vi]) {
+                    if(!intersect(at,bytes,begin,len))continue;
+                    need(begin==at && len==bytes,
+                         "partition-offset deletion overlaps another payload");
+                    ++owners;
+                }
+                need(owners==1,"partition-offset deletion has missing or shared ownership");
+                const Image::OffsetRecord* owner=nullptr;
+                for(const auto& rec:image.offset_file_records[vi]) {
+                    if(rec.data_at!=at || rec.data_bytes!=bytes)continue;
+                    need(!owner,"partition-offset deletion has duplicate records");
+                    owner=&rec;
+                }
+                need(owner,"partition-offset deletion missing literal record");
+                require_parent(owner->parent_at,owner->parent_bytes);
+                auto records=read_dir(owner->parent_at,owner->parent_bytes);
+                const Bytes* selected=nullptr;
+                for(const auto& rec:records) {
+                    if(dot(rec) || (rec[25]&2u) ||
+                       (std::uint64_t(view.base)+le(rec,2))*block!=at ||
+                       le(rec,10)!=bytes)continue;
+                    need(!selected,"partition-offset deletion has ambiguous directory records");
+                    selected=&rec;
+                }
+                need(selected,"partition-offset deletion cannot locate the owned record");
+                // The literal primary and Joliet aliases may differ.
+                // The independent reader identifies the visible RRIP
+                // path; each other view must own precisely the same data.
+                if(!view.joliet) {
+                    const auto rr=rr_read(view,*selected);
+                    need(name_of(view,*selected)==leaf && !rr.symlink &&
+                         !rr.relocated && !rr.child_link &&
+                         (!rr.posix_mode || (*rr.posix_mode&0170000u)==0100000u ||
+                          (*rr.posix_mode&0170000u)==0),
+                         "partition-offset deletion is not a regular Rock Ridge entry");
+                    // CE references are part of the original auxiliary
+                    // range proof. This first deletion profile does not
+                    // retire continuation metadata or reclaim its sectors.
+                    const auto n=std::size_t(selected->at(32));
+                    for(auto pos=33+n+(n%2==0?1u:0u);
+                        pos+4<=selected->size() && selected->at(pos);) {
+                        const auto length=std::size_t(selected->at(pos+2));
+                        need(length>=4 && length<=selected->size()-pos,
+                             "partition-offset deletion invalid SUSP record");
+                        need(!(selected->at(pos)=='C' && selected->at(pos+1)=='E'),
+                             "partition-offset deletion with RRIP continuation needs a separate plan");
+                        if(selected->at(pos)=='S' && selected->at(pos+1)=='T')break;
+                        pos+=length;
+                    }
+                }
+                need(owner->length_at>=10 && owner->length_at-10>=owner->parent_at &&
+                     selected->size()<=owner->parent_bytes &&
+                     owner->length_at-10-owner->parent_at<=owner->parent_bytes-selected->size() &&
+                     image.read(owner->length_at-10,selected->size())==*selected,
+                     "partition-offset deletion literal record differs from ownership proof");
+                auto [it,inserted]=dirs.try_emplace(owner->parent_at,
+                    DirectoryPatch{owner->parent_at,owner->parent_bytes,{},{},{}});
+                auto& dir=it->second;
+                // Copy before moving records; selected points into records.
+                dir.removals.push_back(*selected);
+                if(inserted)dir.records=std::move(records);
+                else need(dir.bytes==owner->parent_bytes && dir.records==records,
+                          "partition-offset deletion directory mapping differs");
+                need(std::erase(expected_payloads[vi],std::make_pair(at,bytes))==1 &&
+                     std::erase_if(expected_records[vi],[&](const auto& rec){
+                         return rec==*owner;
+                     })==1,
+                     "partition-offset deletion expected mapping is ambiguous");
+            }
+            need(removed_paths.insert(key).second,"duplicate partition-offset deletion");
+            continue;
+        }
+        need(!change.directory &&
              !before_items.contains(upper(key)) &&
              std::filesystem::is_regular_file(std::filesystem::symlink_status(change.source)),
              "partition-offset creation requires new regular files only");
@@ -2398,7 +2502,7 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
             if(vi%2==0)paired_path=raw_path;
             else need(raw_path==paired_path,"partition-offset relative parent path differs");
             require_parent(dir_at,dir_bytes);
-            auto [it,inserted]=dirs.try_emplace(dir_at,DirectoryPatch{dir_at,dir_bytes,{},{}});
+            auto [it,inserted]=dirs.try_emplace(dir_at,DirectoryPatch{dir_at,dir_bytes,{},{},{}});
             auto& dir=it->second;
             if(inserted)dir.records=std::move(records);
             else need(dir.bytes==dir_bytes && dir.records==records,
@@ -2424,13 +2528,19 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
         }
         patches.push_back({key,change.source,at,bytes});
     }
-    // Preserve the relative ordering of all original records. Insert
-    // new identifiers in the existing order and repack on sector
-    // boundaries, without moving any directory extent or path table.
+    // Preserve the relative ordering of surviving original records.
+    // Unlink selected literal records, insert new identifiers and repack
+    // on sector boundaries without moving a directory or path table.
+    // Deleted payloads remain byte-identical, never reused by this edit.
     std::map<std::uint64_t,Bytes> directory_writes;
     const Image::OffsetIdentifierLess less;
     for(auto& [at,dir]:dirs) {
         edit_tick(progress);
+        for(const auto& removal:dir.removals) {
+            const auto found=std::find(dir.records.begin()+2,dir.records.end(),removal);
+            need(found!=dir.records.end(),"partition-offset deletion lost planned record");
+            dir.records.erase(found);
+        }
         for(auto& addition:dir.additions) {
             const auto name=id(addition);
             const auto pos=std::find_if(dir.records.begin()+2,dir.records.end(),
@@ -2515,15 +2625,20 @@ void edit_partition_offset_add(const std::filesystem::path& path,Image& image,
         }
         const Disc independent(tx.output);
         need(independent.format()=="Rock Ridge" &&
-             independent.items().size()==original.items().size()+patches.size(),
-             "partition-offset creation visible namespace differs");
+             removed_paths.size()<=original.items().size() &&
+             independent.items().size()==original.items().size()-removed_paths.size()+patches.size(),
+             "partition-offset edited visible namespace differs");
         std::map<std::string,const Item*> actual;
         for(const auto& item:independent.items())
             need(actual.emplace(item.path,&item).second,
                  "partition-offset creation duplicate visible path");
         for(const auto& old:original.items()) {
             const auto it=actual.find(old.path);
-            need(it!=actual.end(),"partition-offset creation lost original path");
+            if(removed_paths.contains(old.path)) {
+                need(it==actual.end(),"partition-offset deleted file remains visible");
+                continue;
+            }
+            need(it!=actual.end(),"partition-offset edit lost original path");
             const auto& item=*it->second;
             need(item.directory==old.directory && item.size==old.size &&
                  item.attributes==old.attributes && item.dos_time==old.dos_time &&
@@ -9680,16 +9795,19 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
             // regular files only within a verified common zero tail.
             if(image.joliet && image.iso_system_use && !changes.empty() &&
                std::all_of(changes.begin(),changes.end(),[](const auto& c){
-                   return !c.remove && !c.directory;
+                   return !c.directory;
                })) {
                 const Disc original(path);
                 if(original.format()=="Rock Ridge" &&
                    std::all_of(changes.begin(),changes.end(),[&](const auto& c){
                        const auto key=upper(edit_path(c.path));
-                       return std::none_of(original.items().begin(),original.items().end(),
+                       const auto found=std::find_if(original.items().begin(),original.items().end(),
                            [&](const Item& item){return upper(item.path)==key;});
+                       return c.remove ?
+                           found!=original.items().end() && !found->directory :
+                           found==original.items().end();
                    })) {
-                    edit_partition_offset_add(path,image,original,changes,progress);
+                    edit_partition_offset_files(path,image,original,changes,progress);
                     return;
                 }
             }

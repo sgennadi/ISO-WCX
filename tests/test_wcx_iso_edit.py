@@ -173,6 +173,15 @@ def main(plugin, runner):
         assert updated_offset==expected_offset
         old_at,old_fields=target_records(updated_offset,b"world")
         assert old_at==60*B and len(old_fields)==4
+        assert edit("delete","OFFSET-NEW.TXT")==0
+        # The original literal records are restored; the retired new
+        # payload stays on the disc. No other byte may change.
+        expected_delete=bytearray(original_offset)
+        expected_delete[payload_at:payload_at+len(payload)]=payload
+        assert image.read_bytes()==expected_delete
+        assert edit("delete","BIOS.IMG")!=0
+        assert edit("delete","EFI.IMG")!=0
+        assert image.read_bytes()==expected_delete
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,

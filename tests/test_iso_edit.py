@@ -1129,14 +1129,40 @@ def main(binary, reader=None):
             assert result.returncode==0,(result.stdout,result.stderr)
             assert (out/'NEW.TXT').read_bytes()==b'RENEW'
             assert (out/'Z-SECOND.BIN').read_bytes()==b'second'
+        # Unlink two different files; all retired payload bytes survive.
+        before_delete=image.read_bytes()
+        run('delete','NEW.TXT')
+        after_delete=image.read_bytes()
+        expected=bytearray(before_delete)
+        for directory in (40,41,42,43):
+            expected[directory*B:(directory+1)*B]=after_delete[directory*B:(directory+1)*B]
+        assert after_delete==expected and after_delete[64*B:64*B+5]==b'RENEW'
+        run('delete','rr-file')
+        if reader:
+            out=root/'offset-delete-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert not (out/'NEW.TXT').exists()
+            assert not (out/'rr-file').exists()
+            assert (out/'Z-SECOND.BIN').read_bytes()==b'second'
+        assert image.read_bytes()[60*B:60*B+5]==b'world'
         image.write_bytes(offset)
-        for op,name in (('mkdir','NEW-DIR'),('delete','rr-file'),
+        for op,name in (('mkdir','NEW-DIR'),('delete','MISSING.TXT'),
+                        ('delete','BIOS.IMG'),('delete','EFI.IMG'),
                         ('add','missing/NEW.TXT')):
             run(op,name,False)
         bad=bytearray(offset)
         bad[40*B+1900]=0x5a
         image.write_bytes(bad)
         run('add','NEW.TXT',False)
+        run('delete','rr-file',False)
+        image.write_bytes(offset)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'delete','rr-file'],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset
+        assert not list(root.glob('.iso-wcx-edit-*'))
         image.write_bytes(offset)
         source.write_bytes(b'R'* (27*B))
         run('add','NEW.TXT',False)
