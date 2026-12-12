@@ -1101,8 +1101,143 @@ def main(binary, reader=None):
         run('add','rr-file',False)
         image.write_bytes(offset)
         source.write_bytes(b'RENEW')
-        for op,name in (('add','NEW.TXT'),('mkdir','NEW-DIR'),('delete','rr-file')):
+        # New regular files fit the existing four directories and the
+        # common zero tail; directory topology changes remain refused.
+        run('add','NEW.TXT')
+        added=image.read_bytes()
+        assert len(added)==len(offset)
+        assert added[64*B:64*B+5]==b'RENEW'
+        for at in (40,41,42,43):
+            data=added[at*B:(at+1)*B]
+            assert data!=offset[at*B:(at+1)*B]
+        expected=bytearray(offset)
+        for at in (40,41,42,43):
+            expected[at*B:(at+1)*B]=added[at*B:(at+1)*B]
+        expected[64*B:64*B+5]=b'RENEW'
+        assert added==expected
+        if reader:
+            out=root/'offset-new-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'NEW.TXT').read_bytes()==b'RENEW'
+            assert (out/'rr-file').read_bytes()==b'world'
+        source.write_bytes(b'second')
+        run('add','Z-SECOND.BIN')
+        if reader:
+            out=root/'offset-second-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'NEW.TXT').read_bytes()==b'RENEW'
+            assert (out/'Z-SECOND.BIN').read_bytes()==b'second'
+        # Unlink two different files; all retired payload bytes survive.
+        before_delete=image.read_bytes()
+        run('delete','NEW.TXT')
+        after_delete=image.read_bytes()
+        expected=bytearray(before_delete)
+        for directory in (40,41,42,43):
+            expected[directory*B:(directory+1)*B]=after_delete[directory*B:(directory+1)*B]
+        assert after_delete==expected and after_delete[64*B:64*B+5]==b'RENEW'
+        run('delete','rr-file')
+        if reader:
+            out=root/'offset-delete-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert not (out/'NEW.TXT').exists()
+            assert not (out/'rr-file').exists()
+            assert (out/'Z-SECOND.BIN').read_bytes()==b'second'
+        assert image.read_bytes()[60*B:60*B+5]==b'world'
+        image.write_bytes(offset)
+        run('mkdir','NEW-DIR')
+        made=image.read_bytes()
+        assert len(made)==len(offset) and made[:16*B]==offset[:16*B]
+        assert made[55*B:58*B]==offset[55*B:58*B]
+        assert made[60*B:60*B+5]==b'world'
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            size=struct.unpack_from('<I',made,vd*B+132)[0]
+            assert size>10 and size==struct.unpack_from('>I',made,vd*B+136)[0]
+            table=base+struct.unpack_from('<I',made,vd*B+140)[0]
+            assert made[table*B+10]>0
+        run('mkdir','NEW-DIR/NESTED')
+        source.write_bytes(b'after mkdir')
+        run('add','NEW-DIR/NESTED/FILE.TXT')
+        if reader:
+            out=root/'offset-mkdir-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'NEW-DIR'/'NESTED'/'FILE.TXT').read_bytes()==b'after mkdir'
+            assert (out/'rr-file').read_bytes()==b'world'
+        run('mkdir','NEW-DIR',False)
+        run('delete','NEW-DIR',False)
+        run('delete','NEW-DIR/NESTED',False)
+        run('delete','NEW-DIR/NESTED/FILE.TXT')
+        retired_nested=image.read_bytes()
+        run('delete','NEW-DIR/NESTED')
+        retired_parent=image.read_bytes()
+        # Nested removal updates the live parent at sectors 64..67.
+        # The retired nested directory at 68..71 and its old file data
+        # must not change. Once the parent is removed, all tail bytes
+        # must match the immediately preceding committed image.
+        assert retired_parent[68*B:]==retired_nested[68*B:]
+        run('delete','NEW-DIR')
+        after=image.read_bytes()
+        assert len(after)==len(offset)
+        assert after[:16*B]==offset[:16*B]
+        assert after[64*B:]==retired_parent[64*B:]
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            assert struct.unpack_from('<I',after,vd*B+132)[0]==10
+            for field in (140,148):
+                order='little' if field==140 else 'big'
+                table=base+int.from_bytes(after[vd*B+field:vd*B+field+4],order)
+                assert after[table*B:(table+1)*B]==offset[table*B:(table+1)*B]
+        if reader:
+            out=root/'offset-rmdir-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert not (out/'NEW-DIR').exists()
+            assert (out/'rr-file').read_bytes()==b'world'
+        image.write_bytes(made)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'delete','NEW-DIR'],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==made
+        assert not list(root.glob('.iso-wcx-edit-*'))
+        image.write_bytes(offset)
+        run('mkdir','missing/NEW-DIR',False)
+        for op,name in (('delete','MISSING.TXT'),
+                        ('delete','BIOS.IMG'),('delete','EFI.IMG'),
+                        ('add','missing/NEW.TXT')):
             run(op,name,False)
+        bad=bytearray(offset)
+        bad[40*B+1900]=0x5a
+        image.write_bytes(bad)
+        run('add','NEW.TXT',False)
+        run('delete','rr-file',False)
+        run('mkdir','NEW-DIR',False)
+        image.write_bytes(offset)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'mkdir','NEW-DIR'],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset
+        assert not list(root.glob('.iso-wcx-edit-*'))
+        image.write_bytes(offset)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'delete','rr-file'],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset
+        assert not list(root.glob('.iso-wcx-edit-*'))
+        image.write_bytes(offset)
+        source.write_bytes(b'R'* (27*B))
+        run('add','NEW.TXT',False)
+        source.write_bytes(b'RENEW')
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','NEW.TXT',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset
+        assert not list(root.glob('.iso-wcx-edit-*'))
         source.write_bytes(b'B'*B)
         run('add','BIOS.IMG',False)
         run('add','EFI.IMG',False)
@@ -1125,10 +1260,45 @@ def main(binary, reader=None):
                                   capture_output=True)
             assert result.returncode==0,(result.stdout,result.stderr)
             assert (out/'rr-file').read_bytes()==incoming
-        # A single byte beyond the existing allocation must be refused.
+        # Relocate growth beyond the original sector to a proved zero
+        # tail. Both endian LBA and length fields change in all four
+        # views; old payload, boot, MBR and every other byte survive.
         image.write_bytes(offset)
-        source.write_bytes(b'G'*(B+1))
+        incoming=b'G'*(B+1)
+        source.write_bytes(incoming)
+        run('add','rr-file')
+        expected=bytearray(offset)
+        # Sector 64 is the conservative lower bound for allocation.
+        expected[64*B:64*B+len(incoming)]=incoming
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+2,64-base)
+            both(expected,pos+10,len(incoming))
+        assert image.read_bytes()==expected,'offset relocation changed unplanned bytes'
+        if reader:
+            out=root/'offset-relocation-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],
+                                  capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==incoming
+        # No room inside the shortest view, even though physical padding
+        # extends past it. Nonzero unexplained tail is also immutable.
+        image.write_bytes(offset)
+        source.write_bytes(b'G'*(27*B))
         run('add','rr-file',False)
+        bad=bytearray(offset)
+        bad[89*B]=0x5a
+        image.write_bytes(bad)
+        source.write_bytes(incoming)
+        run('add','rr-file',False)
+        image.write_bytes(offset)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','rr-file',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset,'cancelled relocation changed image'
+        assert not list(root.glob('.iso-wcx-edit-*'))
         # Never expose a nonzero hidden/retired byte in the last sector.
         bad=bytearray(offset)
         bad[60*B+5]=0x5a

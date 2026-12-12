@@ -325,13 +325,112 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso, view, logical, root) == current
                 no_workspace_leak(root)
             committed = image.read_bytes()
-            incoming.write_bytes(b"X"*(B+1))
+            incoming.write_bytes(b"X"*(len(committed)+1))
             execute(editor, image, "add", logical, incoming, expect_success=False)
             assert image.read_bytes() == committed
-            execute(editor, image, "delete", logical, expect_success=False)
-            assert image.read_bytes() == committed
+            # Unlink a regular file in each independently mastered layout,
+            # including the scaled Dell ESP geometry. Keep its old bytes.
+            deleted_at,deleted_fields=target_records(committed,current)
+            execute(editor,image,"delete",logical)
+            deleted=image.read_bytes()
+            assert len(deleted)==len(committed) and deleted[:35*B]==committed[:35*B]
+            assert deleted[deleted_at:deleted_at+len(current)]==current
+            partition_image(deleted,partition)
+            for view in (image,partition):
+                assert extract(xorriso,view,logical,root) is None
+                assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+            if appended:
+                esp_at=esp_entry[1]*512
+                esp_bytes=esp_entry[2]*512
+                assert deleted[esp_at:esp_at+esp_bytes]==committed[esp_at:esp_at+esp_bytes]
             no_workspace_leak(root)
-    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
+            # Restore the independent fixture for the relocation/add tests.
+            image.write_bytes(committed)
+            if mode == "data-only":
+                # Give the independently mastered data-only volume a
+                # deterministic common zero tail; no partitions move.
+                expanded = bytearray(committed)
+                expanded.extend(bytes(16*B))
+                blocks = len(expanded)//B
+                for i in range(4):
+                    entry=446+16*i
+                    if expanded[entry+4] == partition_type:
+                        assert struct.unpack_from("<I",expanded,entry+8)[0] == BASE*4
+                        struct.pack_into("<I",expanded,entry+12,(blocks-BASE)*4)
+                    else:
+                        assert expanded[entry+4] == 0
+                for base,lba in descriptors(expanded,0)+descriptors(expanded,BASE):
+                    struct.pack_into("<I",expanded,lba*B+80,blocks-base)
+                    struct.pack_into(">I",expanded,lba*B+84,blocks-base)
+                image.write_bytes(expanded)
+                old_at, fields = target_records(expanded,current)
+                replacement = b"relocated payload "*(B//8)
+                assert len(replacement)>B
+                incoming.write_bytes(replacement)
+                execute(editor,image,"add",logical,incoming)
+                updated=image.read_bytes()
+                new_at,new_fields=target_records(updated,replacement)
+                assert new_at!=old_at and new_fields==fields
+                expected=bytearray(expanded)
+                expected[new_at:new_at+len(replacement)]=replacement
+                for (base,_),field in zip(descriptors(expanded,0)+descriptors(expanded,BASE),fields):
+                    struct.pack_into("<I",expected,field-8,new_at//B-base)
+                    struct.pack_into(">I",expected,field-4,new_at//B-base)
+                    struct.pack_into("<I",expected,field,len(replacement))
+                    struct.pack_into(">I",expected,field+4,len(replacement))
+                assert updated==expected
+                partition_image(updated,partition)
+                for view in (image,partition):
+                    assert extract(xorriso,view,logical,root)==replacement
+                    assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                no_workspace_leak(root)
+                # Add both a nested and a root file to existing directories.
+                # Each independent filesystem must retain the old payloads.
+                for name,payload in (("data/new-file.txt",b"nested new file"),
+                                     ("new-root.bin",b"root new file")):
+                    incoming.write_bytes(payload)
+                    before=image.read_bytes()
+                    execute(editor,image,"add",name,incoming)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before)
+                    assert updated[:35*B]==before[:35*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                for name in ("new-directory","data/new-nested"):
+                    before=image.read_bytes()
+                    execute(editor,image,"mkdir",name)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before) and updated[:16*B]==before[:16*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        out=root/("directory-"+name.replace("/","-"))
+                        if out.exists():
+                            out.rmdir()
+                        execute(xorriso,"-osirrox","on","-indev",view,
+                                "-extract","/"+name,out)
+                        assert out.is_dir() and not list(out.iterdir())
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                for name in ("data/new-nested","new-directory"):
+                    before=image.read_bytes()
+                    execute(editor,image,"delete",name)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before) and updated[:16*B]==before[:16*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        out=root/("removed-"+name.replace("/","-"))
+                        execute(xorriso,"-osirrox","on","-indev",view,
+                                "-extract","/"+name,out,expect_success=False)
+                        assert not out.exists()
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")
 
 
 if __name__ == "__main__":

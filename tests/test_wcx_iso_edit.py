@@ -13,8 +13,9 @@ import tempfile
 
 from test_images import B
 from test_iso_edit import (fixture, emulated_boot_fixture, read_image,
-                           rrip_hybrid_fixture, validate_path_tables)
+                           rrip_hybrid_fixture, partition_offset_fixture, validate_path_tables)
 from test_udf_bridge_edit import descriptor_bridge
+from test_partition_offset_xorriso import target_records
 
 
 def main(plugin, runner):
@@ -27,8 +28,11 @@ def main(plugin, runner):
         image.write_bytes(fixture(joliet=True) + bytes(9 * B))
         replacement.write_bytes(b"inserted-via-PackFilesW")
 
-        def edit(operation, name="EDIT.TXT"):
-            command = [runner, plugin, str(image), operation, str(source), name]
+        def edit(operation, name="EDIT.TXT", *, subpath=None):
+            command = [runner, plugin, str(image), operation, str(source)]
+            if subpath is not None:
+                command += ["--subpath", subpath]
+            command.append(name)
             # Keep all test diagnostics in the disposable fixture folder.
             # Production writes to the normal LOCALAPPDATA log directory.
             environment = dict(os.environ)
@@ -135,6 +139,99 @@ def main(plugin, runner):
         assert edit("delete", "rr-file") != 0, (
             "WCX allowed unsafe RRIP hybrid file deletion")
         assert image.read_bytes() == rr_after
+
+        # Actual WCX ABI for new-file creation in four partition-offset
+        # views, rather than only the native archive editor.
+        original_offset=partition_offset_fixture()
+        image.write_bytes(original_offset)
+        (source / "OFFSET-NEW.TXT").write_bytes(b"WCX partition-offset creation")
+        assert edit("pack","OFFSET-NEW.TXT")==0
+        assert len(image.read_bytes())==len(original_offset)
+        assert image.read_bytes()[:35*B]==original_offset[:35*B]
+        # This bootable fixture has its first Joliet descriptor at LBA
+        # 18, not 17 (which is El Torito). The ordinary read_image helper
+        # assumes a nonbootable descriptor sequence. Independently walk
+        # all four trees, using their actual descriptors and LBA bases.
+        payload=b"WCX partition-offset creation"
+        updated_offset=image.read_bytes()
+        payload_at,fields=target_records(updated_offset,payload)
+        assert len(fields)==4 and len(set(fields))==4
+        assert payload_at==64*B
+        primary_names=[]
+        joliet_names=[]
+        for index,field in enumerate(fields):
+            length=updated_offset[field+22]
+            ident=updated_offset[field+23:field+23+length]
+            if index%2==0:
+                primary_names.append(ident.decode("ascii"))
+            else:
+                joliet_names.append(ident.decode("utf-16-be"))
+        assert len(primary_names)==2 and primary_names[0]==primary_names[1]
+        assert joliet_names==["OFFSET-NEW.TXT;1"]*2
+        expected_offset=bytearray(original_offset)
+        expected_offset[payload_at:payload_at+len(payload)]=payload
+        for directory in (40,41,42,43):
+            start=directory*B
+            expected_offset[start:start+B]=updated_offset[start:start+B]
+        assert updated_offset==expected_offset
+        old_at,old_fields=target_records(updated_offset,b"world")
+        assert old_at==60*B and len(old_fields)==4
+        assert edit("delete","OFFSET-NEW.TXT")==0
+        # The original literal records are restored; the retired new
+        # payload stays on the disc. No other byte may change.
+        expected_delete=bytearray(original_offset)
+        expected_delete[payload_at:payload_at+len(payload)]=payload
+        assert image.read_bytes()==expected_delete
+        assert edit("delete","BIOS.IMG")!=0
+        assert edit("delete","EFI.IMG")!=0
+        assert image.read_bytes()==expected_delete
+        # A fresh fixture leaves a zero tail (deleted data is deliberately
+        # not reused). F7 arrives at PackFilesW as a directory-only entry.
+        image.write_bytes(original_offset)
+        (source/"OFFSET-DIR").mkdir()
+        assert edit("pack","OFFSET-DIR\\")==0
+        after_mkdir=image.read_bytes()
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            table_at=(base+struct.unpack_from("<I",after_mkdir,vd*B+140)[0])*B
+            size=struct.unpack_from("<I",after_mkdir,vd*B+132)[0]
+            assert size>10
+            assert after_mkdir[table_at+10]>0
+        # TC F5 into an open archive directory supplies SubPath and a
+        # source-relative AddList entry separately. Do not assume the
+        # target directory name also occurs in the host source path.
+        (source/"FILE.TXT").write_bytes(b"F7 then F5")
+        assert edit("pack","FILE.TXT",subpath="OFFSET-DIR\\")==0
+        assert len(target_records(image.read_bytes(),b"F7 then F5")[1])==4
+        before_unsafe=image.read_bytes()
+        for target,reason in (
+            ("OFFSET-DIR\\..\\", "parent traversal"),
+            ("OFFSET-DIR\\\\OTHER\\", "empty component"),
+            ("OFFSET-DIR.\\", "trailing dot"),
+            ("OFFSET-DIR \\", "trailing space"),
+            (".\\OFFSET-DIR", "dot component"),
+        ):
+            assert edit("pack","FILE.TXT",subpath=target)==24
+            assert image.read_bytes()==before_unsafe
+            last=(root/"ISO-WCX"/"Logs"/"edit-errors.log").read_text(
+                errors="replace").splitlines()[-1]
+            assert "TC SubPath: unsafe archive edit component: "+reason in last, last
+        for entry,reason in (("..\\FILE.TXT","parent traversal"),
+                             (".\\FILE.TXT","dot component"),
+                             ("FILE.TXT.","trailing dot")):
+            assert edit("pack",entry)==24
+            assert image.read_bytes()==before_unsafe
+            last=(root/"ISO-WCX"/"Logs"/"edit-errors.log").read_text(
+                errors="replace").splitlines()[-1]
+            assert "TC AddList/DeleteList: unsafe archive edit component: "+reason in last, last
+        before_rmdir=image.read_bytes()
+        assert edit("delete","OFFSET-DIR")!=0
+        assert image.read_bytes()==before_rmdir
+        assert edit("delete","OFFSET-DIR\\FILE.TXT")==0
+        retired=image.read_bytes()
+        assert edit("delete","OFFSET-DIR\\*.*")==0
+        expected=bytearray(original_offset)
+        expected[64*B:]=retired[64*B:]
+        assert image.read_bytes()==expected
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,
