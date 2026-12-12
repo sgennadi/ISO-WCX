@@ -292,7 +292,7 @@ def directory_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
                     at=(at//B+1)*B
                     continue
                 ident=data[at+33:at+33+data[at+32]]
-                if data[at+25]&2 and ident not in (b"\\0",b"\\1"):
+                if data[at+25]&2 and ident not in (bytes((0,)),bytes((1,))):
                     found.append(((base+mirrored(data,at+2))*B,mirrored(data,at+10)))
                 at+=n
             assert len(found)==1,found
