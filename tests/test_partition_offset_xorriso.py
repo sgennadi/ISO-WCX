@@ -400,7 +400,23 @@ def main(editor: str, xorriso: str) -> None:
                         assert extract(xorriso,view,logical,root)==replacement
                         assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
                     no_workspace_leak(root)
-    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
+                for name in ("new-directory","data/new-nested"):
+                    before=image.read_bytes()
+                    execute(editor,image,"mkdir",name)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before) and updated[:16*B]==before[:16*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        out=root/("directory-"+name.replace("/","-"))
+                        if out.exists():
+                            out.rmdir()
+                        execute(xorriso,"-osirrox","on","-indev",view,
+                                "-extract","/"+name,out)
+                        assert out.is_dir() and not list(out.iterdir())
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7 and rollback")
 
 
 if __name__ == "__main__":

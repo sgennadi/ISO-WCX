@@ -529,3 +529,18 @@ partition geometry, path table, directory LBA or allocation is changed.
 Deletion of files with RRIP continuations, directory deletion, empty or
 fragmented files and replacement mixed with namespace edits remain outside
 this profile. Original deleted data is not securely erased or reclaimed.
+
+## Partition-offset F7 empty directory creation (development)
+
+A single new empty directory may be created at the root or under an
+existing matching RRIP/Joliet directory. It allocates four separate
+directory sectors from the verified common zero tail, inserts literal
+parent records, updates inline Rock Ridge parent PX link counts and
+rewrites both-endian path tables in their existing zero-padded capacity.
+Parent indices are adjusted for the new ordered entry. Only authorized
+path-table-size fields in the four descriptors change. All existing
+payload mappings, directory locations, boot resources and partition
+geometry remain verified. Multiple new directories in one batch, path
+table or parent directory growth, missing parents, and PX link counts
+stored in CE continuations remain refused. No actual Dell vendor media
+is included in these tests.

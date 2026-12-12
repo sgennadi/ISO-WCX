@@ -182,6 +182,20 @@ def main(plugin, runner):
         assert edit("delete","BIOS.IMG")!=0
         assert edit("delete","EFI.IMG")!=0
         assert image.read_bytes()==expected_delete
+        # A fresh fixture leaves a zero tail (deleted data is deliberately
+        # not reused). F7 arrives at PackFilesW as a directory-only entry.
+        image.write_bytes(original_offset)
+        (source/"OFFSET-DIR").mkdir()
+        assert edit("pack","OFFSET-DIR\\")==0
+        after_mkdir=image.read_bytes()
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            table_at=(base+struct.unpack_from("<I",after_mkdir,vd*B+140)[0])*B
+            size=struct.unpack_from("<I",after_mkdir,vd*B+132)[0]
+            assert size>10
+            assert after_mkdir[table_at+10]>0
+        (source/"OFFSET-DIR"/"FILE.TXT").write_bytes(b"F7 then F5")
+        assert edit("pack","OFFSET-DIR\\FILE.TXT")==0
+        assert len(target_records(image.read_bytes(),b"F7 then F5")[1])==4
 
         # AOMEI-style WinPE ISO: the ISO9660 namespace contains boot files,
         # while normal files are visible through UDF only. A bounded,
