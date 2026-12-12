@@ -41,7 +41,7 @@ jobs:
           python3 tests/test_fuzz_campaign.py build-fuzz/disc_inspect --seconds 420 --seed 0x15A0D
       - name: Preserve reproducer on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: parser-fuzz-reproducer
           path: |
