@@ -1170,13 +1170,19 @@ def main(binary, reader=None):
         run('delete','NEW-DIR',False)
         run('delete','NEW-DIR/NESTED',False)
         run('delete','NEW-DIR/NESTED/FILE.TXT')
-        retired=image.read_bytes()
+        retired_nested=image.read_bytes()
         run('delete','NEW-DIR/NESTED')
+        retired_parent=image.read_bytes()
+        # Nested removal updates the live parent at sectors 64..67.
+        # The retired nested directory at 68..71 and its old file data
+        # must not change. Once the parent is removed, all tail bytes
+        # must match the immediately preceding committed image.
+        assert retired_parent[68*B:]==retired_nested[68*B:]
         run('delete','NEW-DIR')
         after=image.read_bytes()
         assert len(after)==len(offset)
         assert after[:16*B]==offset[:16*B]
-        assert after[64*B:]==retired[64*B:]
+        assert after[64*B:]==retired_parent[64*B:]
         for vd,base in ((16,0),(18,0),(32,16),(33,16)):
             assert struct.unpack_from('<I',after,vd*B+132)[0]==10
             for field in (140,148):
