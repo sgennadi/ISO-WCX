@@ -28,8 +28,11 @@ def main(plugin, runner):
         image.write_bytes(fixture(joliet=True) + bytes(9 * B))
         replacement.write_bytes(b"inserted-via-PackFilesW")
 
-        def edit(operation, name="EDIT.TXT"):
-            command = [runner, plugin, str(image), operation, str(source), name]
+        def edit(operation, name="EDIT.TXT", *, subpath=None):
+            command = [runner, plugin, str(image), operation, str(source)]
+            if subpath is not None:
+                command += ["--subpath", subpath]
+            command.append(name)
             # Keep all test diagnostics in the disposable fixture folder.
             # Production writes to the normal LOCALAPPDATA log directory.
             environment = dict(os.environ)
@@ -193,9 +196,33 @@ def main(plugin, runner):
             size=struct.unpack_from("<I",after_mkdir,vd*B+132)[0]
             assert size>10
             assert after_mkdir[table_at+10]>0
-        (source/"OFFSET-DIR"/"FILE.TXT").write_bytes(b"F7 then F5")
-        assert edit("pack","OFFSET-DIR\\FILE.TXT")==0
+        # TC F5 into an open archive directory supplies SubPath and a
+        # source-relative AddList entry separately. Do not assume the
+        # target directory name also occurs in the host source path.
+        (source/"FILE.TXT").write_bytes(b"F7 then F5")
+        assert edit("pack","FILE.TXT",subpath="OFFSET-DIR\\")==0
         assert len(target_records(image.read_bytes(),b"F7 then F5")[1])==4
+        before_unsafe=image.read_bytes()
+        for target,reason in (
+            ("OFFSET-DIR\\..\\", "parent traversal"),
+            ("OFFSET-DIR\\\\OTHER\\", "empty component"),
+            ("OFFSET-DIR.\\", "trailing dot"),
+            ("OFFSET-DIR \\", "trailing space"),
+            (".\\OFFSET-DIR", "dot component"),
+        ):
+            assert edit("pack","FILE.TXT",subpath=target)==24
+            assert image.read_bytes()==before_unsafe
+            last=(root/"ISO-WCX"/"Logs"/"edit-errors.log").read_text(
+                errors="replace").splitlines()[-1]
+            assert "TC SubPath: unsafe archive edit component: "+reason in last, last
+        for entry,reason in (("..\\FILE.TXT","parent traversal"),
+                             (".\\FILE.TXT","dot component"),
+                             ("FILE.TXT.","trailing dot")):
+            assert edit("pack",entry)==24
+            assert image.read_bytes()==before_unsafe
+            last=(root/"ISO-WCX"/"Logs"/"edit-errors.log").read_text(
+                errors="replace").splitlines()[-1]
+            assert "TC AddList/DeleteList: unsafe archive edit component: "+reason in last, last
         before_rmdir=image.read_bytes()
         assert edit("delete","OFFSET-DIR")!=0
         assert image.read_bytes()==before_rmdir
