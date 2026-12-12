@@ -2193,7 +2193,9 @@ bool edit_iso_equal_length(
         std::uint64_t at,bytes;
     };
     std::vector<ShrunkEntry> shrunk;
-    std::map<std::uint64_t,std::uint64_t> offset_resize_sizes;
+    // Old physical start -> new physical start and logical length.
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::uint64_t>> offset_resizes;
+    std::optional<std::pair<std::uint64_t,std::uint64_t>> offset_tail;
     // Unsupported plain ISO layouts retain the established append writer.
     // Hybrid layouts must preserve their existing strict refusal behavior.
     // This catch covers preflight ONLY, never an attempted stage or commit.
@@ -2231,9 +2233,67 @@ bool edit_iso_equal_length(
             });
         }
     };
+    // Only use the common, sector-aligned zero tail after EVERY known
+    // extent in all absolute/relative views. Never infer free interior
+    // holes, grow the partition, move an ESP, or overwrite retired data.
+    const auto allocate_offset_tail=[&](std::uint64_t bytes) {
+        need(image.offset_partition_blocks && image.boot_regions_bounded,
+             "partition-offset relocation requires bounded boot resources");
+        if(!offset_tail) {
+            std::uint64_t limit=image.offset_partition_end/block*block;
+            for(const auto& [lba,vd]:image.descriptors) {
+                (void)lba;
+                limit=std::min(limit,std::uint64_t(le(vd,80))*block);
+            }
+            for(const auto& [lba,vd]:image.offset_descriptors) {
+                (void)lba;
+                limit=std::min(limit,(std::uint64_t(le(vd,80))+
+                    image.offset_partition_blocks)*block);
+            }
+            std::uint64_t first=64ull*block;
+            const auto include=[&](std::uint64_t at,std::uint64_t len) {
+                need(at<=image.size && len<=image.size-at,
+                     "partition-offset relocation extent is out of bounds");
+                if(len && at<limit)
+                    first=std::max(first,std::min(limit,
+                        (at+len+block-1)/block*block));
+            };
+            for(const auto* n:nodes)each_extent(*n,include);
+            for(const auto& view:image.offset_payload_views)
+                for(const auto& [at,len]:view)include(at,len);
+            for(const auto* ranges:{&image.offset_directory_regions,
+                    &image.iso_auxiliary_regions,&image.joliet_regions,
+                    &image.joliet_directory_regions,&image.boot_regions,
+                    &image.hybrid_protected_regions})
+                for(const auto& [at,len]:*ranges)include(at,len);
+            need(first<=limit && limit-first<=256ull*1024*1024,
+                 "partition-offset relocation has no bounded common zero tail");
+            // Inspect the entire tail once, before allocating anything.
+            // This preserves unreferenced nonzero vendor/boot data too.
+            for(auto at=first;at<limit;) {
+                edit_tick(progress);
+                const auto count=static_cast<std::size_t>(
+                    std::min<std::uint64_t>(256u*1024u,limit-at));
+                const auto data=image.read(at,count);
+                need(std::all_of(data.begin(),data.end(),[](auto c){return c==0;}),
+                     "partition-offset relocation tail contains nonzero data");
+                at+=count;
+            }
+            offset_tail=std::make_pair(first,limit);
+        }
+        auto& [first,limit]=*offset_tail;
+        const auto rounded=(bytes+block-1)/block*block;
+        need(rounded<=limit-first,
+             "partition-offset relocation has insufficient common zero tail");
+        const auto at=first;
+        first+=rounded;
+        return at;
+    };
     for(const auto& change:changes) {
         edit_tick(progress);
         need(!change.remove && !change.directory,
+             image.offset_partition_blocks ?
+             "partition-offset ISO requires a four-view directory writer for creation or deletion" :
              "hybrid ISO supports only equal-length file replacement");
         const auto key=edit_path(change.path);
         const Node* node=nullptr;
@@ -2244,7 +2304,10 @@ bool edit_iso_equal_length(
                 need(!selected,"ambiguous Rock Ridge file path");
                 selected=&item;
             }
-            need(selected && !selected->directory && selected->size>0 &&
+            need(selected, image.offset_partition_blocks ?
+                 "partition-offset ISO new file requires a four-view directory writer" :
+                 "Rock Ridge target does not exist in the visible namespace");
+            need(!selected->directory && selected->size>0 &&
                  selected->inline_data.empty() &&
                  selected->direct_source.empty() &&
                  selected->extents.size()==1 &&
@@ -2297,7 +2360,8 @@ bool edit_iso_equal_length(
         const auto rounded=(bytes+block-1)/block*block;
         const bool offset_resize=image.offset_partition_blocks &&
             replacement_size>0 && replacement_size!=bytes &&
-            replacement_size<=rounded && replacement_size<=iso_max_section;
+            replacement_size<=iso_max_section;
+        const bool relocate=offset_resize && replacement_size>rounded;
         const bool shrink=plain_shrink &&
             replacement_size>0 && replacement_size<bytes;
         need(replacement_size==bytes || shrink || offset_resize,
@@ -2305,11 +2369,11 @@ bool edit_iso_equal_length(
         // Every protected-range and owner check must cover the largest
         // of old and new lengths. Otherwise a malicious image could
         // alias another extent in the newly claimed bytes.
-        const auto span=std::max(bytes,replacement_size);
+        const auto span=relocate?bytes:std::max(bytes,replacement_size);
         const auto volume=std::uint64_t(image.declared_volume_blocks)*block;
         need(offset>=16ull*block && offset<=volume && span<=volume-offset,
              "hybrid ISO target lies outside the declared volume");
-        if(offset_resize && replacement_size>bytes) {
+        if(offset_resize && !relocate && replacement_size>bytes) {
             need(replacement_size-bytes<block,
                  "partition-offset growth would allocate a new sector");
             // Each proven volume ends on a block boundary. The old file
@@ -2399,8 +2463,9 @@ bool edit_iso_equal_length(
         }
         verify_owner(offset,span,node,
                      "hybrid replacement overlaps another ISO entry or alias");
+        const auto patch_at=relocate?allocate_offset_tail(replacement_size):offset;
         for(const auto& previous:patches)
-            need(!intersect(offset,span,previous.at,previous.bytes),
+            need(!intersect(patch_at,replacement_size,previous.at,previous.bytes),
                  "hybrid batch contains overlapping replacements");
         if(offset_resize) {
             // The proof independently located each literal directory
@@ -2408,7 +2473,8 @@ bool edit_iso_equal_length(
             // parent, with no payload, boot or auxiliary metadata aliases.
             need(image.offset_file_records.size()==(image.joliet?4u:2u),
                  "missing partition-offset directory record views");
-            for(const auto& view:image.offset_file_records) {
+            for(std::size_t view_index=0;view_index<image.offset_file_records.size();++view_index) {
+                const auto& view=image.offset_file_records[view_index];
                 const Image::OffsetRecord* owner=nullptr;
                 for(const auto& rec:view) {
                     if(rec.data_at!=offset || rec.data_bytes!=bytes)continue;
@@ -2416,14 +2482,15 @@ bool edit_iso_equal_length(
                     owner=&rec;
                 }
                 need(owner,"partition-offset size field has no record");
-                const auto field=owner->length_at;
+                const auto field=owner->length_at-(relocate?8u:0u);
+                const std::uint64_t field_bytes=relocate?16u:8u;
                 need(field>=16ull*block && field>=owner->parent_at &&
                      field-owner->parent_at<=owner->parent_bytes &&
-                     8<=owner->parent_bytes-(field-owner->parent_at),
+                     field_bytes<=owner->parent_bytes-(field-owner->parent_at),
                      "partition-offset size field lies outside its parent");
                 unsigned parents=0;
                 for(const auto& [at,len]:image.offset_directory_regions) {
-                    if(!intersect(field,8,at,len))continue;
+                    if(!intersect(field,field_bytes,at,len))continue;
                     need(at==owner->parent_at && len==owner->parent_bytes,
                          "partition-offset size field overlaps another directory");
                     ++parents;
@@ -2431,7 +2498,7 @@ bool edit_iso_equal_length(
                 need(parents==1,"partition-offset size field has ambiguous directory ownership");
                 const auto exclude=[&](const auto& ranges,const char* reason) {
                     for(const auto& [at,len]:ranges)
-                        need(!intersect(field,8,at,len),reason);
+                        need(!intersect(field,field_bytes,at,len),reason);
                 };
                 exclude(image.iso_auxiliary_regions,
                         "partition-offset size field overlaps auxiliary metadata");
@@ -2441,20 +2508,32 @@ bool edit_iso_equal_length(
                         "partition-offset size field overlaps a boot resource");
                 for(const auto& ranges:image.offset_payload_views)
                     exclude(ranges,"partition-offset size field overlaps file payload");
-                need(!intersect(field,8,offset,span),
-                     "partition-offset size field overlaps resized payload");
+                need(!intersect(field,field_bytes,offset,span) &&
+                     !intersect(field,field_bytes,patch_at,replacement_size),
+                     "partition-offset record overlaps resized payload");
                 for(const auto lba:image.boot_descriptor_lbas)
-                    need(!intersect(field,8,std::uint64_t(lba)*block,block),
-                         "partition-offset size field overlaps boot descriptor");
-                Bytes old(8),updated(8);
-                both(old,0,static_cast<std::uint32_t>(bytes));
-                both(updated,0,static_cast<std::uint32_t>(replacement_size));
-                need(image.read(field,8)==old,
-                     "partition-offset size field disagrees with the original extent");
+                    need(!intersect(field,field_bytes,std::uint64_t(lba)*block,block),
+                         "partition-offset record overlaps boot descriptor");
+                Bytes old(static_cast<std::size_t>(field_bytes));
+                Bytes updated(static_cast<std::size_t>(field_bytes));
+                if(relocate) {
+                    // validate_partition_offset appends absolute then
+                    // relative views, first Primary and then Joliet.
+                    const auto base=view_index%2?image.offset_partition_blocks:0u;
+                    need(offset/block>=base && patch_at/block>=base,
+                         "partition-offset relocation has an invalid LBA base");
+                    both(old,0,static_cast<std::uint32_t>(offset/block-base));
+                    both(updated,0,static_cast<std::uint32_t>(patch_at/block-base));
+                }
+                const auto length_pos=relocate?8u:0u;
+                both(old,length_pos,static_cast<std::uint32_t>(bytes));
+                both(updated,length_pos,static_cast<std::uint32_t>(replacement_size));
+                need(image.read(field,static_cast<std::size_t>(field_bytes))==old,
+                     "partition-offset record disagrees with the original extent");
                 need(length_fields.emplace(field,std::move(updated)).second,
-                     "duplicate partition-offset size field");
+                     "duplicate partition-offset directory field");
             }
-            need(offset_resize_sizes.emplace(offset,replacement_size).second,
+            need(offset_resizes.emplace(offset,std::make_pair(patch_at,replacement_size)).second,
                  "duplicate partition-offset resize extent");
         } else if(shrink) {
             const auto plan_length=[&](bool joliet) {
@@ -2514,7 +2593,7 @@ bool edit_iso_equal_length(
             if(image.joliet)plan_length(true);
             shrunk.push_back({key,offset,replacement_size});
         }
-        patches.push_back({key,change.source,offset,replacement_size});
+        patches.push_back({key,change.source,patch_at,replacement_size});
     }
     } catch(const EditUnsupported&) {
         if(hybrid)throw;
@@ -2614,12 +2693,16 @@ bool edit_iso_equal_length(
         auto expected_records=image.offset_file_records;
         for(auto& view:expected_payloads)
             for(auto& [at,len]:view)
-                if(const auto it=offset_resize_sizes.find(at);it!=offset_resize_sizes.end())
-                    len=it->second;
+                if(const auto it=offset_resizes.find(at);it!=offset_resizes.end()) {
+                    at=it->second.first;
+                    len=it->second.second;
+                }
         for(auto& view:expected_records)
             for(auto& rec:view)
-                if(const auto it=offset_resize_sizes.find(rec.data_at);it!=offset_resize_sizes.end())
-                    rec.data_bytes=it->second;
+                if(const auto it=offset_resizes.find(rec.data_at);it!=offset_resizes.end()) {
+                    rec.data_at=it->second.first;
+                    rec.data_bytes=it->second.second;
+                }
         need(verified.hybrid_system_area==hybrid && !verified.udf_bridge &&
              verified.gpt_hybrid==image.gpt_hybrid &&
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
@@ -9250,8 +9333,8 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
     if(image.hybrid_system_area && !image.udf_bridge) {
         if(image.offset_partition_blocks) {
             // The partition-offset profile must never reach the ordinary
-            // single-descriptor remaster. Its bounded writer rejects all
-            // non-replacements and growth beyond the last owned sector.
+            // single-descriptor remaster. Its bounded writer can relocate
+            // regular files only within a verified common zero tail.
             (void)edit_iso_equal_length(path,image,changes,progress);
             return;
         }

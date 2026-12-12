@@ -325,12 +325,50 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso, view, logical, root) == current
                 no_workspace_leak(root)
             committed = image.read_bytes()
-            incoming.write_bytes(b"X"*(B+1))
+            incoming.write_bytes(b"X"*(len(committed)+1))
             execute(editor, image, "add", logical, incoming, expect_success=False)
             assert image.read_bytes() == committed
             execute(editor, image, "delete", logical, expect_success=False)
             assert image.read_bytes() == committed
             no_workspace_leak(root)
+            if mode == "data-only":
+                # Give the independently mastered data-only volume a
+                # deterministic common zero tail; no partitions move.
+                expanded = bytearray(committed)
+                expanded.extend(bytes(16*B))
+                blocks = len(expanded)//B
+                for i in range(4):
+                    entry=446+16*i
+                    if expanded[entry+4] == partition_type:
+                        assert struct.unpack_from("<I",expanded,entry+8)[0] == BASE*4
+                        struct.pack_into("<I",expanded,entry+12,(blocks-BASE)*4)
+                    else:
+                        assert expanded[entry+4] == 0
+                for base,lba in descriptors(expanded,0)+descriptors(expanded,BASE):
+                    struct.pack_into("<I",expanded,lba*B+80,blocks-base)
+                    struct.pack_into(">I",expanded,lba*B+84,blocks-base)
+                image.write_bytes(expanded)
+                old_at, fields = target_records(expanded,current)
+                replacement = b"relocated payload "*(B//8)
+                assert len(replacement)>B
+                incoming.write_bytes(replacement)
+                execute(editor,image,"add",logical,incoming)
+                updated=image.read_bytes()
+                new_at,new_fields=target_records(updated,replacement)
+                assert new_at!=old_at and new_fields==fields
+                expected=bytearray(expanded)
+                expected[new_at:new_at+len(replacement)]=replacement
+                for (base,_),field in zip(descriptors(expanded,0)+descriptors(expanded,BASE),fields):
+                    struct.pack_into("<I",expected,field-8,new_at//B-base)
+                    struct.pack_into(">I",expected,field-4,new_at//B-base)
+                    struct.pack_into("<I",expected,field,len(replacement))
+                    struct.pack_into(">I",expected,field+4,len(replacement))
+                assert updated==expected
+                partition_image(updated,partition)
+                for view in (image,partition):
+                    assert extract(xorriso,view,logical,root)==replacement
+                    assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                no_workspace_leak(root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
 
 

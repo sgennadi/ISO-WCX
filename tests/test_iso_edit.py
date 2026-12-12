@@ -1125,10 +1125,45 @@ def main(binary, reader=None):
                                   capture_output=True)
             assert result.returncode==0,(result.stdout,result.stderr)
             assert (out/'rr-file').read_bytes()==incoming
-        # A single byte beyond the existing allocation must be refused.
+        # Relocate growth beyond the original sector to a proved zero
+        # tail. Both endian LBA and length fields change in all four
+        # views; old payload, boot, MBR and every other byte survive.
         image.write_bytes(offset)
-        source.write_bytes(b'G'*(B+1))
+        incoming=b'G'*(B+1)
+        source.write_bytes(incoming)
+        run('add','rr-file')
+        expected=bytearray(offset)
+        # Sector 64 is the conservative lower bound for allocation.
+        expected[64*B:64*B+len(incoming)]=incoming
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+2,64-base)
+            both(expected,pos+10,len(incoming))
+        assert image.read_bytes()==expected,'offset relocation changed unplanned bytes'
+        if reader:
+            out=root/'offset-relocation-readback'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],
+                                  capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==incoming
+        # No room inside the shortest view, even though physical padding
+        # extends past it. Nonzero unexplained tail is also immutable.
+        image.write_bytes(offset)
+        source.write_bytes(b'G'*(27*B))
         run('add','rr-file',False)
+        bad=bytearray(offset)
+        bad[89*B]=0x5a
+        image.write_bytes(bad)
+        source.write_bytes(incoming)
+        run('add','rr-file',False)
+        image.write_bytes(offset)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','rr-file',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==offset,'cancelled relocation changed image'
+        assert not list(root.glob('.iso-wcx-edit-*'))
         # Never expose a nonzero hidden/retired byte in the last sector.
         bad=bytearray(offset)
         bad[60*B+5]=0x5a

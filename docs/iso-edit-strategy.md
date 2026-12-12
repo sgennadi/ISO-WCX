@@ -485,3 +485,21 @@ plan; xorriso independently extracts both ISO views. Each EFI run uses
 fresh firmware variables; every VM has a bounded runtime. All tools are
 CI-only, not shipping dependencies. This covers optical firmware boot,
 not USB/HDD boot, Secure Boot or Dell-specific firmware packages.
+
+
+## Partition-offset regular-file relocation (development)
+
+A validated non-GPT, non-UDF partition-offset ISO with a bounded common
+zero tail can relocate an existing nonempty single-extent regular file
+when the replacement no longer fits its old allocation. The writer
+updates the both-endian LBA and length in all absolute and relative
+Primary/Joliet records. Allocation begins after every known payload,
+directory, path table, SUSP continuation, boot extent and protected
+partition intersecting the shortest declared view. The entire candidate
+tail must be zero and at most 256 MiB; no interior holes are inferred.
+Old payload, original image length, partition map and boot data remain
+byte-exact. The staged image is independently reparsed and checked against
+all four physical mappings and the complete overlay before atomic commit.
+No new files, directories, deletions, partition movement or arbitrary
+vendor remastering are enabled by this change. Images without a sufficiently
+large common zero tail continue to refuse relocation.
