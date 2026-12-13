@@ -150,15 +150,20 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
                                   const std::filesystem::path& staged,
                                   std::uint64_t size,
                                   std::span<const OpticalOverlay> overlays,
-                                  const EditProgress& progress = {}) {
-    if(std::filesystem::file_size(original)!=size ||
-       std::filesystem::file_size(staged)!=size ||
-       size>static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                                  const EditProgress& progress = {},
+                                  std::uint64_t final_size=0) {
+    // Default remains strict fixed-size verification. Explicit growth
+    // additionally proves every appended gap is zero, not just the
+    // old prefix and newly allocated payloads.
+    if(!final_size)final_size=size;
+    if(final_size<size || std::filesystem::file_size(original)!=size ||
+       std::filesystem::file_size(staged)!=final_size ||
+       final_size>static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw EditUnsupported("staged optical size differs from original");
     std::uint64_t end=0;
     for(const auto& overlay:overlays) {
-        if(!overlay.bytes || overlay.at<end || overlay.at>size ||
-           overlay.bytes>size-overlay.at ||
+        if(!overlay.bytes || overlay.at<end || overlay.at>final_size ||
+           overlay.bytes>final_size-overlay.at ||
            (overlay.source ? !overlay.field.empty() : overlay.field.size()!=overlay.bytes))
             throw EditUnsupported("invalid optical overlay verification plan");
         end=overlay.at+overlay.bytes;
@@ -199,9 +204,25 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
         };
         const auto compare_gap=[&](std::uint64_t at,std::uint64_t length) {
             if(!length)return;
-            source.seekg(static_cast<std::streamoff>(at));
-            if(!source)throw EditUnsupported("cannot seek protected optical extent");
-            compare_stream(source,length,"staged writer changed protected ISO/El Torito data");
+            if(at<size) {
+                const auto original_length=std::min(length,size-at);
+                source.seekg(static_cast<std::streamoff>(at));
+                if(!source)throw EditUnsupported("cannot seek protected optical extent");
+                compare_stream(source,original_length,
+                    "staged writer changed protected ISO/El Torito data");
+                length-=original_length;
+            }
+            while(length) {
+                tick();
+                const auto amount=static_cast<std::streamsize>(
+                    std::min<std::uint64_t>(length,capacity));
+                copy.read(actual.data(),amount);
+                if(!copy || copy.gcount()!=amount ||
+                   !std::all_of(actual.begin(),actual.begin()+amount,
+                       [](char b){return b==0;}))
+                    throw EditUnsupported("staged optical appended gap is not zero");
+                length-=static_cast<std::uint64_t>(amount);
+            }
         };
         std::uint64_t cursor=0;
         for(const auto& overlay:overlays) {
@@ -230,7 +251,7 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
             }
             cursor=overlay.at+overlay.bytes;
         }
-        compare_gap(cursor,size-cursor);
+        compare_gap(cursor,final_size-cursor);
         if(copy.peek()!=std::char_traits<char>::eof() || copy.bad())
             throw EditUnsupported("staged optical size differs from original");
     } catch(...) {

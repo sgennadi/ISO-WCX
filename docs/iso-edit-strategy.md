@@ -485,3 +485,132 @@ plan; xorriso independently extracts both ISO views. Each EFI run uses
 fresh firmware variables; every VM has a bounded runtime. All tools are
 CI-only, not shipping dependencies. This covers optical firmware boot,
 not USB/HDD boot, Secure Boot or Dell-specific firmware packages.
+
+
+## Partition-offset regular-file relocation (development)
+
+A validated non-GPT, non-UDF partition-offset ISO with a bounded common
+zero tail can relocate an existing nonempty single-extent regular file
+when the replacement no longer fits its old allocation. The writer
+updates the both-endian LBA and length in all absolute and relative
+Primary/Joliet records. Allocation begins after every known payload,
+directory, path table, SUSP continuation, boot extent and protected
+partition intersecting the shortest declared view. The candidate tail
+is bounded to 256 MiB. A backwards scan locates its contiguous zero
+suffix after the last nonzero sector, preserving all earlier bytes,
+including retired data. No interior holes are inferred or reclaimed.
+Old payload, original image length, partition map and boot data remain
+byte-exact. The staged image is independently reparsed and checked against
+all four physical mappings and the complete overlay before atomic commit.
+No new files, directories, deletions, partition movement or arbitrary
+vendor remastering are enabled by this change. Images without a sufficiently
+large common zero tail continue to refuse relocation.
+
+## Partition-offset new regular files (development)
+
+An add-only F5 batch can create nonempty single-extent files in existing
+RRIP/Joliet directories when all four absolute/relative views resolve the
+same parent names, each existing directory has enough record capacity,
+and a common verified zero tail can hold the payloads. Original directory
+records are repacked without altering their literal bytes, path tables or
+addresses. Directory padding must be zero. All original payload mappings,
+visible Rock Ridge entries, boot structures, MBR/ESP and unmodified bytes
+are checked before atomic commit. Mixed add/replace, missing directories,
+empty files, ambiguous names, directory growth, deletion and arbitrary
+partition remastering remain refused. Real vendor media with no common
+zero tail still requires a separate remastering profile.
+
+## Partition-offset regular-file deletion (development)
+
+The four-view editor also unlinks existing, uniquely owned nonempty
+single-extent regular files, retaining every old payload byte. It locates
+all four literal records by physical ownership (including differing
+Joliet aliases), rejects boot resources and overlapping/special/hard-linked
+entries, then repacks only the existing parent directory extents. No
+partition geometry, path table, directory LBA or allocation is changed.
+Deletion of files with RRIP continuations, directory deletion, empty or
+fragmented files and replacement mixed with namespace edits remain outside
+this profile. Original deleted data is not securely erased or reclaimed.
+
+## Partition-offset F7 empty directory creation (development)
+
+A single new empty directory may be created at the root or under an
+existing matching RRIP/Joliet directory. It allocates four separate
+directory sectors from the verified common zero tail, inserts literal
+parent records, updates inline Rock Ridge parent PX link counts and
+rewrites both-endian path tables in their existing zero-padded capacity.
+Parent indices are adjusted for the new ordered entry. Only authorized
+path-table-size fields in the four descriptors change. All existing
+payload mappings, directory locations, boot resources and partition
+geometry remain verified. Multiple new directories in one batch, path
+table or parent directory growth, missing parents, and PX link counts
+stored in CE continuations remain refused. No actual Dell vendor media
+is included in these tests.
+
+## Partition-offset empty directory deletion (development)
+
+A single empty directory can be unlinked from all four trees. Literal
+records must contain only dot and parent entries, even when the visible
+Rock Ridge listing hides special files. The writer retains the retired
+sectors, removes the path-table entry, decrements subsequent parent
+indices and updates the surviving inline parent PX counts. Existing path
+tables must retain their rounded allocation size; RRIP continuation
+retirement, nonempty directory deletion, alias ambiguity and protected
+ranges remain fail-closed. The complete overlay and independent parser
+must agree before commit. No retired data is reclaimed or securely erased.
+
+## Partition-offset path-table relocation (development)
+
+F7 can grow a literal L/M path table across its original rounded sector
+capacity by allocating a new table in the verified common zero tail.
+All mandatory and present optional table pointers are updated with the
+correct byte order and LBA base. Old table sectors remain unchanged.
+Rmdir can shrink a table across a sector boundary without reclaiming
+retired sectors. Staged reparsing must reproduce the exact planned
+auxiliary extent set and all surviving directory and payload mappings.
+Existing directory allocation growth and partition expansion remain
+outside this change. Independent xorriso regression forces a real Joliet
+path table to cross the 2048-byte boundary and then shrink back.
+
+## Partition-offset directory allocation growth (development)
+
+Add-only F5 batches may relocate an existing full directory into a larger
+allocation in the verified common zero tail. The plan updates all four
+views' directory records, dot/parent references, mandatory and optional
+path-table LBA fields, and a moved root's descriptor record. It preserves
+original directory sectors, original file payloads, CE areas, table
+allocation sizes, boot resources and partition geometry. The staged
+parser must reproduce exactly the planned directory extent set and all
+payload-to-parent mappings. Topology-changing operations that also need
+directory allocation growth, images without sufficient common zero tail,
+and arbitrary partition expansion remain unsupported. Synthetic root and
+independent nested-directory growth regressions verify the new plan.
+
+## Repeated partition-offset edits after retirement
+
+The common allocator now finds the sector-aligned zero suffix after
+all known extents and the final nonzero sector. Deleted files and
+retired directory/table sectors no longer block subsequent edits if
+a sufficiently large zero suffix remains. Nonzero sectors, partially
+occupied sectors and all earlier interior holes remain untouched.
+The 256 MiB scan budget, shortest-view bound, protected regions and
+full transactional readback remain unchanged. Regressions cover
+repeated F5/Delete after F7/rmdir, an unreferenced nonzero marker at
+the end of a sector, insufficient space, and cancellation. This is
+not free-space reclamation or partition expansion.
+
+## Terminal partition-offset ISO physical expansion (development)
+
+The allocator may now grow an image by up to 256 MiB per transaction
+when all four ISO descriptor views end exactly at EOF, the single
+recognized MBR ISO container ends at EOF, no other partition exists,
+and the MBR has no executable/unknown bootstrap. The original CHS
+encoding must match a supported geometry or an LBA-only sentinel.
+Only the MBR end CHS and length and the four volume-size fields change
+in addition to the existing edit plan; all other original data is
+preserved. Both namespace writers verify appended payloads and every
+zero gap as well as the entire original prefix before committing.
+Independent xorriso and synthetic tests cover physical growth, readback,
+repeated growth and cancellation. GPT, UDF, executable MBR, unequal
+volume ends, and Dell layouts with appended ESP remain excluded from
+physical expansion. No USB boot compatibility is claimed by this profile.

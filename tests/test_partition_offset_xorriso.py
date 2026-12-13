@@ -163,6 +163,233 @@ def dell_report_geometry(data: bytes) -> bytes:
     return bytes(result)
 
 
+def path_table_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
+    """Force real independent Joliet L/M tables to cross a block boundary.
+
+    The destination parent is small. The table must relocate without
+    changing existing directory locations or any old table bytes.
+    """
+    source=root/"table-growth-source"
+    (source/"data").mkdir(parents=True)
+    marker=b"payload through path table growth"
+    (source/"data"/"unchanged.txt").write_bytes(marker)
+    names=[f"d{i:02d}-"+"a"*26 for i in range(29)]
+    for name in names:
+        assert len(name)==30
+        (source/name).mkdir()
+    image=root/"table-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    original.extend(bytes(64*B))
+    blocks=len(original)//B
+    for i in range(4):
+        entry=446+16*i
+        if original[entry+4]==0x17:
+            assert struct.unpack_from("<I",original,entry+8)[0]==BASE*4
+            struct.pack_into("<I",original,entry+12,(blocks-BASE)*4)
+        else:
+            assert original[entry+4]==0
+    views=descriptors(original,0)+descriptors(original,BASE)
+    for base,lba in views:
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    leaf="new-"+"b"*36
+    logical="data/"+leaf
+    joliet_views=[(base,lba) for base,lba in views if original[lba*B]==2]
+    assert len(joliet_views)==2
+    old_tables={}
+    for base,lba in joliet_views:
+        size=mirrored(original,lba*B+132)
+        assert size<=B<size+8+len(leaf.encode("utf-16-be")),size
+        for field,order in ((140,"little"),(148,"big")):
+            at=(base+int.from_bytes(original[lba*B+field:lba*B+field+4],order))*B
+            old_tables[base,lba,field]=(at,size)
+    execute(editor,image,"mkdir",logical)
+    grown=image.read_bytes()
+    assert len(grown)==len(original) and grown[:16*B]==original[:16*B]
+    assert target_records(grown,marker)[0]==target_records(original,marker)[0]
+    new_tables={}
+    for base,lba in joliet_views:
+        size=mirrored(grown,lba*B+132)
+        assert B<size<=2*B
+        for field,order in ((140,"little"),(148,"big")):
+            old_at,old_size=old_tables[base,lba,field]
+            at=(base+int.from_bytes(grown[lba*B+field:lba*B+field+4],order))*B
+            assert at!=old_at and grown[old_at:old_at+B]==original[old_at:old_at+B]
+            new_tables[base,lba,field]=at
+    partition=root/"table-growth-partition.iso"
+    partition_image(grown,partition)
+    for index,view in enumerate((image,partition)):
+        out=root/f"table-grown-{index}"
+        execute(xorriso,"-osirrox","on","-indev",view,"-extract","/"+logical,out)
+        assert out.is_dir() and not list(out.iterdir())
+        assert extract(xorriso,view,"data/unchanged.txt",root)==marker
+    # Shrinking the table across the same boundary must preserve the
+    # retired second sector and the relocated table's physical start.
+    execute(editor,image,"delete",logical)
+    shrunk=image.read_bytes()
+    assert len(shrunk)==len(grown) and shrunk[:16*B]==grown[:16*B]
+    for base,lba in joliet_views:
+        assert mirrored(shrunk,lba*B+132)==old_tables[base,lba,140][1]
+        for field,order in ((140,"little"),(148,"big")):
+            at=(base+int.from_bytes(shrunk[lba*B+field:lba*B+field+4],order))*B
+            assert at==new_tables[base,lba,field]
+            assert shrunk[at+B:at+2*B]==grown[at+B:at+2*B]
+    partition_image(shrunk,partition)
+    for index,view in enumerate((image,partition)):
+        assert extract(xorriso,view,"data/unchanged.txt",root)==marker
+        out=root/f"table-removed-{index}"
+        execute(xorriso,"-osirrox","on","-indev",view,"-extract","/"+logical,out,
+                expect_success=False)
+        assert not out.exists()
+    no_workspace_leak(root)
+    print("PASS: partition-offset path table growth and shrink",flush=True)
+
+
+def directory_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
+    """Real RRIP/Joliet nested directory with an existing child.
+
+    Grow its allocation using one F5 batch. Verify both namespaces,
+    literal path-table relocation references and surviving child paths.
+    """
+    source=root/"directory-growth-source"
+    (source/"data"/"child").mkdir(parents=True)
+    marker=b"surviving nested payload"
+    child_marker=b"surviving child payload"
+    (source/"data"/"original.txt").write_bytes(marker)
+    (source/"data"/"child"/"keep.txt").write_bytes(child_marker)
+    image=root/"directory-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    original.extend(bytes(128*B))
+    blocks=len(original)//B
+    for i in range(4):
+        entry=446+16*i
+        if original[entry+4]==0x17:
+            assert struct.unpack_from("<I",original,entry+8)[0]==BASE*4
+            struct.pack_into("<I",original,entry+12,(blocks-BASE)*4)
+        else:
+            assert original[entry+4]==0
+    views=descriptors(original,0)+descriptors(original,BASE)
+    for base,lba in views:
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    def parent_locations(data):
+        locations=[]
+        for base,lba in views:
+            at=(base+mirrored(data,lba*B+158))*B
+            end=at+mirrored(data,lba*B+166)
+            found=[]
+            while at<end:
+                n=data[at]
+                if not n:
+                    at=(at//B+1)*B
+                    continue
+                ident=data[at+33:at+33+data[at+32]]
+                if data[at+25]&2 and ident not in (bytes((0,)),bytes((1,))):
+                    found.append(((base+mirrored(data,at+2))*B,mirrored(data,at+10)))
+                at+=n
+            assert len(found)==1,found
+            locations.append(found[0])
+        return locations
+    old=parent_locations(original)
+    assert all(size==B for _,size in old)
+    incoming=root/"directory-growth-input"
+    incoming.write_bytes(b"new nested file")
+    names=["data/"+f"item-{i:02d}-"+"x"*40+".txt" for i in range(24)]
+    args=[part for name in names for part in ("add",name,incoming)]
+    execute(editor,image,"batch",*args)
+    grown=image.read_bytes()
+    assert len(grown)==len(original) and grown[:16*B]==original[:16*B]
+    for (old_at,old_size),(new_at,new_size) in zip(old,parent_locations(grown)):
+        assert new_at!=old_at and new_size>old_size
+        assert grown[old_at:old_at+old_size]==original[old_at:old_at+old_size]
+    for payload in (marker,child_marker):
+        assert target_records(grown,payload)[0]==target_records(original,payload)[0]
+    partition=root/"directory-growth-partition.iso"
+    partition_image(grown,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/original.txt",root)==marker
+        assert extract(xorriso,view,"data/child/keep.txt",root)==child_marker
+        for name in (names[0],names[-1]):
+            assert extract(xorriso,view,name,root)==incoming.read_bytes()
+    no_workspace_leak(root)
+    print("PASS: partition-offset directory allocation growth",flush=True)
+
+
+def terminal_partition_growth(editor: str,xorriso: str,root: pathlib.Path) -> None:
+    """Force physical growth of an independently mastered terminal ISO.
+
+    Normalize only the fixture's MBR CHS and four declared ends to the
+    explicitly supported profile. Never move an independent partition.
+    """
+    source=root/"terminal-growth-source"
+    (source/"data").mkdir(parents=True)
+    marker=b"keep independent payload"
+    (source/"data"/"keep.txt").write_bytes(marker)
+    image=root/"terminal-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    assert not any(original[:440])
+    blocks=len(original)//B
+    def chs(lba):
+        cylinder,remaining=divmod(lba,64*32)
+        head,sector=divmod(remaining,32)
+        return bytes((head,sector+1|((cylinder>>2)&0xc0),cylinder&255))
+    slots=[446+16*i for i in range(4) if original[446+16*i+4]]
+    assert len(slots)==1
+    slot=slots[0]
+    assert struct.unpack_from("<I",original,slot+8)[0]==64
+    struct.pack_into("<I",original,slot+12,(blocks-BASE)*4)
+    original[slot+1:slot+4]=chs(64)
+    original[slot+5:slot+8]=chs(blocks*4-1)
+    for base,lba in descriptors(original,0)+descriptors(original,BASE):
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    incoming=root/"terminal-growth-input"
+    payload=b"Z"*(len(original)+13)
+    incoming.write_bytes(payload)
+    execute(editor,image,"add","data/large.bin",incoming)
+    grown=image.read_bytes()
+    assert len(grown)>len(original) and len(grown)%B==0
+    final_blocks=len(grown)//B
+    assert struct.unpack_from("<I",grown,slot+12)[0]==(final_blocks-BASE)*4
+    expected_mbr=bytearray(original[:512])
+    expected_mbr[slot+5:slot+8]=chs(final_blocks*4-1)
+    struct.pack_into("<I",expected_mbr,slot+12,(final_blocks-BASE)*4)
+    assert grown[:512]==expected_mbr
+    assert grown[512:16*B]==original[512:16*B]
+    for base,lba in descriptors(grown,0)+descriptors(grown,BASE):
+        assert mirrored(grown,lba*B+80)==final_blocks-base
+    assert target_records(grown,marker)[0]==target_records(original,marker)[0]
+    partition=root/"terminal-growth-partition.iso"
+    partition_image(grown,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/large.bin",root)==payload
+        assert extract(xorriso,view,"data/keep.txt",root)==marker
+    # Another edit must be able to use the newly extended geometry.
+    incoming.write_bytes(payload+bytes(B)+b"second physical growth")
+    execute(editor,image,"add","data/large.bin",incoming)
+    again=image.read_bytes()
+    assert len(again)>len(grown)
+    assert target_records(again,marker)[0]==target_records(original,marker)[0]
+    partition_image(again,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/large.bin",root)==incoming.read_bytes()
+        assert extract(xorriso,view,"data/keep.txt",root)==marker
+    no_workspace_leak(root)
+    print("PASS: terminal partition physical growth",flush=True)
+
+
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
@@ -325,13 +552,149 @@ def main(editor: str, xorriso: str) -> None:
                     assert extract(xorriso, view, logical, root) == current
                 no_workspace_leak(root)
             committed = image.read_bytes()
-            incoming.write_bytes(b"X"*(B+1))
+            incoming.write_bytes(b"X"*(len(committed)+1))
+            blocked=bytearray(committed)
+            if not appended:
+                blocked[0]=0xeb  # outside the no-bootstrap growth profile
+            image.write_bytes(blocked)
             execute(editor, image, "add", logical, incoming, expect_success=False)
-            assert image.read_bytes() == committed
-            execute(editor, image, "delete", logical, expect_success=False)
-            assert image.read_bytes() == committed
+            assert image.read_bytes() == blocked
+            image.write_bytes(committed)
+            # Unlink a regular file in each independently mastered layout,
+            # including the scaled Dell ESP geometry. Keep its old bytes.
+            deleted_at,deleted_fields=target_records(committed,current)
+            execute(editor,image,"delete",logical)
+            deleted=image.read_bytes()
+            assert len(deleted)==len(committed) and deleted[:35*B]==committed[:35*B]
+            assert deleted[deleted_at:deleted_at+len(current)]==current
+            partition_image(deleted,partition)
+            for view in (image,partition):
+                assert extract(xorriso,view,logical,root) is None
+                assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+            if appended:
+                esp_at=esp_entry[1]*512
+                esp_bytes=esp_entry[2]*512
+                assert deleted[esp_at:esp_at+esp_bytes]==committed[esp_at:esp_at+esp_bytes]
             no_workspace_leak(root)
-    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5 and rollback")
+            # Restore the independent fixture for the relocation/add tests.
+            image.write_bytes(committed)
+            if mode == "data-only":
+                # Give the independently mastered data-only volume a
+                # deterministic common zero tail; no partitions move.
+                expanded = bytearray(committed)
+                expanded.extend(bytes(16*B))
+                blocks = len(expanded)//B
+                for i in range(4):
+                    entry=446+16*i
+                    if expanded[entry+4] == partition_type:
+                        assert struct.unpack_from("<I",expanded,entry+8)[0] == BASE*4
+                        struct.pack_into("<I",expanded,entry+12,(blocks-BASE)*4)
+                    else:
+                        assert expanded[entry+4] == 0
+                for base,lba in descriptors(expanded,0)+descriptors(expanded,BASE):
+                    struct.pack_into("<I",expanded,lba*B+80,blocks-base)
+                    struct.pack_into(">I",expanded,lba*B+84,blocks-base)
+                image.write_bytes(expanded)
+                old_at, fields = target_records(expanded,current)
+                replacement = b"relocated payload "*(B//8)
+                assert len(replacement)>B
+                incoming.write_bytes(replacement)
+                execute(editor,image,"add",logical,incoming)
+                updated=image.read_bytes()
+                new_at,new_fields=target_records(updated,replacement)
+                assert new_at!=old_at and new_fields==fields
+                expected=bytearray(expanded)
+                expected[new_at:new_at+len(replacement)]=replacement
+                for (base,_),field in zip(descriptors(expanded,0)+descriptors(expanded,BASE),fields):
+                    struct.pack_into("<I",expected,field-8,new_at//B-base)
+                    struct.pack_into(">I",expected,field-4,new_at//B-base)
+                    struct.pack_into("<I",expected,field,len(replacement))
+                    struct.pack_into(">I",expected,field+4,len(replacement))
+                assert updated==expected
+                partition_image(updated,partition)
+                for view in (image,partition):
+                    assert extract(xorriso,view,logical,root)==replacement
+                    assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                no_workspace_leak(root)
+                # Add both a nested and a root file to existing directories.
+                # Each independent filesystem must retain the old payloads.
+                for name,payload in (("data/new-file.txt",b"nested new file"),
+                                     ("new-root.bin",b"root new file")):
+                    incoming.write_bytes(payload)
+                    before=image.read_bytes()
+                    execute(editor,image,"add",name,incoming)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before)
+                    assert updated[:35*B]==before[:35*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                for name in ("new-directory","data/new-nested"):
+                    before=image.read_bytes()
+                    execute(editor,image,"mkdir",name)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before) and updated[:16*B]==before[:16*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        out=root/("directory-"+name.replace("/","-"))
+                        if out.exists():
+                            out.rmdir()
+                        execute(xorriso,"-osirrox","on","-indev",view,
+                                "-extract","/"+name,out)
+                        assert out.is_dir() and not list(out.iterdir())
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                for name in ("data/new-nested","new-directory"):
+                    before=image.read_bytes()
+                    execute(editor,image,"delete",name)
+                    updated=image.read_bytes()
+                    assert len(updated)==len(before) and updated[:16*B]==before[:16*B]
+                    partition_image(updated,partition)
+                    for view in (image,partition):
+                        out=root/("removed-"+name.replace("/","-"))
+                        execute(xorriso,"-osirrox","on","-indev",view,
+                                "-extract","/"+name,out,expect_success=False)
+                        assert not out.exists()
+                        assert extract(xorriso,view,logical,root)==replacement
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                # Repeated add/delete cycles after directory retirement
+                # must preserve old nonzero data and use only the suffix.
+                previous_at=None
+                for index in range(2):
+                    name=f"data/cycle-{index}.txt"
+                    payload=f"independent retired payload {index}".encode()
+                    incoming.write_bytes(payload)
+                    before=image.read_bytes()
+                    execute(editor,image,"add",name,incoming)
+                    added=image.read_bytes()
+                    at,_=target_records(added,payload)
+                    if previous_at is not None:
+                        assert at>=previous_at+B
+                    assert not any(before[at:at+B])
+                    partition_image(added,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,logical,root)==replacement
+                    execute(editor,image,"delete",name)
+                    retired=image.read_bytes()
+                    assert retired[at:at+B]==added[at:at+B]
+                    if previous_at is not None:
+                        assert retired[previous_at:previous_at+B]==before[previous_at:previous_at+B]
+                    previous_at=at
+                    partition_image(retired,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root) is None
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+        path_table_growth(editor,xorriso,root)
+        directory_growth(editor,xorriso,root)
+        terminal_partition_growth(editor,xorriso,root)
+    print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")
 
 
 if __name__ == "__main__":

@@ -11,8 +11,13 @@ std::string edit_path(std::string p) {
     while(at<p.size()) {
         auto end=p.find('/',at);if(end==std::string::npos)end=p.size();
         const auto part=p.substr(at,end-at);
-        if(part.empty() || part=="." || part==".." || part.back()=='.' || part.back()==' ')
-            throw EditUnsupported("unsafe archive edit component");
+        // Keep the existing refusal policy, but report the actual reason
+        // without disclosing names, host paths or image contents.
+        if(part.empty())throw EditUnsupported("unsafe archive edit component: empty component");
+        if(part==".")throw EditUnsupported("unsafe archive edit component: dot component");
+        if(part=="..")throw EditUnsupported("unsafe archive edit component: parent traversal");
+        if(part.back()=='.')throw EditUnsupported("unsafe archive edit component: trailing dot");
+        if(part.back()==' ')throw EditUnsupported("unsafe archive edit component: trailing space");
         for(unsigned char c:part)if(c<32 || c==127 || c==':' || c=='*' || c=='?' || c=='"' || c=='<' || c=='>' || c=='|')
             throw EditUnsupported("unsafe archive edit character");
         auto base=part.substr(0,part.find('.'));
