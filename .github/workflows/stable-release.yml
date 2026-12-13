@@ -11,6 +11,8 @@ on:
       - 'tools/verify-unsigned-v0213.py'
       - 'tools/verify-stable-v0217.py'
       - 'tools/verify-v0217-release-jobs.py'
+      - 'tools/verify-v0217-release-authorization.py'
+      - '.github/release-authorizations/v0.21.7.txt'
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/publish-unsigned-v0217.yml'
       - '.github/workflows/stable-release.yml'
@@ -30,6 +32,8 @@ on:
       - 'tools/verify-unsigned-v0213.py'
       - 'tools/verify-stable-v0217.py'
       - 'tools/verify-v0217-release-jobs.py'
+      - 'tools/verify-v0217-release-authorization.py'
+      - '.github/release-authorizations/v0.21.7.txt'
       - '.github/workflows/publish-unsigned-v0213.yml'
       - '.github/workflows/publish-unsigned-v0217.yml'
       - '.github/workflows/stable-release.yml'
@@ -98,6 +102,7 @@ jobs:
           python3 tests/test_release_candidate.py
           python3 tools/verify-stable-v0217.py --selftest
           python3 tools/verify-v0217-release-jobs.py --selftest
+          python3 tools/verify-v0217-release-authorization.py --selftest
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions
@@ -721,5 +726,5 @@ jobs:
       - name: Hand off exact accepted candidate to protected publication workflow
         run: |
           echo "Candidate built from $GITHUB_SHA in run $GITHUB_RUN_ID."
-          echo "Publish signed Stable with offline signing, or use the protected v0.21.7-only unsigned publisher after explicit authorization."
+          echo "The separately authorized v0.21.7-only publisher may run automatically after this exact main candidate; protected publication remains separate."
           echo "This workflow has read-only permissions and cannot publish a release."

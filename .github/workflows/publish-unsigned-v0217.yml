@@ -1,7 +1,12 @@
-# Optional v0.21.7-only publication. Explicit version-specific consent required.
+# Maintainer-requested automatic v0.21.7-only publication.
+# The exact-version approval file is reviewable and does not authorize future versions.
 # Never publish with a configured key. Preserve protected stable-release.
 name: Publish unsigned v0.21.7 after exact Stable acceptance
 on:
+  workflow_run:
+    workflows: ['ISO-WCX Stable v0.21.7']
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       build_run_id:
@@ -20,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
-    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'sgennadi/ISO-WCX' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -35,15 +40,14 @@ jobs:
         id: provenance
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.build_run_id }}
           RELEASE_EVENT: ${{ github.event_name }}
           CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
           RELEASE_PUBLIC_KEY: ${{ vars.ISO_WCX_RELEASE_P256_PUBLIC_KEY_HEX }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
-          [[ "$CONFIRM_UNSIGNED" == 'v0.21.7 UNSIGNED' ]]
-          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          python3 tools/verify-v0217-release-authorization.py --selftest
+          python3 tools/verify-v0217-release-authorization.py
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
           python3 tests/test_release_metadata.py 0.21.7
           workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stable-release.yml" --jq '.id')"
@@ -105,9 +109,8 @@ jobs:
           CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_EVENT" == 'workflow_dispatch' ]]
-          [[ "$CONFIRM_UNSIGNED" == 'v0.21.7 UNSIGNED' ]]
-          [[ -z "$RELEASE_PUBLIC_KEY" ]]
+          python3 tools/verify-v0217-release-authorization.py --selftest
+          python3 tools/verify-v0217-release-authorization.py
           [[ "$CANDIDATE_COMMIT" == "$GITHUB_SHA" ]]
           digest="$(RELEASE_PUBLIC_KEY='' python3 tools/verify-stable-v0217.py release-asset "$CANDIDATE_COMMIT" "$EXPECTED_DIGEST")"
           [[ "$digest" == "$EXPECTED_DIGEST" ]]
