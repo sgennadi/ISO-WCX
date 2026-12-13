@@ -1448,7 +1448,7 @@ def main(binary, reader=None):
             assert (out/'GROWN.TXT').read_bytes()==source.read_bytes()
             assert (out/'rr-file').read_bytes()==b'world'
         image.write_bytes(growable)
-        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+        result=subprocess.run([binary,str(image),'batchcancelstaged',
                                'add','GROWN.TXT',str(source)],
                               capture_output=True,text=True,timeout=90)
         assert result.returncode==3,(result.stdout,result.stderr)
