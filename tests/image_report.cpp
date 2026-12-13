@@ -111,6 +111,7 @@ int main() {
             out.write(reinterpret_cast<const char*>(bytes.data()),
                       static_cast<std::streamsize>(bytes.size()));
         }
+        const auto boot_baseline=bytes;
         const auto report=iso_wcx::build_image_structure_report(image);
         need(report.find("IMAGE STRUCTURE REPORT")!=std::string::npos,"Report header missing");
         const auto utf8=u8"test-\u05e9\u05dc\u05d5\u05dd.iso";
@@ -273,6 +274,87 @@ int main() {
                 (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
             need(unchanged==bytes,"Incomplete descriptor report changed source");
         }
+        // Independently listed 4096-byte boot file with a valid BIT
+        // and matching separate GRUB2 address convention. The boot
+        // bytes are inert; this tests diagnostics, not loader identity.
+        auto boot_bytes=boot_baseline;
+        const auto boot_at=26*sector;
+        const auto add_boot_file=[&](std::size_t directory_at,const std::string& name) {
+            auto at=directory_at;
+            while(boot_bytes[at])at+=boot_bytes[at];
+            const auto record=rec(26,2*sector,0,name);
+            std::copy(record.begin(),record.end(),boot_bytes.begin()+static_cast<std::ptrdiff_t>(at));
+        };
+        add_boot_file(20*sector,"ISOLINUX.BIN;1");
+        add_boot_file(22*sector,unicode_name(u"ISOLINUX.BIN;1"));
+        boot_bytes[catalog+32]=0x88;
+        boot_bytes[catalog+38]=4;
+        le32(boot_bytes,catalog+40,26);
+        boot_bytes[catalog+64]=0x91;
+        boot_bytes[catalog+65]=0xef;
+        boot_bytes[catalog+66]=1;
+        boot_bytes[catalog+96]=0x88;
+        boot_bytes[catalog+102]=4;
+        le32(boot_bytes,catalog+104,30);
+        std::uint32_t validation_sum=0;
+        for(std::size_t i=0;i<32;i+=2)
+            validation_sum+=std::uint32_t(boot_bytes[catalog+i]) |
+                             (std::uint32_t(boot_bytes[catalog+i+1])<<8);
+        const auto validation_checksum=static_cast<std::uint16_t>(0u-validation_sum);
+        boot_bytes[catalog+28]=static_cast<std::uint8_t>(validation_checksum);
+        boot_bytes[catalog+29]=static_cast<std::uint8_t>(validation_checksum>>8);
+        boot_bytes[0]=0;boot_bytes[510]=0x55;boot_bytes[511]=0xaa;
+        boot_bytes[450]=0xcd;le32(boot_bytes,454,64);le32(boot_bytes,458,56);
+        boot_bytes[466]=0xef;le32(boot_bytes,470,120);le32(boot_bytes,474,8);
+        le32(boot_bytes,boot_at+8,16);
+        le32(boot_bytes,boot_at+12,26);
+        le32(boot_bytes,boot_at+16,2*sector);
+        le32(boot_bytes,boot_at+64,0xabcdef01u);
+        le32(boot_bytes,boot_at+2548,26*4+5);
+        le32(boot_bytes,boot_at+20,0xabcdef01u+26*4u+5u);
+        const auto boot_report_path=directory/"boot-profile.iso";
+        const auto inspect_boot=[&](const std::vector<std::uint8_t>& raw) {
+            {
+                std::ofstream out(boot_report_path,std::ios::binary|std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(raw.data()),
+                          static_cast<std::streamsize>(raw.size()));
+                need(bool(out),"Cannot write boot-profile fixture");
+            }
+            const auto diagnostic=iso_wcx::build_image_structure_report(boot_report_path);
+            std::ifstream in(boot_report_path,std::ios::binary);
+            const std::vector<std::uint8_t> unchanged(
+                (std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>{});
+            need(unchanged==raw,"Boot diagnostic changed source image");
+            return diagnostic;
+        };
+        const auto valid_boot=inspect_boot(boot_bytes);
+        need(valid_boot.find("MBR bootstrap bytes 0..439: all zero")!=std::string::npos,
+             "Zero bootstrap not diagnosed");
+        need(valid_boot.find("El Torito entry: platform=0x00 (BIOS)")!=std::string::npos &&
+             valid_boot.find("El Torito entry: platform=0xEF (UEFI)")!=std::string::npos,
+             "BIOS/UEFI entries not distinguished");
+        need(valid_boot.find("Bootloader filename hint: ISOLINUX")!=std::string::npos,
+             "ISOLINUX filename hint missing");
+        need(valid_boot.find("Boot Info Table validation: matching addresses, length and checksum")!=std::string::npos,
+             "Valid BIT not diagnosed");
+        need(valid_boot.find("GRUB2 boot address field: matches boot-image LBA convention (hint)")!=std::string::npos,
+             "GRUB2 address convention missing");
+        need(valid_boot.find("EFI partition reference: matching MBR start (geometry only)")!=std::string::npos,
+             "Hidden EFI partition reference missing");
+        auto damaged=boot_bytes;damaged[boot_at+64]^=1;
+        need(inspect_boot(damaged).find("Boot Info Table validation: checksum mismatch")!=std::string::npos,
+             "BIT checksum corruption not diagnosed");
+        damaged=boot_bytes;le32(damaged,boot_at+12,27);
+        need(inspect_boot(damaged).find("Boot Info Table validation: address mismatch")!=std::string::npos,
+             "BIT address corruption not diagnosed");
+        damaged=boot_bytes;damaged[catalog+66]=0xff;
+        need(inspect_boot(damaged).find("El Torito entry traversal: section exceeds catalog sector")!=std::string::npos,
+             "Oversized catalog section not diagnosed");
+        damaged=boot_bytes;damaged[catalog+28]^=1;
+        const auto bad_catalog=inspect_boot(damaged);
+        need(bad_catalog.find("El Torito catalog validation: invalid or non-standard")!=std::string::npos &&
+             bad_catalog.find("EL TORITO BOOT ENTRIES (READ ONLY)")==std::string::npos,
+             "Invalid validation entry must not authorize catalog traversal");
         fs::remove_all(directory);
         std::cout<<"PASS: read-only UTF-8 ISO image structure, boot and tree metadata\n";
         return 0;
