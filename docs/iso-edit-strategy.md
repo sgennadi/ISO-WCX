@@ -614,3 +614,21 @@ Independent xorriso and synthetic tests cover physical growth, readback,
 repeated growth and cancellation. GPT, UDF, executable MBR, unequal
 volume ends, and Dell layouts with appended ESP remain excluded from
 physical expansion. No USB boot compatibility is claimed by this profile.
+
+## Appended ESP physical growth (development)
+
+A capacity shortage in the four-view writer can now request a separate
+private ISO expansion before an immediately adjacent, independently bounded
+MBR type-0xEF ESP. The recognized Dell-style asymmetric descriptor ends,
+MBR ISO length, EFI start and corresponding CHS fields, and exactly one
+hidden no-emulation EFI El Torito load RBA are updated. The entire moved
+suffix, including all ESP bytes and original padding, is independently
+compared against its original location. A second four-view edit runs on the
+verified private stage; only the outer transaction may replace the original.
+Growth is limited to 256 MiB per transaction and 16 retries, with a modest
+1 MiB reserve for metadata. Unknown/executable MBR or nonzero system area
+beyond the MBR, GPT/UDF, other partitions, unmatched CHS, visible payloads
+in the suffix and unsupported boot aliases remain fail-closed. This profile
+is optical-only and does not certify physical USB/HDD or Secure Boot.
+Independent xorriso and SeaBIOS/OVMF regressions exercise the scaled Dell
+geometry. Actual vendor media has not been tested.

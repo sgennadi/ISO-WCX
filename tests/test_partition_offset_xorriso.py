@@ -554,12 +554,46 @@ def main(editor: str, xorriso: str) -> None:
             committed = image.read_bytes()
             incoming.write_bytes(b"X"*(len(committed)+1))
             blocked=bytearray(committed)
-            if not appended:
-                blocked[0]=0xeb  # outside the no-bootstrap growth profile
+            blocked[0]=0xeb  # outside the no-bootstrap growth profiles
             image.write_bytes(blocked)
             execute(editor, image, "add", logical, incoming, expect_success=False)
             assert image.read_bytes() == blocked
             image.write_bytes(committed)
+            if appended:
+                # Force physical expansion before the independently
+                # mastered hidden EFI partition. Test both F5 routes,
+                # all four views and complete byte-preservation of ESP.
+                old_esp=esp_entry[1]*512
+                esp_bytes=esp_entry[2]*512
+                for name in (logical,"data/large-new.bin"):
+                    before=image.read_bytes()
+                    entries=[(446+16*i,before[446+16*i+4],*struct.unpack_from(
+                        "<II",before,446+16*i+8)) for i in range(4)]
+                    iso_slot,_,iso_start,iso_count=next(e for e in entries if e[1]==0xcd)
+                    esp_slot,_,esp_start,esp_count=next(e for e in entries if e[1]==0xef)
+                    boundary=esp_start*512
+                    payload=b"P"*(boundary+B+13)
+                    incoming.write_bytes(payload)
+                    execute(editor,image,"add",name,incoming)
+                    grown=image.read_bytes()
+                    shift=len(grown)-len(before)
+                    assert shift>0 and shift%B==0
+                    assert grown[boundary+shift:]==before[boundary:]
+                    assert struct.unpack_from("<I",grown,esp_slot+8)[0]==esp_start+shift//512
+                    assert struct.unpack_from("<I",grown,esp_slot+12)[0]==esp_count
+                    assert struct.unpack_from("<I",grown,iso_slot+12)[0]==iso_count+shift//512
+                    for base,lba in descriptors(before,0)+descriptors(before,BASE):
+                        assert mirrored(grown,lba*B+80)==mirrored(before,lba*B+80)+shift//B
+                    catalog=struct.unpack_from("<I",before,17*B+71)[0]*B
+                    assert grown[catalog:catalog+B]!=before[catalog:catalog+B]
+                    assert target_records(grown,payload)[0]<boundary+shift
+                    partition_image(grown,partition)
+                    for view in (image,partition):
+                        assert extract(xorriso,view,name,root)==payload
+                        assert extract(xorriso,view,"data/unchanged.txt",root)==untouched
+                    no_workspace_leak(root)
+                image.write_bytes(committed)
+                print("PASS: appended ESP physical expansion, repeated F5 and full suffix preservation",flush=True)
             # Unlink a regular file in each independently mastered layout,
             # including the scaled Dell ESP geometry. Keep its old bytes.
             deleted_at,deleted_fields=target_records(committed,current)
