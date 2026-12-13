@@ -8,6 +8,7 @@ directory size fields changed. Dummy boot files are not bootable code.
 """
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import struct
 import sys
@@ -323,6 +324,54 @@ def directory_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
     print("PASS: partition-offset directory allocation growth",flush=True)
 
 
+def large_physical_growth(editor: str,xorriso: str,root: pathlib.Path,
+                          image: pathlib.Path,original: bytes,
+                          appended: bool) -> None:
+    """Prove F5 beyond the old 256 MiB quota without large Python buffers."""
+    image.write_bytes(original)
+    incoming=root/"large-growth-source.bin"
+    name="data/beyond-old-quota.bin"
+    with incoming.open("wb") as stream:
+        stream.write(b"large growth head")
+        stream.seek(272*1024*1024+12)
+        stream.write(b"large growth tail")
+    with incoming.open("rb") as stream:
+        digest=hashlib.file_digest(stream,"sha256").digest()
+    iso_slot,= [446+16*i for i in range(4)
+                if original[446+16*i+4] in (0x17,0x83,0xcd)]
+    iso_start,iso_count=struct.unpack_from("<II",original,iso_slot+8)
+    boundary=(iso_start+iso_count)*512
+    if appended:
+        # A cancellation after the outer stage has grown must leave all
+        # original bytes and the entire hidden EFI partition untouched.
+        result=execute(editor,image,"batchcancelstaged","add",name,incoming,
+                       expect_success=False)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==original
+        no_workspace_leak(root)
+    execute(editor,image,"add",name,incoming)
+    shift=image.stat().st_size-len(original)
+    assert shift>256*1024*1024 and shift%B==0,shift
+    with image.open("rb") as stream:
+        prefix=stream.read(35*B)
+        assert struct.unpack_from("<I",prefix,iso_slot+12)[0]==iso_count+shift//512
+        for base,lba in descriptors(original,0)+descriptors(original,BASE):
+            assert mirrored(prefix,lba*B+80)==mirrored(original,lba*B+80)+shift//B
+        if appended:
+            stream.seek(boundary+shift)
+            assert stream.read()==original[boundary:]
+    out=root/"large-growth-readback.bin"
+    execute(xorriso,"-osirrox","on","-indev",image,"-extract","/"+name,out)
+    assert out.stat().st_size==incoming.stat().st_size
+    with out.open("rb") as stream:
+        assert hashlib.file_digest(stream,"sha256").digest()==digest
+    out.unlink();incoming.unlink()
+    image.write_bytes(original)
+    no_workspace_leak(root)
+    print("PASS: "+("appended ESP" if appended else "terminal ISO")+
+          " growth beyond 256 MiB with independent streamed SHA-256 readback",flush=True)
+
+
 def terminal_partition_growth(editor: str,xorriso: str,root: pathlib.Path) -> None:
     """Force physical growth of an independently mastered terminal ISO.
 
@@ -388,6 +437,7 @@ def terminal_partition_growth(editor: str,xorriso: str,root: pathlib.Path) -> No
         assert extract(xorriso,view,"data/keep.txt",root)==marker
     no_workspace_leak(root)
     print("PASS: terminal partition physical growth",flush=True)
+    large_physical_growth(editor,xorriso,root,image,bytes(original),False)
 
 
 def main(editor: str, xorriso: str) -> None:
@@ -594,6 +644,7 @@ def main(editor: str, xorriso: str) -> None:
                     no_workspace_leak(root)
                 image.write_bytes(committed)
                 print("PASS: appended ESP physical expansion, repeated F5 and full suffix preservation",flush=True)
+                large_physical_growth(editor,xorriso,root,image,committed,True)
             # Unlink a regular file in each independently mastered layout,
             # including the scaled Dell ESP geometry. Keep its old bytes.
             deleted_at,deleted_fields=target_records(committed,current)

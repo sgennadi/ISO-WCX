@@ -2154,6 +2154,10 @@ void protect_hybrid_target(const Node& node,const Image& image) {
     for(const auto& child:node.children)protect_hybrid_target(*child,image);
 }
 
+// The MBR uses unsigned 32-bit 512-byte LBAs. Round down to an
+// optical block; no product-specific byte-growth quota is imposed.
+constexpr std::uint64_t partition_offset_max_disk=(0xffffffffull/4u)*block;
+
 // First automatic growth profile: an optical partition-offset image
 // with a single MBR partition ending exactly at EOF. No executable MBR
 // bootstrap, appended ESP, other partition, GPT, UDF or unequal volume
@@ -2168,8 +2172,8 @@ PartitionOffsetGrowth plan_partition_offset_growth(Image& image,std::uint64_t si
          image.hybrid_protected_regions.empty() &&
          image.offset_partition_end==image.size &&
          size>image.size && size%block==0 &&
-         size-image.size<=256ull*1024*1024 && size/512u<=0xffffffffull,
-         "partition-offset expansion requires a single terminal ISO partition and bounded growth");
+         size<=partition_offset_max_disk,
+         "partition-offset expansion requires a single terminal ISO partition within MBR address space");
     auto mbr=image.read(0,512);
     need(std::all_of(mbr.begin(),mbr.begin()+440,[](auto b){return b==0;}),
          "partition-offset expansion refuses executable or unknown MBR bootstrap");
@@ -2280,8 +2284,7 @@ void update_partition_offset_volume_sizes(
 // private stage, then run the existing four-view editor on that stage.
 // No arbitrary partition relocation, unknown MBR bootstrap or visible
 // file extent in the moved suffix is admitted.
-constexpr std::uint64_t offset_esp_growth_budget=256ull*1024*1024;
-struct PartitionOffsetEspSpaceRequired : EditUnsupported {
+ struct PartitionOffsetEspSpaceRequired : EditUnsupported {
     std::uint64_t end;
     explicit PartitionOffsetEspSpaceRequired(std::uint64_t required_end):
         EditUnsupported("partition-offset appended ESP needs validated relocation"),end(required_end){}
@@ -2300,8 +2303,8 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
          !image.gpt_hybrid && !image.udf_bridge && image.boot_regions_bounded &&
          image.hybrid_protected_regions.size()==1 &&
          boundary>=64ull*block && boundary<image.size && boundary%block==0 &&
-         shift && shift%block==0 && shift<=offset_esp_growth_budget &&
-         image.size<=std::uint64_t(0xffffffffu)*512u-shift,
+         shift && shift%block==0 && image.size<=partition_offset_max_disk &&
+         shift<=partition_offset_max_disk-image.size,
          "appended ESP expansion requires one bounded offset ISO and one EFI partition");
     const auto [esp_at,esp_bytes]=image.hybrid_protected_regions.front();
     need(esp_at==boundary && esp_bytes && esp_bytes%block==0 &&
@@ -2610,8 +2613,8 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
                 &image.joliet_directory_regions,&image.boot_regions,
                 &image.hybrid_protected_regions})
             for(const auto& [at,len]:*ranges)include(at,len);
-        need(first<=limit && limit-first<=256ull*1024*1024,
-             "partition-offset relocation has no bounded common zero tail");
+        need(first<=limit,
+             "partition-offset relocation has no common zero tail");
         // Find the contiguous, sector-aligned zero suffix after all
         // known extents. Scan backwards: deleted/relocated files and
         // directories may have left nonzero, unreferenced sectors.
@@ -2620,7 +2623,7 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
         for(auto end=limit;end>first;) {
             edit_tick(progress);
             const auto count=static_cast<std::size_t>(
-                std::min<std::uint64_t>(256u*1024u,end-first));
+                std::min<std::uint64_t>(4u*1024u*1024u,end-first));
             const auto at=end-count;
             const auto data=image.read(at,count);
             const auto last=std::find_if(data.rbegin(),data.rend(),
@@ -2636,23 +2639,26 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
         offset_tail=std::make_pair(first,limit);
     }
     auto& [first,limit]=*offset_tail;
+    need(bytes<=std::numeric_limits<std::uint64_t>::max()-(block-1),
+         "partition-offset allocation rounding overflow");
     const auto rounded=(bytes+block-1)/block*block;
     if(rounded>limit-first) {
-        // A capacity failure may grow the strictly admitted terminal
-        // partition, never reinterpret or overwrite an independent ESP.
+        // A capacity failure may grow a proved terminal partition,
+        // or request a separate verified insertion before an adjacent ESP.
+        // It never reinterprets or overwrites independent partition data.
         need(rounded<=std::numeric_limits<std::uint64_t>::max()-first,
              "partition-offset allocation overflow");
         const auto extended=first+rounded;
         if(!image.hybrid_protected_regions.empty()) {
             need(limit==image.offset_partition_end && extended>limit &&
-                 extended-limit<=offset_esp_growth_budget,
-                 "appended ESP expansion exceeds common volume or growth budget");
+                 image.size<=partition_offset_max_disk &&
+                 extended-limit<=partition_offset_max_disk-image.size,
+                 "appended ESP expansion exceeds common volume or MBR address space");
             throw PartitionOffsetEspSpaceRequired(extended);
         }
         if(limit<=image.size)(void)plan_partition_offset_growth(image,extended);
-        need(extended>=image.size && extended-image.size<=256ull*1024*1024 &&
-             extended/512u<=0xffffffffull,
-             "partition-offset expansion exceeds transaction growth budget");
+        need(extended>=image.size && extended<=partition_offset_max_disk,
+             "partition-offset expansion exceeds MBR address space");
         limit=extended;
     }
     const auto at=first;
@@ -10872,22 +10878,27 @@ void edit_partition_offset_with_esp_growth(const std::filesystem::path& path,Ima
     }
     // An outer transaction keeps the original image intact throughout
     // growth, retry, independent readback and the final ordinary edit.
-    // Reserve modest metadata room to avoid repeated small insertions.
+    // Reserve modest metadata room, then grow geometrically if another
+    // planning pass needs space. Every retry advances the physical ISO
+    // boundary, is independently verified and remains within the MBR
+    // address space. No fixed byte quota or retry count blocks large F5.
     EditTransaction tx(path);
     std::uint64_t grown=0;
     const auto reserve=[&](const Image& source,std::uint64_t end) {
-        need(end>source.offset_partition_end &&
-             end-source.offset_partition_end<=offset_esp_growth_budget-grown,
-             "appended ESP expansion exceeds transaction growth budget");
+        need(end>source.offset_partition_end && source.size<partition_offset_max_disk,
+             "appended ESP expansion cannot advance its ISO boundary");
+        const auto available=partition_offset_max_disk-source.size;
         const auto required=end-source.offset_partition_end;
-        return std::min(offset_esp_growth_budget-grown,
-                        std::max<std::uint64_t>(required,1024u*1024u));
+        need(required<=available,
+             "appended ESP expansion exceeds MBR address space");
+        return std::min(available,
+                        std::max({required,std::uint64_t(1024u*1024u),grown}));
     };
     auto shift=reserve(image,requested);
     stage_partition_offset_esp_growth(tx,path,image,shift,progress);
     grown+=shift;
-    for(unsigned attempt=0;;++attempt) {
-        need(attempt<16,"appended ESP expansion retry budget exceeded");
+    for(;;) {
+        edit_tick(progress);
         Image staged(tx.output,true,false,true);
         try {
             edit_partition_offset_dispatch(tx.output,staged,changes,progress);

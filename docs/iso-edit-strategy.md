@@ -496,7 +496,7 @@ updates the both-endian LBA and length in all absolute and relative
 Primary/Joliet records. Allocation begins after every known payload,
 directory, path table, SUSP continuation, boot extent and protected
 partition intersecting the shortest declared view. The candidate tail
-is bounded to 256 MiB. A backwards scan locates its contiguous zero
+is scanned in bounded buffers. A backwards scan locates its contiguous zero
 suffix after the last nonzero sector, preserving all earlier bytes,
 including retired data. No interior holes are inferred or reclaimed.
 Old payload, original image length, partition map and boot data remain
@@ -593,15 +593,16 @@ all known extents and the final nonzero sector. Deleted files and
 retired directory/table sectors no longer block subsequent edits if
 a sufficiently large zero suffix remains. Nonzero sectors, partially
 occupied sectors and all earlier interior holes remain untouched.
-The 256 MiB scan budget, shortest-view bound, protected regions and
-full transactional readback remain unchanged. Regressions cover
+The shortest-view bound, protected regions and full transactional
+readback remain unchanged. The contiguous-zero suffix scan now streams
+in bounded buffers without a fixed byte quota. Regressions cover
 repeated F5/Delete after F7/rmdir, an unreferenced nonzero marker at
 the end of a sector, insufficient space, and cancellation. This is
 not free-space reclamation or partition expansion.
 
 ## Terminal partition-offset ISO physical expansion (development)
 
-The allocator may now grow an image by up to 256 MiB per transaction
+The allocator may grow an image up to the real MBR address-space limit
 when all four ISO descriptor views end exactly at EOF, the single
 recognized MBR ISO container ends at EOF, no other partition exists,
 and the MBR has no executable/unknown bootstrap. The original CHS
@@ -625,8 +626,13 @@ hidden no-emulation EFI El Torito load RBA are updated. The entire moved
 suffix, including all ESP bytes and original padding, is independently
 compared against its original location. A second four-view edit runs on the
 verified private stage; only the outer transaction may replace the original.
-Growth is limited to 256 MiB per transaction and 16 retries, with a modest
-1 MiB reserve for metadata. Unknown/executable MBR or nonzero system area
+Growth has no fixed 256 MiB quota or retry-count limit. Each retry advances
+the ISO boundary within the 32-bit MBR LBA envelope, with a geometric
+metadata reserve and cancellable streaming I/O. Real format/ownership,
+single-file extent and memory-validation bounds remain enforced.
+Independent regression covers both terminal and appended-ESP physical
+growth beyond 256 MiB, plus cancellation after a private stage grows.
+Unknown/executable MBR or nonzero system area
 beyond the MBR, GPT/UDF, other partitions, unmatched CHS, visible payloads
 in the suffix and unsupported boot aliases remain fail-closed. This profile
 is optical-only and does not certify physical USB/HDD or Secure Boot.
