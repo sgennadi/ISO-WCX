@@ -2154,6 +2154,10 @@ void protect_hybrid_target(const Node& node,const Image& image) {
     for(const auto& child:node.children)protect_hybrid_target(*child,image);
 }
 
+// The MBR uses unsigned 32-bit 512-byte LBAs. Round down to an
+// optical block; no product-specific byte-growth quota is imposed.
+constexpr std::uint64_t partition_offset_max_disk=(0xffffffffull/4u)*block;
+
 // First automatic growth profile: an optical partition-offset image
 // with a single MBR partition ending exactly at EOF. No executable MBR
 // bootstrap, appended ESP, other partition, GPT, UDF or unequal volume
@@ -2168,8 +2172,8 @@ PartitionOffsetGrowth plan_partition_offset_growth(Image& image,std::uint64_t si
          image.hybrid_protected_regions.empty() &&
          image.offset_partition_end==image.size &&
          size>image.size && size%block==0 &&
-         size-image.size<=256ull*1024*1024 && size/512u<=0xffffffffull,
-         "partition-offset expansion requires a single terminal ISO partition and bounded growth");
+         size<=partition_offset_max_disk,
+         "partition-offset expansion requires a single terminal ISO partition within MBR address space");
     auto mbr=image.read(0,512);
     need(std::all_of(mbr.begin(),mbr.begin()+440,[](auto b){return b==0;}),
          "partition-offset expansion refuses executable or unknown MBR bootstrap");
@@ -2275,6 +2279,302 @@ void update_partition_offset_volume_sizes(
     }
 }
 
+// Insertion is deliberately separated from ordinary F5 planning: move
+// the exact independently bounded ESP and all trailing padding in a
+// private stage, then run the existing four-view editor on that stage.
+// No arbitrary partition relocation, unknown MBR bootstrap or visible
+// file extent in the moved suffix is admitted.
+ struct PartitionOffsetEspSpaceRequired : EditUnsupported {
+    std::uint64_t end;
+    explicit PartitionOffsetEspSpaceRequired(std::uint64_t required_end):
+        EditUnsupported("partition-offset appended ESP needs validated relocation"),end(required_end){}
+};
+struct PartitionOffsetEspPlan {
+    std::uint64_t boundary{},shift{},esp_bytes{};
+    std::map<std::uint64_t,Bytes> fields;
+    std::vector<std::pair<std::uint32_t,Bytes>> descriptors,offset_descriptors;
+    EditProtectedRanges boot_regions,partitions;
+    std::vector<Image::BootEntry> boot_entries;
+    std::set<std::uint32_t> boot_lbas;
+};
+PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64_t shift) {
+    const auto boundary=image.offset_partition_end;
+    need(image.offset_partition_blocks==16 && image.joliet &&
+         !image.gpt_hybrid && !image.udf_bridge && image.boot_regions_bounded &&
+         image.hybrid_protected_regions.size()==1 &&
+         boundary>=64ull*block && boundary<image.size && boundary%block==0 &&
+         shift && shift%block==0 && image.size<=partition_offset_max_disk &&
+         shift<=partition_offset_max_disk-image.size,
+         "appended ESP expansion requires one bounded offset ISO and one EFI partition");
+    const auto [esp_at,esp_bytes]=image.hybrid_protected_regions.front();
+    need(esp_at==boundary && esp_bytes && esp_bytes%block==0 &&
+         esp_bytes<=image.size-boundary,
+         "appended ESP must immediately follow the ISO partition");
+    const auto esp_end=boundary+esp_bytes;
+    const auto system=image.read(0,16u*block);
+    need(std::all_of(system.begin(),system.begin()+440,[](auto b){return b==0;}) &&
+         std::all_of(system.begin()+512,system.end(),[](auto b){return b==0;}),
+         "appended ESP expansion refuses executable or unknown ISO system area");
+    std::optional<std::size_t> iso,esp;
+    for(std::size_t at=446;at<510;at+=16) {
+        const auto type=system[at+4];
+        if(!type) {
+            need(std::all_of(system.begin()+static_cast<std::ptrdiff_t>(at),
+                 system.begin()+static_cast<std::ptrdiff_t>(at+16),[](auto b){return b==0;}),
+                 "appended ESP expansion has nonempty unused MBR entry");
+            continue;
+        }
+        const auto start=std::uint64_t(le(system,at+8))*512u;
+        const auto bytes=std::uint64_t(le(system,at+12))*512u;
+        if(type==0xef) {
+            need(!esp && !system[at] && start==boundary && bytes==esp_bytes,
+                 "appended ESP MBR entry differs from validated partition");
+            esp=at;
+        } else {
+            need(!iso && (type==0x17 || type==0x83 || type==0xcd) &&
+                 start==16ull*block && bytes==boundary-start,
+                 "appended ESP expansion has an independent or unknown MBR partition");
+            iso=at;
+        }
+    }
+    need(iso && esp,"appended ESP expansion requires exactly two MBR entries");
+    // Match all four existing CHS values to one recognized geometry.
+    // xorriso may clamp CHS at cylinder 1023 or use an LBA-only sentinel.
+    // Refuse ambiguity if the possible encodings disagree after relocation.
+    const auto chs=[](std::uint64_t lba,unsigned heads,unsigned sectors,unsigned overflow) {
+        if(lba/(heads*sectors)>1023) {
+            if(overflow==1)return Bytes{0xfe,0xff,0xff};
+            if(overflow==2)return Bytes{0xff,0xff,0xff};
+            lba=1024ull*heads*sectors-1;
+        }
+        const auto cylinder=lba/(heads*sectors);
+        const auto head=(lba/sectors)%heads;
+        const auto sector=lba%sectors+1;
+        return Bytes{static_cast<unsigned char>(head),
+                     static_cast<unsigned char>(sector|((cylinder>>2)&0xc0u)),
+                     static_cast<unsigned char>(cylinder&0xffu)};
+    };
+    const std::array<std::size_t,4> chs_at{*iso+1,*iso+5,*esp+1,*esp+5};
+    const std::array<std::uint64_t,4> old_lba{64,boundary/512u-1,boundary/512u,esp_end/512u-1};
+    const std::array<std::uint64_t,4> new_lba{64,(boundary+shift)/512u-1,
+                                          (boundary+shift)/512u,(esp_end+shift)/512u-1};
+    std::array<Bytes,4> old_chs,updated_chs;
+    for(std::size_t i=0;i<4;++i)
+        old_chs[i]=Bytes(system.begin()+static_cast<std::ptrdiff_t>(chs_at[i]),
+                         system.begin()+static_cast<std::ptrdiff_t>(chs_at[i]+3));
+    bool matched=false;
+    if(std::all_of(old_chs.begin(),old_chs.end(),[&](const auto& value){
+        return value==old_chs[0] && (value==Bytes{0xfe,0xff,0xff} || value==Bytes{0xff,0xff,0xff});
+    })) {updated_chs=old_chs;matched=true;}
+    else for(const auto& [heads,sectors]:
+             std::array<std::pair<unsigned,unsigned>,3>{{{64,32},{255,63},{16,63}}}) {
+        for(unsigned overflow=0;overflow<3;++overflow) {
+            bool match=true;
+            std::array<Bytes,4> candidate;
+            for(std::size_t i=0;i<4;++i) {
+                if(chs(old_lba[i],heads,sectors,overflow)!=old_chs[i])match=false;
+                candidate[i]=chs(new_lba[i],heads,sectors,overflow);
+            }
+            if(!match)continue;
+            need(!matched || updated_chs==candidate,
+                 "appended ESP expansion has ambiguous MBR CHS geometry");
+            updated_chs=std::move(candidate);matched=true;
+        }
+    }
+    need(matched,"appended ESP expansion requires recognized MBR CHS geometry");
+    const auto prefix_extent=[&](std::uint64_t at,std::uint64_t bytes) {
+        need(!bytes || (at<=boundary && bytes<=boundary-at),
+             "appended ESP expansion would move visible ISO data or metadata");
+    };
+    for(const auto* ranges:{&image.offset_directory_regions,&image.iso_auxiliary_regions,
+                            &image.joliet_regions,&image.joliet_directory_regions})
+        for(const auto& [at,bytes]:*ranges)prefix_extent(at,bytes);
+    for(const auto& view:image.offset_payload_views)
+        for(const auto& [at,bytes]:view)prefix_extent(at,bytes);
+    std::vector<const Node*> nodes{image.root.get()};
+    for(std::size_t i=0;i<nodes.size();++i) {
+        each_extent(*nodes[i],prefix_extent);
+        for(const auto& child:nodes[i]->children)nodes.push_back(child.get());
+        need(nodes.size()<=200000,"appended ESP namespace exceeds validation budget");
+    }
+    PartitionOffsetEspPlan plan;
+    plan.boundary=boundary;plan.shift=shift;plan.esp_bytes=esp_bytes;
+    plan.descriptors=image.descriptors;plan.offset_descriptors=image.offset_descriptors;
+    plan.partitions={{boundary+shift,esp_bytes}};
+    plan.boot_entries=image.boot_entries;plan.boot_lbas=image.boot_lbas;
+    plan.boot_regions=image.boot_regions;
+    const auto add_field=[&](std::uint64_t at,Bytes value) {
+        prefix_extent(at,value.size());
+        need(plan.fields.emplace(at,std::move(value)).second,"duplicate appended ESP field");
+    };
+    // The strict four-view parser has already established descriptor
+    // ownership. Preserve Dell's asymmetric ends instead of normalizing.
+    const auto update_views=[&](auto& descriptors,std::uint32_t base) {
+        for(auto& [lba,vd]:descriptors) {
+            const auto expected=(!base && vd[0]==1)?esp_end:boundary;
+            need((std::uint64_t(le(vd,80))+base)*block==expected,
+                 "appended ESP expansion requires exact Dell-style volume ends");
+            Bytes field(8);
+            both(field,0,static_cast<std::uint32_t>((expected+shift)/block-base));
+            std::copy(field.begin(),field.end(),vd.begin()+80);
+            add_field(std::uint64_t(lba)*block+80,std::move(field));
+        }
+    };
+    need(plan.descriptors.size()==2 && plan.offset_descriptors.size()==2,
+         "appended ESP expansion requires four literal ISO views");
+    update_views(plan.descriptors,0);
+    update_views(plan.offset_descriptors,image.offset_partition_blocks);
+    for(std::size_t i=1;i<4;++i)
+        add_field(chs_at[i],updated_chs[i]);
+    Bytes iso_length(4),esp_start(4);
+    put(iso_length,0,static_cast<std::uint32_t>((boundary+shift)/512u-64));
+    put(esp_start,0,static_cast<std::uint32_t>((boundary+shift)/512u));
+    add_field(*iso+12,std::move(iso_length));
+    add_field(*esp+8,std::move(esp_start));
+
+    // Only one hidden, no-emulation EFI boot image may move. Keep the
+    // catalog in place and adjust only its exact active EFI load RBA.
+    need(image.boot_descriptor_lbas.size()==1,
+         "appended ESP expansion requires one El Torito descriptor");
+    const auto boot_vd=image.read(std::uint64_t(*image.boot_descriptor_lbas.begin())*block,block);
+    const auto catalog=std::uint64_t(le(boot_vd,71))*block;
+    prefix_extent(catalog,block);
+    const auto bytes=image.read(catalog,block);
+    unsigned moved=0;
+    const auto entry=[&](std::size_t at,unsigned platform) {
+        if(bytes[at]!=0x88)return;
+        const auto lba=le(bytes,at+8);
+        if(std::uint64_t(lba)*block<boundary)return;
+        need(platform==0xef && !bytes[at+1] &&
+             std::uint64_t(lba)*block==boundary && le(bytes,at+6,2) &&
+             std::uint64_t(le(bytes,at+6,2))*512u<=esp_bytes,
+             "appended ESP expansion encountered another or unsupported boot target");
+        const auto field_at=catalog+at+8;
+        for(const auto* ranges:{&image.offset_directory_regions,&image.iso_auxiliary_regions})
+            for(const auto& [start,length]:*ranges)
+                need(!intersect(field_at,4,start,length),
+                     "EFI catalog field overlaps ISO metadata");
+        for(const auto& view:image.offset_payload_views)
+            for(const auto& [start,length]:view)
+                if(intersect(field_at,4,start,length))
+                    need(start==catalog && length==block,
+                         "EFI catalog field overlaps a different ISO payload");
+        for(const auto& [start,length]:image.boot_regions)
+            if(intersect(field_at,4,start,length))
+                need(start==catalog && length==block,
+                     "EFI catalog field aliases a different boot resource");
+        Bytes field(4);
+        put(field,0,static_cast<std::uint32_t>((boundary+shift)/block));
+        add_field(field_at,std::move(field));++moved;
+    };
+    entry(32,bytes[1]);
+    std::size_t pos=64;
+    while(pos<block && bytes[pos]) {
+        const auto header=bytes[pos],platform=bytes[pos+1];
+        need(header==0x90 || header==0x91,"unknown EFI catalog section");
+        const auto count=le(bytes,pos+2,2);pos+=32;
+        need(count<=(block-pos)/32,"EFI catalog section exceeds block");
+        for(unsigned i=0;i<count;++i,pos+=32)entry(pos,platform);
+        if(header==0x91)break;
+    }
+    need(moved==1,"appended ESP expansion requires one hidden EFI catalog entry");
+    for(auto& item:plan.boot_entries)
+        if(std::uint64_t(item.lba)*block>=boundary) {
+            need(std::uint64_t(item.lba)*block==boundary,
+                 "unrecognized boot entry in moved suffix");
+            item.lba=static_cast<std::uint32_t>((boundary+shift)/block);
+        }
+    need(plan.boot_lbas.erase(static_cast<std::uint32_t>(boundary/block))==1,
+         "EFI boot LBA not found");
+    need(plan.boot_lbas.insert(static_cast<std::uint32_t>((boundary+shift)/block)).second,
+         "shifted EFI boot LBA aliases another boot entry");
+    for(auto& [at,length]:plan.boot_regions) {
+        if(at<boundary)prefix_extent(at,length);
+        else {
+            need(at==boundary && length<=esp_bytes,
+                 "unrecognized boot region in moved suffix");
+            at+=shift;
+        }
+    }
+    // Require every other authorized field to belong to just its own
+    // MBR/volume descriptor, never to a live payload, directory or boot.
+    for(const auto& [at,value]:plan.fields) {
+        if(at>=catalog && at<catalog+block)continue;
+        for(const auto* ranges:{&image.offset_directory_regions,&image.boot_regions})
+            for(const auto& [start,length]:*ranges)
+                need(!intersect(at,value.size(),start,length),
+                     "appended ESP metadata field overlaps live data");
+        for(const auto& view:image.offset_payload_views)
+            for(const auto& [start,length]:view)
+                need(!intersect(at,value.size(),start,length),
+                     "appended ESP metadata field overlaps payload");
+        unsigned owners=0;
+        for(const auto& [start,length]:image.iso_auxiliary_regions)
+            if(intersect(at,value.size(),start,length)) {
+                need(at>=16ull*block && start==16ull*block && length>=19ull*block,
+                     "appended ESP field overlaps unrelated metadata");
+                ++owners;
+            }
+        need(owners==(at>=16ull*block?1u:0u),
+             "appended ESP metadata ownership differs");
+    }
+    return plan;
+}
+
+void stage_partition_offset_esp_growth(EditTransaction& tx,
+        const std::filesystem::path& source,Image& image,std::uint64_t shift,
+        const EditProgress& progress) {
+    const auto plan=plan_partition_offset_esp_growth(image,shift);
+    const auto final_size=image.size+shift;
+    // Clone if supported; otherwise use the established buffered copy.
+    // Read the shifted suffix from the original, never overlapping stage
+    // bytes. Preserve its complete ESP payload and trailing padding.
+    auto out=prepare_iso_stage(tx,source,image.file,image.size,progress);
+    image.file.clear();image.file.seekg(static_cast<std::streamoff>(plan.boundary));
+    out.clear();out.seekp(static_cast<std::streamoff>(plan.boundary+shift));
+    need(bool(image.file) && bool(out),"cannot seek appended ESP relocation");
+    copy_bytes(image.file,out,image.size-plan.boundary,progress);
+    out.seekp(static_cast<std::streamoff>(plan.boundary));
+    need(bool(out),"cannot seek appended ESP insertion");
+    const Bytes zero(256u*1024u,0);
+    for(auto left=shift;left;) {
+        edit_tick(progress);
+        const auto count=static_cast<std::streamsize>(std::min<std::uint64_t>(left,zero.size()));
+        out.write(reinterpret_cast<const char*>(zero.data()),count);
+        need(bool(out),"cannot zero inserted ISO space");
+        left-=static_cast<std::uint64_t>(count);
+    }
+    std::vector<OpticalOverlay> overlays;
+    for(const auto& [at,value]:plan.fields) {
+        edit_tick(progress);
+        out.seekp(static_cast<std::streamoff>(at));
+        need(bool(out),"cannot seek appended ESP metadata");
+        write(out,value);
+        overlays.push_back({at,value.size(),nullptr,std::span<const unsigned char>(value)});
+    }
+    out.flush();need(bool(out),"cannot flush appended ESP relocation");
+    out.close();image.file.close();
+    tx.assert_source_unchanged();
+    {
+        Image verified(tx.output,true,false,true);
+        need(verified.size==final_size && verified.offset_partition_end==plan.boundary+shift &&
+             verified.descriptors==plan.descriptors && verified.offset_descriptors==plan.offset_descriptors &&
+             verified.offset_partition_blocks==image.offset_partition_blocks &&
+             verified.hybrid_protected_regions==plan.partitions &&
+             verified.boot_lbas==plan.boot_lbas && verified.boot_entries==plan.boot_entries &&
+             verified.boot_regions==plan.boot_regions && verified.boot_regions_bounded &&
+             verified.boot_descriptor_lbas==image.boot_descriptor_lbas &&
+             verified.offset_payload_views==image.offset_payload_views &&
+             verified.offset_file_records==image.offset_file_records &&
+             verified.offset_directory_regions==image.offset_directory_regions &&
+             verified.iso_auxiliary_regions==image.iso_auxiliary_regions &&
+             !verified.udf_bridge && !verified.gpt_hybrid,
+             "appended ESP staged geometry differs from relocation plan");
+    }
+    verify_optical_overlay(source,tx.output,image.size,overlays,progress,final_size,plan.boundary);
+    tx.assert_source_unchanged();
+}
+
 // Common allocator for relocation and new payloads; never use interior holes.
 std::uint64_t allocate_partition_offset_tail(Image& image,
         std::optional<std::pair<std::uint64_t,std::uint64_t>>& offset_tail,
@@ -2313,8 +2613,8 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
                 &image.joliet_directory_regions,&image.boot_regions,
                 &image.hybrid_protected_regions})
             for(const auto& [at,len]:*ranges)include(at,len);
-        need(first<=limit && limit-first<=256ull*1024*1024,
-             "partition-offset relocation has no bounded common zero tail");
+        need(first<=limit,
+             "partition-offset relocation has no common zero tail");
         // Find the contiguous, sector-aligned zero suffix after all
         // known extents. Scan backwards: deleted/relocated files and
         // directories may have left nonzero, unreferenced sectors.
@@ -2323,7 +2623,7 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
         for(auto end=limit;end>first;) {
             edit_tick(progress);
             const auto count=static_cast<std::size_t>(
-                std::min<std::uint64_t>(256u*1024u,end-first));
+                std::min<std::uint64_t>(4u*1024u*1024u,end-first));
             const auto at=end-count;
             const auto data=image.read(at,count);
             const auto last=std::find_if(data.rbegin(),data.rend(),
@@ -2339,17 +2639,26 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
         offset_tail=std::make_pair(first,limit);
     }
     auto& [first,limit]=*offset_tail;
+    need(bytes<=std::numeric_limits<std::uint64_t>::max()-(block-1),
+         "partition-offset allocation rounding overflow");
     const auto rounded=(bytes+block-1)/block*block;
     if(rounded>limit-first) {
-        // A capacity failure may grow the strictly admitted terminal
-        // partition, never reinterpret or overwrite an independent ESP.
+        // A capacity failure may grow a proved terminal partition,
+        // or request a separate verified insertion before an adjacent ESP.
+        // It never reinterprets or overwrites independent partition data.
         need(rounded<=std::numeric_limits<std::uint64_t>::max()-first,
              "partition-offset allocation overflow");
         const auto extended=first+rounded;
+        if(!image.hybrid_protected_regions.empty()) {
+            need(limit==image.offset_partition_end && extended>limit &&
+                 image.size<=partition_offset_max_disk &&
+                 extended-limit<=partition_offset_max_disk-image.size,
+                 "appended ESP expansion exceeds common volume or MBR address space");
+            throw PartitionOffsetEspSpaceRequired(extended);
+        }
         if(limit<=image.size)(void)plan_partition_offset_growth(image,extended);
-        need(extended>=image.size && extended-image.size<=256ull*1024*1024 &&
-             extended/512u<=0xffffffffull,
-             "partition-offset expansion exceeds transaction growth budget");
+        need(extended>=image.size && extended<=partition_offset_max_disk,
+             "partition-offset expansion exceeds MBR address space");
         limit=extended;
     }
     const auto at=first;
@@ -10526,6 +10835,85 @@ static void verify_iso_rebuild(
         }
     }
 }
+// Reuse the existing exact-source editor for both ordinary and
+// pre-expanded images. An ESP shortage is an internal planning signal,
+// never an authorization to edit the source directly.
+void edit_partition_offset_dispatch(const std::filesystem::path& path,Image& image,
+        const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
+    // The partition-offset profile must never reach the ordinary
+    // single-descriptor remaster. Its bounded writer can relocate
+    // regular files only within a verified common zero tail.
+    if(image.joliet && image.iso_system_use && !changes.empty() &&
+       (std::all_of(changes.begin(),changes.end(),[](const auto& c){
+            return !c.directory;
+        }) || (changes.size()==1 && changes.front().directory))) {
+        const Disc original(path);
+        if(original.format()=="Rock Ridge" &&
+           std::all_of(changes.begin(),changes.end(),[&](const auto& c){
+               const auto key=upper(edit_path(c.path));
+               const auto found=std::find_if(original.items().begin(),original.items().end(),
+                   [&](const Item& item){return upper(item.path)==key;});
+               return c.remove ?
+                   found!=original.items().end() &&
+                       (!found->directory || changes.size()==1) :
+                   found==original.items().end();
+           })) {
+            edit_partition_offset_files(path,image,original,changes,progress);
+            return;
+        }
+    }
+    (void)edit_iso_equal_length(path,image,changes,progress);
+    return;
+
+}
+
+void edit_partition_offset_with_esp_growth(const std::filesystem::path& path,Image& image,
+        const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
+    std::uint64_t requested=0;
+    try {
+        edit_partition_offset_dispatch(path,image,changes,progress);
+        return;
+    } catch(const PartitionOffsetEspSpaceRequired& shortage) {
+        requested=shortage.end;
+    }
+    // An outer transaction keeps the original image intact throughout
+    // growth, retry, independent readback and the final ordinary edit.
+    // Reserve modest metadata room, then grow geometrically if another
+    // planning pass needs space. Every retry advances the physical ISO
+    // boundary, is independently verified and remains within the MBR
+    // address space. No fixed byte quota or retry count blocks large F5.
+    EditTransaction tx(path);
+    std::uint64_t grown=0;
+    const auto reserve=[&](const Image& source,std::uint64_t end) {
+        need(end>source.offset_partition_end && source.size<partition_offset_max_disk,
+             "appended ESP expansion cannot advance its ISO boundary");
+        const auto available=partition_offset_max_disk-source.size;
+        const auto required=end-source.offset_partition_end;
+        need(required<=available,
+             "appended ESP expansion exceeds MBR address space");
+        return std::min(available,
+                        std::max({required,std::uint64_t(1024u*1024u),grown}));
+    };
+    auto shift=reserve(image,requested);
+    stage_partition_offset_esp_growth(tx,path,image,shift,progress);
+    grown+=shift;
+    for(;;) {
+        edit_tick(progress);
+        Image staged(tx.output,true,false,true);
+        try {
+            edit_partition_offset_dispatch(tx.output,staged,changes,progress);
+            break;
+        } catch(const PartitionOffsetEspSpaceRequired& shortage) {
+            shift=reserve(staged,shortage.end);
+            EditTransaction extra(tx.output);
+            stage_partition_offset_esp_growth(extra,tx.output,staged,shift,progress);
+            extra.commit(progress);
+            grown+=shift;
+        }
+    }
+    tx.commit(progress);
+}
+
 void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
     edit_tick(progress);Image image(path,true,false,true);
     // Duplicate WCX entries can otherwise shadow each other in the rebuilt
@@ -10548,29 +10936,7 @@ void edit_iso(const std::filesystem::path& path,const std::vector<ArchiveChange>
     std::optional<HybridTailPlan> hybrid_tail;
     if(image.hybrid_system_area && !image.udf_bridge) {
         if(image.offset_partition_blocks) {
-            // The partition-offset profile must never reach the ordinary
-            // single-descriptor remaster. Its bounded writer can relocate
-            // regular files only within a verified common zero tail.
-            if(image.joliet && image.iso_system_use && !changes.empty() &&
-               (std::all_of(changes.begin(),changes.end(),[](const auto& c){
-                    return !c.directory;
-                }) || (changes.size()==1 && changes.front().directory))) {
-                const Disc original(path);
-                if(original.format()=="Rock Ridge" &&
-                   std::all_of(changes.begin(),changes.end(),[&](const auto& c){
-                       const auto key=upper(edit_path(c.path));
-                       const auto found=std::find_if(original.items().begin(),original.items().end(),
-                           [&](const Item& item){return upper(item.path)==key;});
-                       return c.remove ?
-                           found!=original.items().end() &&
-                               (!found->directory || changes.size()==1) :
-                           found==original.items().end();
-                   })) {
-                    edit_partition_offset_files(path,image,original,changes,progress);
-                    return;
-                }
-            }
-            (void)edit_iso_equal_length(path,image,changes,progress);
+            edit_partition_offset_with_esp_growth(path,image,changes,progress);
             return;
         }
         bool same_size=false;
