@@ -2154,6 +2154,127 @@ void protect_hybrid_target(const Node& node,const Image& image) {
     for(const auto& child:node.children)protect_hybrid_target(*child,image);
 }
 
+// First automatic growth profile: an optical partition-offset image
+// with a single MBR partition ending exactly at EOF. No executable MBR
+// bootstrap, appended ESP, other partition, GPT, UDF or unequal volume
+// ends are admitted. Existing extents never move. The MBR CHS encoding
+// must match a supported geometry, or already use the LBA-only sentinel.
+struct PartitionOffsetGrowth {
+    std::map<std::uint64_t,Bytes> fields;
+};
+PartitionOffsetGrowth plan_partition_offset_growth(Image& image,std::uint64_t size) {
+    need(image.offset_partition_blocks==16 && image.joliet &&
+         !image.gpt_hybrid && !image.udf_bridge && image.boot_regions_bounded &&
+         image.hybrid_protected_regions.empty() &&
+         image.offset_partition_end==image.size &&
+         size>image.size && size%block==0 &&
+         size-image.size<=256ull*1024*1024 && size/512u<=0xffffffffull,
+         "partition-offset expansion requires a single terminal ISO partition and bounded growth");
+    auto mbr=image.read(0,512);
+    need(std::all_of(mbr.begin(),mbr.begin()+440,[](auto b){return b==0;}),
+         "partition-offset expansion refuses executable or unknown MBR bootstrap");
+    std::optional<std::size_t> slot;
+    for(std::size_t at=446;at<510;at+=16) {
+        if(!mbr[at+4]) {
+            need(std::all_of(mbr.begin()+static_cast<std::ptrdiff_t>(at),
+                 mbr.begin()+static_cast<std::ptrdiff_t>(at+16),[](auto b){return b==0;}),
+                 "partition-offset expansion requires empty unused MBR entries");
+            continue;
+        }
+        need(!slot && (mbr[at+4]==0x17 || mbr[at+4]==0x83 || mbr[at+4]==0xcd) &&
+             le(mbr,at+8)==64 && std::uint64_t(le(mbr,at+12))==image.size/512u-64,
+             "partition-offset expansion cannot move or resize independent partitions");
+        slot=at;
+    }
+    need(slot.has_value(),"partition-offset expansion lacks a unique MBR container");
+    const auto at=*slot;
+    const auto chs=[](std::uint64_t lba,unsigned heads,unsigned sectors) {
+        const auto cylinder=lba/(heads*sectors);
+        if(cylinder>1023)return Bytes{0xfe,0xff,0xff};
+        const auto head=(lba/sectors)%heads;
+        const auto sector=lba%sectors+1;
+        return Bytes{static_cast<unsigned char>(head),
+            static_cast<unsigned char>(sector|((cylinder>>2)&0xc0u)),
+            static_cast<unsigned char>(cylinder&0xffu)};
+    };
+    const Bytes old_start(mbr.begin()+static_cast<std::ptrdiff_t>(at+1),
+                          mbr.begin()+static_cast<std::ptrdiff_t>(at+4));
+    const Bytes old_end(mbr.begin()+static_cast<std::ptrdiff_t>(at+5),
+                        mbr.begin()+static_cast<std::ptrdiff_t>(at+8));
+    Bytes updated_end;
+    if(old_start==Bytes{0xfe,0xff,0xff} && old_end==old_start)
+        updated_end=old_end;
+    else {
+        for(const auto& [heads,sectors]:
+                std::array<std::pair<unsigned,unsigned>,3>{{{64,32},{255,63},{16,63}}}) {
+            if(chs(64,heads,sectors)!=old_start ||
+               chs(image.size/512u-1,heads,sectors)!=old_end)continue;
+            const auto candidate=chs(size/512u-1,heads,sectors);
+            need(updated_end.empty() || updated_end==candidate,
+                 "partition-offset expansion has ambiguous MBR CHS geometry");
+            updated_end=candidate;
+        }
+        need(!updated_end.empty(),"partition-offset expansion requires recognized MBR CHS geometry");
+    }
+    PartitionOffsetGrowth plan;
+    const auto authorize=[&](std::uint64_t field,std::uint64_t length,bool descriptor) {
+        for(const auto* ranges:{&image.offset_directory_regions,
+                &image.boot_regions,&image.hybrid_protected_regions})
+            for(const auto& [begin,len]:*ranges)
+                need(!intersect(field,length,begin,len),
+                     "partition-offset expansion field aliases protected data");
+        for(const auto& payloads:image.offset_payload_views)
+            for(const auto& [begin,len]:payloads)
+                need(!intersect(field,length,begin,len),
+                     "partition-offset expansion field aliases payload");
+        unsigned owners=0;
+        for(const auto& [begin,len]:image.iso_auxiliary_regions) {
+            if(!intersect(field,length,begin,len))continue;
+            need(descriptor && begin==16ull*block && len>=19ull*block,
+                 "partition-offset expansion field aliases auxiliary data");
+            ++owners;
+        }
+        need(owners==(descriptor?1u:0u),
+             "partition-offset expansion field ownership differs");
+    };
+    authorize(at+5,3,false);authorize(at+12,4,false);
+    plan.fields.emplace(at+5,std::move(updated_end));
+    Bytes length(4);
+    put(length,0,static_cast<std::uint32_t>(size/512u-64));
+    plan.fields.emplace(at+12,std::move(length));
+    const auto update_views=[&](const auto& descriptors,std::uint32_t base) {
+        for(const auto& [lba,vd]:descriptors) {
+            need((std::uint64_t(le(vd,80))+base)*block==image.size,
+                 "partition-offset expansion requires equal physical volume ends");
+            const auto field=std::uint64_t(lba)*block+80;
+            authorize(field,8,true);
+            Bytes value(8);
+            both(value,0,static_cast<std::uint32_t>(size/block-base));
+            need(plan.fields.emplace(field,std::move(value)).second,
+                 "partition-offset expansion duplicate volume field");
+        }
+    };
+    update_views(image.descriptors,0);
+    update_views(image.offset_descriptors,image.offset_partition_blocks);
+    return plan;
+}
+void merge_partition_offset_growth(Image& image,std::uint64_t size,
+        std::map<std::uint64_t,Bytes>& fields) {
+    if(size==image.size)return;
+    auto plan=plan_partition_offset_growth(image,size);
+    for(auto& [at,field]:plan.fields)
+        need(fields.emplace(at,std::move(field)).second,
+             "partition-offset expansion duplicates a planned write");
+}
+void update_partition_offset_volume_sizes(
+        std::vector<std::pair<std::uint32_t,Bytes>>& descriptors,
+        std::uint32_t base,std::uint64_t size) {
+    for(auto& [lba,vd]:descriptors) {
+        (void)lba;
+        both(vd,80,static_cast<std::uint32_t>(size/block-base));
+    }
+}
+
 // Common allocator for relocation and new payloads; never use interior holes.
 std::uint64_t allocate_partition_offset_tail(Image& image,
         std::optional<std::pair<std::uint64_t,std::uint64_t>>& offset_tail,
@@ -2219,8 +2340,18 @@ std::uint64_t allocate_partition_offset_tail(Image& image,
     }
     auto& [first,limit]=*offset_tail;
     const auto rounded=(bytes+block-1)/block*block;
-    need(rounded<=limit-first,
-         "partition-offset relocation has insufficient common zero tail");
+    if(rounded>limit-first) {
+        // A capacity failure may grow the strictly admitted terminal
+        // partition, never reinterpret or overwrite an independent ESP.
+        need(rounded<=std::numeric_limits<std::uint64_t>::max()-first,
+             "partition-offset allocation overflow");
+        const auto extended=first+rounded;
+        if(limit<=image.size)(void)plan_partition_offset_growth(image,extended);
+        need(extended>=image.size && extended-image.size<=256ull*1024*1024 &&
+             extended/512u<=0xffffffffull,
+             "partition-offset expansion exceeds transaction growth budget");
+        limit=extended;
+    }
     const auto at=first;
     first+=rounded;
     return at;
@@ -3126,6 +3257,13 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         need(directory_writes.emplace(destination,std::move(out)).second,
              "partition-offset directory write allocation is not unique");
     }
+    const auto final_size=tail?std::max(image.size,tail->second):image.size;
+    if(final_size>image.size) {
+        merge_partition_offset_growth(image,final_size,auxiliary_writes);
+        update_partition_offset_volume_sizes(expected_descriptors,0,final_size);
+        update_partition_offset_volume_sizes(expected_offset_descriptors,
+                                              image.offset_partition_blocks,final_size);
+    }
     std::vector<OpticalOverlay> overlays;
     for(const auto& [at,data]:directory_writes)
         overlays.push_back({at,data.size(),nullptr,std::span<const unsigned char>(data)});
@@ -3137,13 +3275,18 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         [](const auto& a,const auto& b){return a.at<b.at;});
     std::uint64_t end=0;
     for(const auto& overlay:overlays) {
-        need(overlay.at>=end && overlay.at<=image.size &&
-             overlay.bytes<=image.size-overlay.at,
+        need(overlay.at>=end && overlay.at<=final_size &&
+             overlay.bytes<=final_size-overlay.at,
              "partition-offset creation overlapping mutations");
         end=overlay.at+overlay.bytes;
     }
     EditTransaction tx(path);
     auto output=prepare_iso_stage(tx,path,image.file,image.size,progress);
+    if(final_size>image.size) {
+        output.seekp(static_cast<std::streamoff>(final_size-1));
+        output.put(0);
+        need(bool(output),"cannot extend staged partition-offset ISO");
+    }
     for(const auto& overlay:overlays) {
         edit_tick(progress);
         output.seekp(static_cast<std::streamoff>(overlay.at));
@@ -3170,10 +3313,10 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
         auto actual_auxiliary=verified.iso_auxiliary_regions;
         std::sort(actual_auxiliary.begin(),actual_auxiliary.end());
         std::sort(expected_auxiliary_regions.begin(),expected_auxiliary_regions.end());
-        need(verified.size==image.size && verified.descriptors==expected_descriptors &&
+        need(verified.size==final_size && verified.descriptors==expected_descriptors &&
              verified.offset_descriptors==expected_offset_descriptors &&
              verified.offset_partition_blocks==image.offset_partition_blocks &&
-             verified.offset_partition_end==image.offset_partition_end &&
+             verified.offset_partition_end==(final_size>image.size?final_size:image.offset_partition_end) &&
              actual_directories==expected_directory_regions &&
              actual_auxiliary==expected_auxiliary_regions &&
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
@@ -3247,7 +3390,7 @@ void edit_partition_offset_files(const std::filesystem::path& path,Image& image,
                  "partition-offset creation new file readback differs");
         }
     }
-    verify_optical_overlay(path,tx.output,image.size,overlays,progress);
+    verify_optical_overlay(path,tx.output,image.size,overlays,progress,final_size);
     tx.commit(progress);
 }
 
@@ -3645,8 +3788,17 @@ bool edit_iso_equal_length(
     }
     std::sort(patches.begin(),patches.end(),
         [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
-    // Build one ordered physical write plan, including the small
-    // directory length fields. Validate it before creating the stage.
+    // Build one ordered physical write plan, including any strictly
+    // validated terminal-partition growth and all directory fields.
+    const auto final_size=offset_tail?std::max(image.size,offset_tail->second):image.size;
+    auto expected_descriptors=image.descriptors;
+    auto expected_offset_descriptors=image.offset_descriptors;
+    if(final_size>image.size) {
+        merge_partition_offset_growth(image,final_size,length_fields);
+        update_partition_offset_volume_sizes(expected_descriptors,0,final_size);
+        update_partition_offset_volume_sizes(expected_offset_descriptors,
+                                              image.offset_partition_blocks,final_size);
+    }
     struct Mutation {
         std::uint64_t at,bytes;
         const BridgePatch* payload;
@@ -3662,8 +3814,8 @@ bool edit_iso_equal_length(
         [](const auto& lhs,const auto& rhs){return lhs.at<rhs.at;});
     std::uint64_t previous_end=0;
     for(const auto& mutation:writes) {
-        need(previous_end<=mutation.at && mutation.at<=image.size &&
-             mutation.bytes<=image.size-mutation.at,
+        need(previous_end<=mutation.at && mutation.at<=final_size &&
+             mutation.bytes<=final_size-mutation.at,
              "overlapping or out-of-bounds staged ISO mutations");
         previous_end=mutation.at+mutation.bytes;
     }
@@ -3678,6 +3830,11 @@ bool edit_iso_equal_length(
     if(!cloned)mode|=std::ios::trunc;
     std::fstream out(tx.output,mode);
     need(bool(out),"cannot create private ISO extent stage");
+    if(cloned && final_size>image.size) {
+        out.seekp(static_cast<std::streamoff>(final_size-1));
+        out.put(0);
+        need(bool(out),"cannot extend cloned partition-offset ISO");
+    }
     // A single reusable buffer serves both unchanged data and new files.
     // Buffered staging never copies old data which will be overwritten.
     // Clone staging still patches just the authorized byte ranges.
@@ -3698,10 +3855,25 @@ bool edit_iso_equal_length(
     };
     const auto copy_gap=[&](std::uint64_t at,std::uint64_t bytes) {
         if(!bytes)return;
-        image.file.clear();
-        image.file.seekg(static_cast<std::streamoff>(at));
-        need(bool(image.file),"cannot seek original ISO gap");
-        transfer(image.file,bytes);
+        if(at<image.size) {
+            const auto original_bytes=std::min(bytes,image.size-at);
+            image.file.clear();
+            image.file.seekg(static_cast<std::streamoff>(at));
+            need(bool(image.file),"cannot seek original ISO gap");
+            transfer(image.file,original_bytes);
+            bytes-=original_bytes;
+        }
+        if(bytes) {
+            std::fill(data.begin(),data.end(),0);
+            while(bytes) {
+                edit_tick(progress);
+                const auto count=static_cast<std::streamsize>(
+                    std::min<std::uint64_t>(bytes,data.size()));
+                out.write(data.data(),count);
+                need(bool(out),"cannot write partition-offset expansion padding");
+                bytes-=static_cast<std::uint64_t>(count);
+            }
+        }
     };
     std::uint64_t cursor=0;
     for(const auto& mutation:writes) {
@@ -3723,7 +3895,7 @@ bool edit_iso_equal_length(
         }
         cursor=mutation.at+mutation.bytes;
     }
-    if(!cloned)copy_gap(cursor,image.size-cursor);
+    if(!cloned)copy_gap(cursor,final_size-cursor);
     tx.assert_source_unchanged();
     out.flush();need(bool(out),"cannot flush staged hybrid ISO");
     out.close();image.file.close();
@@ -3750,11 +3922,11 @@ bool edit_iso_equal_length(
         need(verified.hybrid_system_area==hybrid && !verified.udf_bridge &&
              verified.gpt_hybrid==image.gpt_hybrid &&
              verified.hybrid_protected_regions==image.hybrid_protected_regions &&
-             verified.size==image.size &&
-             verified.descriptors==image.descriptors &&
-             verified.offset_descriptors==image.offset_descriptors &&
+             verified.size==final_size &&
+             verified.descriptors==expected_descriptors &&
+             verified.offset_descriptors==expected_offset_descriptors &&
              verified.offset_partition_blocks==image.offset_partition_blocks &&
-             verified.offset_partition_end==image.offset_partition_end &&
+             verified.offset_partition_end==(final_size>image.size?final_size:image.offset_partition_end) &&
              verified.offset_payload_views==expected_payloads &&
              verified.offset_file_records==expected_records &&
              verified.offset_directory_regions==image.offset_directory_regions &&
@@ -3813,7 +3985,7 @@ bool edit_iso_equal_length(
             mutation.payload ? &mutation.payload->source : nullptr,
             mutation.field ? std::span<const unsigned char>(*mutation.field) :
                              std::span<const unsigned char>{}});
-    verify_optical_overlay(path,tx.output,image.size,overlays,progress);
+    verify_optical_overlay(path,tx.output,image.size,overlays,progress,final_size);
     tx.commit(progress);
     return true;
 }

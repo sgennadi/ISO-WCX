@@ -598,3 +598,19 @@ full transactional readback remain unchanged. Regressions cover
 repeated F5/Delete after F7/rmdir, an unreferenced nonzero marker at
 the end of a sector, insufficient space, and cancellation. This is
 not free-space reclamation or partition expansion.
+
+## Terminal partition-offset ISO physical expansion (development)
+
+The allocator may now grow an image by up to 256 MiB per transaction
+when all four ISO descriptor views end exactly at EOF, the single
+recognized MBR ISO container ends at EOF, no other partition exists,
+and the MBR has no executable/unknown bootstrap. The original CHS
+encoding must match a supported geometry or an LBA-only sentinel.
+Only the MBR end CHS and length and the four volume-size fields change
+in addition to the existing edit plan; all other original data is
+preserved. Both namespace writers verify appended payloads and every
+zero gap as well as the entire original prefix before committing.
+Independent xorriso and synthetic tests cover physical growth, readback,
+repeated growth and cancellation. GPT, UDF, executable MBR, unequal
+volume ends, and Dell layouts with appended ESP remain excluded from
+physical expansion. No USB boot compatibility is claimed by this profile.

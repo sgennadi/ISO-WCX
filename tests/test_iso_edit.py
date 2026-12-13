@@ -1396,6 +1396,68 @@ def main(binary, reader=None):
         assert result.returncode==3,(result.stdout,result.stderr)
         assert image.read_bytes()==offset,'cancelled relocation changed image'
         assert not list(root.glob('.iso-wcx-edit-*'))
+        # A distinct exact-end single-container profile may extend the
+        # physical image, with no executable MBR bootstrap or other partition.
+        growable=bytearray(offset)
+        growable[:440]=bytes(440)
+        blocks=len(growable)//B
+        struct.pack_into('<II',growable,454,64,(blocks-16)*4)
+        def growth_chs(lba):
+            cylinder,remaining=divmod(lba,64*32)
+            head,sector=divmod(remaining,32)
+            return bytes((head,sector+1|((cylinder>>2)&0xc0),cylinder&255))
+        growable[447:450]=growth_chs(64)
+        growable[451:454]=growth_chs(blocks*4-1)
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            both(growable,vd*B+80,blocks-base)
+        image.write_bytes(growable)
+        payload=b'Q'*(60*B+13)
+        source.write_bytes(payload)
+        run('add','rr-file')
+        enlarged=image.read_bytes()
+        expected=bytearray(growable)
+        final_blocks=64+61
+        expected.extend(bytes(final_blocks*B-len(expected)))
+        expected[64*B:64*B+len(payload)]=payload
+        expected[451:454]=growth_chs(final_blocks*4-1)
+        struct.pack_into('<I',expected,458,(final_blocks-16)*4)
+        for vd,base in ((16,0),(18,0),(32,16),(33,16)):
+            both(expected,vd*B+80,final_blocks-base)
+        for directory,base in ((40,0),(41,0),(42,16),(43,16)):
+            pos=directory*B
+            for _ in range(4):pos+=expected[pos]
+            both(expected,pos+2,64-base)
+            both(expected,pos+10,len(payload))
+        assert enlarged==expected,'terminal partition growth altered unplanned bytes'
+        if reader:
+            out=root/'offset-partition-grown'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'rr-file').read_bytes()==payload
+        image.write_bytes(growable)
+        source.write_bytes(b'A'*(60*B+17))
+        run('add','GROWN.TXT')
+        enlarged=image.read_bytes()
+        assert len(enlarged)==final_blocks*B
+        assert enlarged[55*B:61*B]==growable[55*B:61*B]
+        assert enlarged[64*B:64*B+len(source.read_bytes())]==source.read_bytes()
+        if reader:
+            out=root/'offset-partition-grown-new'
+            result=subprocess.run([reader,str(image),'--extract',str(out)],capture_output=True)
+            assert result.returncode==0,(result.stdout,result.stderr)
+            assert (out/'GROWN.TXT').read_bytes()==source.read_bytes()
+            assert (out/'rr-file').read_bytes()==b'world'
+        image.write_bytes(growable)
+        result=subprocess.run([binary,str(image),'batchcancelstagedfixed',
+                               'add','GROWN.TXT',str(source)],
+                              capture_output=True,text=True,timeout=90)
+        assert result.returncode==3,(result.stdout,result.stderr)
+        assert image.read_bytes()==growable
+        assert not list(root.glob('.iso-wcx-edit-*'))
+        # An executable/unknown MBR remains outside this growth profile.
+        blocked=bytearray(growable);blocked[0]=0xeb
+        image.write_bytes(blocked)
+        run('add','GROWN.TXT',False)
         # Never expose a nonzero hidden/retired byte in the last sector.
         bad=bytearray(offset)
         bad[60*B+5]=0x5a

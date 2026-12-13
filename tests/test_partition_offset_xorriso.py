@@ -323,6 +323,73 @@ def directory_growth(editor: str, xorriso: str, root: pathlib.Path) -> None:
     print("PASS: partition-offset directory allocation growth",flush=True)
 
 
+def terminal_partition_growth(editor: str,xorriso: str,root: pathlib.Path) -> None:
+    """Force physical growth of an independently mastered terminal ISO.
+
+    Normalize only the fixture's MBR CHS and four declared ends to the
+    explicitly supported profile. Never move an independent partition.
+    """
+    source=root/"terminal-growth-source"
+    (source/"data").mkdir(parents=True)
+    marker=b"keep independent payload"
+    (source/"data"/"keep.txt").write_bytes(marker)
+    image=root/"terminal-growth.iso"
+    execute(xorriso,"-as","mkisofs","-R","-J","-iso-level","3",
+            "-partition_offset",str(BASE),"-iso_mbr_part_type","0x17",
+            "-partition_cyl_align","off","-o",image,source)
+    original=bytearray(image.read_bytes())
+    assert not any(original[:440])
+    blocks=len(original)//B
+    def chs(lba):
+        cylinder,remaining=divmod(lba,64*32)
+        head,sector=divmod(remaining,32)
+        return bytes((head,sector+1|((cylinder>>2)&0xc0),cylinder&255))
+    slots=[446+16*i for i in range(4) if original[446+16*i+4]]
+    assert len(slots)==1
+    slot=slots[0]
+    assert struct.unpack_from("<I",original,slot+8)[0]==64
+    struct.pack_into("<I",original,slot+12,(blocks-BASE)*4)
+    original[slot+1:slot+4]=chs(64)
+    original[slot+5:slot+8]=chs(blocks*4-1)
+    for base,lba in descriptors(original,0)+descriptors(original,BASE):
+        struct.pack_into("<I",original,lba*B+80,blocks-base)
+        struct.pack_into(">I",original,lba*B+84,blocks-base)
+    image.write_bytes(original)
+    incoming=root/"terminal-growth-input"
+    payload=b"Z"*(len(original)+13)
+    incoming.write_bytes(payload)
+    execute(editor,image,"add","data/large.bin",incoming)
+    grown=image.read_bytes()
+    assert len(grown)>len(original) and len(grown)%B==0
+    final_blocks=len(grown)//B
+    assert struct.unpack_from("<I",grown,slot+12)[0]==(final_blocks-BASE)*4
+    expected_mbr=bytearray(original[:512])
+    expected_mbr[slot+5:slot+8]=chs(final_blocks*4-1)
+    struct.pack_into("<I",expected_mbr,slot+12,(final_blocks-BASE)*4)
+    assert grown[:512]==expected_mbr
+    assert grown[512:16*B]==original[512:16*B]
+    for base,lba in descriptors(grown,0)+descriptors(grown,BASE):
+        assert mirrored(grown,lba*B+80)==final_blocks-base
+    assert target_records(grown,marker)[0]==target_records(original,marker)[0]
+    partition=root/"terminal-growth-partition.iso"
+    partition_image(grown,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/large.bin",root)==payload
+        assert extract(xorriso,view,"data/keep.txt",root)==marker
+    # Another edit must be able to use the newly extended geometry.
+    incoming.write_bytes(payload+bytes(B)+b"second physical growth")
+    execute(editor,image,"add","data/large.bin",incoming)
+    again=image.read_bytes()
+    assert len(again)>len(grown)
+    assert target_records(again,marker)[0]==target_records(original,marker)[0]
+    partition_image(again,partition)
+    for view in (image,partition):
+        assert extract(xorriso,view,"data/large.bin",root)==incoming.read_bytes()
+        assert extract(xorriso,view,"data/keep.txt",root)==marker
+    no_workspace_leak(root)
+    print("PASS: terminal partition physical growth",flush=True)
+
+
 def main(editor: str, xorriso: str) -> None:
     with tempfile.TemporaryDirectory(prefix="iso-wcx-real-offset-") as tmp:
         root = pathlib.Path(tmp)
@@ -486,8 +553,13 @@ def main(editor: str, xorriso: str) -> None:
                 no_workspace_leak(root)
             committed = image.read_bytes()
             incoming.write_bytes(b"X"*(len(committed)+1))
+            blocked=bytearray(committed)
+            if not appended:
+                blocked[0]=0xeb  # outside the no-bootstrap growth profile
+            image.write_bytes(blocked)
             execute(editor, image, "add", logical, incoming, expect_success=False)
-            assert image.read_bytes() == committed
+            assert image.read_bytes() == blocked
+            image.write_bytes(committed)
             # Unlink a regular file in each independently mastered layout,
             # including the scaled Dell ESP geometry. Keep its old bytes.
             deleted_at,deleted_fields=target_records(committed,current)
@@ -621,6 +693,7 @@ def main(editor: str, xorriso: str) -> None:
                     no_workspace_leak(root)
         path_table_growth(editor,xorriso,root)
         directory_growth(editor,xorriso,root)
+        terminal_partition_growth(editor,xorriso,root)
     print("PASS: independent xorriso MBR offset 16, RRIP/Joliet, four-view F5/F7/rmdir and rollback")
 
 
