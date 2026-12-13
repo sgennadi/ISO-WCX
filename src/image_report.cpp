@@ -91,8 +91,9 @@ private:
     std::string text_;
     bool truncated_=false;
 };
+template<std::size_t N>
 bool read_at(std::ifstream& input,std::uint64_t file_bytes,
-             std::uint64_t offset,Sector& sector) {
+             std::uint64_t offset,std::array<std::uint8_t,N>& sector) {
     if(offset>file_bytes || file_bytes-offset<sector.size() ||
        offset>std::uint64_t(std::numeric_limits<std::streamoff>::max()))
         return false;
@@ -141,7 +142,7 @@ std::string platform_label(unsigned value) {
 // Only a matching, independently bounded file can validate a BIT.
 // All reads are diagnostic; a match does NOT authorize remastering.
 void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
-        const Disc& disc,const std::vector<BootPartitionProbe>& partitions,
+        const std::vector<Item>& files,const std::vector<BootPartitionProbe>& partitions,
         std::uint32_t lba,unsigned platform,unsigned media,std::uint16_t load_count,
         std::uint32_t pvd_lba) {
     const auto at=std::uint64_t(lba)*sector_size;
@@ -154,7 +155,7 @@ void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
     if(!valid)return;
     const Item* file=nullptr;
     unsigned matches=0;
-    for(const auto& item:disc.items()) {
+    for(const auto& item:files) {
         if(item.directory || !item.size || item.extents.size()!=1 ||
            item.extents[0].sparse || item.extents[0].offset!=at ||
            item.extents[0].length!=item.size || !item.inline_data.empty() ||
@@ -189,7 +190,7 @@ void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
         report.append_kv("EFI partition reference","matching MBR start (geometry only)");
     if(platform!=0 || media || matches!=1 || file->size<64 ||
        file->size>std::numeric_limits<std::uint32_t>::max())return;
-    Sector header{};
+    std::array<std::uint8_t,64> header{};
     if(!read_at(input,size,at,header))return;
     const auto recorded_pvd=le32(header.data()+8);
     const auto recorded_lba=le32(header.data()+12);
@@ -237,9 +238,10 @@ void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
     // GRUB2's separate absolute boot-image address convention uses
     // a 64-bit field in the second optical sector. A matching number
     // is a layout hint, not proof of trusted executable identity.
-    if(file->size>=2556 && read_at(input,size,at+sector_size,header)) {
-        const auto field=std::uint64_t(le32(header.data()+500)) |
-                         (std::uint64_t(le32(header.data()+504))<<32);
+    std::array<std::uint8_t,8> grub_address{};
+    if(file->size>=2556 && read_at(input,size,at+2548,grub_address)) {
+        const auto field=std::uint64_t(le32(grub_address.data())) |
+                         (std::uint64_t(le32(grub_address.data()+4))<<32);
         report.append_kv("GRUB2 boot address field",
             field==std::uint64_t(lba)*4u+5u?"matches boot-image LBA convention (hint)":
                                              "not established");
@@ -247,13 +249,13 @@ void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
 }
 
 void probe_boot_entries(Report& report,std::ifstream& input,std::uint64_t size,
-        const Sector& catalog,const Disc& disc,
+        const Sector& catalog,const std::vector<Item>& files,
         const std::vector<BootPartitionProbe>& partitions,std::uint32_t pvd_lba) {
     report.append("EL TORITO BOOT ENTRIES (READ ONLY)");
     const auto inspect_entry=[&](std::size_t pos,unsigned platform) {
         if(catalog[pos]==0)return true; // inactive
         if(catalog[pos]!=0x88 || catalog[pos+1]>4)return false;
-        probe_boot_image(report,input,size,disc,partitions,
+        probe_boot_image(report,input,size,files,partitions,
             le32(catalog.data()+pos+8),platform,catalog[pos+1],
             le16(catalog.data()+pos+6),pvd_lba);
         return true;
@@ -302,7 +304,7 @@ struct OpticalProbeInfo {
     bool offset16_descriptor_candidate=false;
 };
 OpticalProbeInfo probe_optical(Report& report,
-        const std::filesystem::path& image,std::uint64_t size,const Disc& disc) {
+        const std::filesystem::path& image,std::uint64_t size) {
     const auto extension=image.extension().wstring();
     std::wstring ext(extension);
     std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t c){
@@ -576,7 +578,18 @@ OpticalProbeInfo probe_optical(Report& report,
         const bool valid=boot_catalog_valid(block);
         report.append_kv("El Torito catalog validation",
                          valid?"checksum and signature OK":"invalid or non-standard");
-        if(valid)probe_boot_entries(report,input,size,block,disc,partitions,pvd_lba);
+        if(valid) {
+            // The TC panel synthesizes boot.images entries. Those aliases
+            // are not directory records and must not create false claims
+            // of shared file ownership. Parse the actual ISO namespace.
+            IsoNamespaceView actual;
+            try {
+                actual=inspect_iso_namespace(image,false,false,false);
+            }catch(const std::exception&) {
+                report.append_kv("Boot file namespace","unavailable; file ownership not established");
+            }
+            probe_boot_entries(report,input,size,block,actual.items,partitions,pvd_lba);
+        }
     }
     if(offset16_descriptor_candidate && partitions.size()==2) {
         for(const auto& partition:partitions) {
@@ -738,7 +751,7 @@ std::string build_image_structure_report(const std::filesystem::path& image){
         report.append("");
     }
 #endif
-    const auto optical=probe_optical(report,image,bytes,disc);
+    const auto optical=probe_optical(report,image,bytes);
     if(disc.format()=="Rock Ridge") {
         report.append("");
         report.append("ROCK RIDGE EDIT PREFLIGHT (READ ONLY)");

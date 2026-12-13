@@ -30,3 +30,9 @@ Regression: matching and corrupted BIT checksums and addresses,
 GRUB2 convention, BIOS/UEFI entries, adjacent ESP reference,
 malformed catalog sections, invalid validation checksum, and
 byte-for-byte read-only verification.
+
+The boot-file ownership probe uses the independent literal ISO namespace
+without the synthetic `boot.images` panel views. Those views may describe
+the same boot load address as a real ISO file, but must not count as a
+second physical owner. Actual directory aliases remain ambiguous. Header
+reads use exact field lengths and never rely on bytes beyond the file.

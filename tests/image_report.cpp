@@ -1,6 +1,7 @@
 // Cross-platform read-only report regression, exercising the exact library
 // that ConfigurePacker uses on Windows. No Total Commander or helper EXE.
 #include "iso_wcx/image_report.hpp"
+#include "iso_wcx/disc.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -328,6 +329,16 @@ int main() {
             return diagnostic;
         };
         const auto valid_boot=inspect_boot(boot_bytes);
+        const iso_wcx::Disc displayed(boot_report_path);
+        const auto physical=iso_wcx::inspect_iso_namespace(boot_report_path,false,false,false);
+        const auto matching_boot=[&](const auto& items) {
+            return std::count_if(items.begin(),items.end(),[&](const auto& item) {
+                return !item.directory && item.extents.size()==1 &&
+                       item.extents[0].offset==boot_at;
+            });
+        };
+        need(matching_boot(displayed.items())>=2 && matching_boot(physical.items)==1,
+             "Virtual boot aliases must not masquerade as physical file records");
         need(valid_boot.find("MBR bootstrap bytes 0..439: all zero")!=std::string::npos,
              "Zero bootstrap not diagnosed");
         need(valid_boot.find("El Torito entry: platform=0x00 (BIOS)")!=std::string::npos &&
@@ -344,6 +355,17 @@ int main() {
         auto damaged=boot_bytes;damaged[boot_at+64]^=1;
         need(inspect_boot(damaged).find("Boot Info Table validation: checksum mismatch")!=std::string::npos,
              "BIT checksum corruption not diagnosed");
+        // A second actual file at the same boot extent is ambiguous
+        // even though the virtual boot aliases are filtered.
+        damaged=boot_bytes;
+        auto alias_pos=22*sector;
+        while(damaged[alias_pos])alias_pos+=damaged[alias_pos];
+        const auto alias=rec(26,2*sector,0,unicode_name(u"BOOT-ALIAS.BIN;1"));
+        std::copy(alias.begin(),alias.end(),damaged.begin()+static_cast<std::ptrdiff_t>(alias_pos));
+        const auto ambiguous=inspect_boot(damaged);
+        need(ambiguous.find("Boot image ISO file: ambiguous ownership")!=std::string::npos &&
+             ambiguous.find("Boot Info Table candidate:")==std::string::npos,
+             "Real shared boot ownership must remain unverified");
         damaged=boot_bytes;le32(damaged,boot_at+12,27);
         need(inspect_boot(damaged).find("Boot Info Table validation: address mismatch")!=std::string::npos,
              "BIT address corruption not diagnosed");
