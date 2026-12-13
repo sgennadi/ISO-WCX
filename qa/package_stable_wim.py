@@ -1,4 +1,4 @@
-"""Build the combined v0.21.6 Stable-channel candidate, never publish it."""
+"""Build the combined v0.21.7 Stable-channel candidate, never publish it."""
 import argparse
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -9,7 +9,7 @@ from package_fast_wim import pinned, upstream_runtime
 from verify_fast_wim_package import RUNTIMES, pe
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.21.6"
+VERSION = "0.21.7"
 
 def build(inputs, output):
     files = {}

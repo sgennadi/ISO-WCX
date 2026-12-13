@@ -1,6 +1,15 @@
 # Changelog
 
-## v0.21.6 — candidate — ISO filename compatibility and automatic offline Update
+## v0.21.7 — candidate — Partition-offset ISO editing and bounded expansion
+
+- Add, replace, relocate and unlink regular files across all four validated absolute/relative ISO9660/Rock Ridge and Joliet trees.
+- Create and remove individual empty directories, update path tables and relocate full path tables or directories into verified zero suffixes.
+- Preserve retired sectors and allow subsequent edits after the last occupied sector.
+- Expand a strictly validated single terminal MBR ISO partition by up to 256 MiB per transaction; appended ESP, GPT/UDF, executable MBR and unequal volume ends remain excluded.
+- Exercise native Total Commander SubPath and DeleteList transport, precise path refusal diagnostics, independent xorriso readback, cancellation and complete overlay verification.
+- Retain combined x86/x64 ZIP, pinned wimlib and verified native Update with no new association dialog in supported installations. No real Dell T560 vendor-media certification.
+
+## v0.21.6 — released — ISO filename compatibility and automatic offline Update
 
 - Decode standard extensionless primary ISO9660 identifiers without relaxing host path validation; distinguish TC argument errors from on-disc name errors.
 - Cover scaled Dell offset-16 geometry, independent Rock Ridge/Joliet files without extensions and real BIOS/UEFI optical boot.
