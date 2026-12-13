@@ -18,4 +18,4 @@ Appended-ESP layouts, including the scaled Dell geometry, support the previously
 
 ## Installation and publication
 
-After publication obtain ISO-WCX-v0.21.7.zip from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify SHA256SUMS.txt and publisher signature where applicable. SHA-256 alone verifies integrity, not publisher identity. Earlier releases remain immutable. Signed publication or explicit v0.21.7-specific unsigned authorization is required by the protected workflow.
+After publication obtain ISO-WCX-v0.21.7.zip from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify SHA256SUMS.txt and publisher signature where applicable. SHA-256 alone verifies integrity, not publisher identity. Earlier releases remain immutable. Signed publication or explicit v0.21.7-specific unsigned authorization is required by the protected workflow. The maintainer-requested automatic path is limited to v0.21.7 and retains the exact-source, key, artifact and protected-environment checks.

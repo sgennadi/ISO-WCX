@@ -165,3 +165,19 @@ ZIP and checksum before creating a new immutable tag. It refuses a nonempty
 configured key or a changed main commit. Signed publication is unchanged.
 SHA-256 verifies integrity, not publisher identity. Do not use this path
 for a pinned-key build.
+
+## Maintainer-requested v0.21.7 automatic unsigned publication
+
+The version-specific authorization file `.github/release-authorizations/v0.21.7.txt`
+records approval for this release only. The protected publisher may start on
+a successful completed Stable workflow from current main in this repository.
+Manual dispatch still requires the exact `v0.21.7 UNSIGNED` confirmation.
+Both paths refuse a nonempty release-key configuration. The automatic path
+checks the workflow-run event, repository, branch, triggering run ID and SHA
+against the exact current main candidate. The existing API provenance, job,
+artifact, digest, installer, immutable-tag and main-recheck gates remain.
+The publish job still uses the `stable-release` environment; no environment
+reviewers, branch protection, or repository permissions are changed.
+This file authorizes neither future versions nor publication of a PR build.
+A previously completed build does not retroactively trigger a new workflow;
+the workflow change must itself pass Stable on main.
