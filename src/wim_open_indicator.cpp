@@ -52,9 +52,22 @@ WimOpenIndicator::WimOpenIndicator(
         heading_=(russian_?L"Открытие образа ":L"Opening image ")+filename;
         stop_event_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         if(!stop_event_)return;
-        thread_=std::thread([this]{run();});
+        finished_event_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if(!finished_event_) {
+            CloseHandle(stop_event_);
+            stop_event_=nullptr;
+            return;
+        }
+        thread_=std::thread([this]{
+            run();
+            SetEvent(finished_event_);
+        });
         active_=true;
     }catch(...) {
+        if(finished_event_) {
+            CloseHandle(finished_event_);
+            finished_event_=nullptr;
+        }
         if(stop_event_) {
             CloseHandle(stop_event_);
             stop_event_=nullptr;
@@ -71,7 +84,23 @@ WimOpenIndicator::~WimOpenIndicator() noexcept {
         if(!fallback_window_.load(std::memory_order_acquire))
             PostMessageW(dialog,TDM_CLICK_BUTTON,IDCANCEL,0);
     }
-    if(thread_.joinable())thread_.join();
+    if(thread_.joinable()) {
+        // USER32 can send synchronous messages to the host UI thread
+        // while the progress window is being destroyed. A plain join
+        // can stall both threads. Service only sent messages; leave
+        // posted commands, timers, input and WM_QUIT in the host queue.
+        if(finished_event_) {
+            for(;;) {
+                const DWORD wake=MsgWaitForMultipleObjectsEx(
+                    1,&finished_event_,INFINITE,QS_SENDMESSAGE,MWMO_INPUTAVAILABLE);
+                if(wake!=WAIT_OBJECT_0+1)break;
+                MSG message{};
+                PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
+            }
+        }
+        thread_.join();
+    }
+    if(finished_event_)CloseHandle(finished_event_);
     if(stop_event_)CloseHandle(stop_event_);
 }
 
@@ -262,6 +291,15 @@ LRESULT CALLBACK WimOpenIndicator::fallback_proc(
         }
         return 0;
     case WM_DESTROY:
+#ifdef ISO_WCX_TEST_FORCE_WIM_FALLBACK
+        // Test-only synchronous callback to the joining host.
+        if(const auto receiver=static_cast<HWND>(
+                RemovePropW(window,L"ISO_WCX_TEST_SHUTDOWN_RECEIVER"))) {
+            DWORD_PTR result{};
+            SendMessageTimeoutW(receiver,WM_APP+0x52,0,0,
+                SMTO_BLOCK,5000,&result);
+        }
+#endif
         self->dialog_.store(nullptr,std::memory_order_release);
         PostQuitMessage(0);
         return 0;

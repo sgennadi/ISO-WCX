@@ -69,6 +69,65 @@ bool run_slow(bool cancel, bool close_button) {
     if(!require(!IsWindow(window)&&window_now()==nullptr,"orphan fallback window"))return false;
     return true;
 }
+constexpr UINT sent_probe=WM_APP+0x52;
+constexpr UINT queued_probe=WM_APP+0x53;
+bool sent_seen=false;
+bool queued_seen=false;
+LRESULT CALLBACK receiver_proc(HWND window,UINT message,WPARAM wparam,LPARAM lparam) {
+    if(message==sent_probe) {
+        sent_seen=true;
+        return 1;
+    }
+    if(message==queued_probe) {
+        queued_seen=true;
+        return 1;
+    }
+    return DefWindowProcW(window,message,wparam,lparam);
+}
+bool run_sent_message_shutdown() {
+    const HINSTANCE instance=GetModuleHandleW(nullptr);
+    const wchar_t* name=L"ISO_WCX_TestShutdownReceiver";
+    WNDCLASSW klass{};
+    klass.hInstance=instance;
+    klass.lpfnWndProc=receiver_proc;
+    klass.lpszClassName=name;
+    if(!require(RegisterClassW(&klass)!=0,"register host receiver"))return false;
+    const HWND receiver=CreateWindowExW(0,name,L"",0,0,0,0,0,
+        HWND_MESSAGE,nullptr,instance,nullptr);
+    if(!require(receiver!=nullptr,"create host receiver")) {
+        UnregisterClassW(name,instance);
+        return false;
+    }
+    sent_seen=false;
+    queued_seen=false;
+    bool ok=true;
+    HWND window{};
+    auto finish=std::chrono::steady_clock::now();
+    {
+        WimOpenIndicator indicator(L"fixture-install.wim");
+        ok=require(indicator.report(scanning),"probe progress") &&
+            require(until([&]{return (window=window_now())!=nullptr;}),
+                    "probe fallback visible") &&
+            require(SetPropW(window,L"ISO_WCX_TEST_SHUTDOWN_RECEIVER",receiver)!=FALSE,
+                    "install synchronous shutdown probe") &&
+            require(PostMessageW(receiver,queued_probe,0,0)!=FALSE,
+                    "queue unrelated host message");
+        finish=std::chrono::steady_clock::now();
+    }
+    if(ok) {
+        ok=require(sent_seen,"host did not service synchronous shutdown message") &&
+            require(!queued_seen,"shutdown dispatched queued host message") &&
+            require(std::chrono::steady_clock::now()-finish<3s,
+                    "synchronous shutdown stalled") &&
+            require(!IsWindow(window),"orphan probe window");
+        MSG message{};
+        ok=require(PeekMessageW(&message,receiver,queued_probe,queued_probe,PM_REMOVE)!=FALSE,
+                   "unrelated host message was removed") && ok;
+    }
+    DestroyWindow(receiver);
+    UnregisterClassW(name,instance);
+    return ok;
+}
 }
 int main() {
     // A non-WIM path never starts a progress thread.
@@ -86,6 +145,7 @@ int main() {
     if(!run_slow(true,false))return 5;
     if(!run_slow(true,true))return 6;
     if(!run_slow(false,false))return 7;
-    std::cout<<"PASS: forced fallback fast/slow opens, Cancel/Close and stop-event shutdown\n";
+    if(!run_sent_message_shutdown())return 8;
+    std::cout<<"PASS: forced fallback fast/slow opens, Cancel/Close, sent-message-safe shutdown\n";
     return 0;
 }
