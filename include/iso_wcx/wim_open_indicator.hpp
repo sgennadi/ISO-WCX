@@ -62,6 +62,7 @@ private:
     std::atomic<bool> fallback_window_{false};
     unsigned fallback_frame_ = 0; // fallback UI thread only
     HANDLE stop_event_ = nullptr;
+    HANDLE finished_event_ = nullptr;
     std::thread thread_;
 };
 
