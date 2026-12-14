@@ -1,0 +1,106 @@
+name: DiscUtils independent interoperability experiment
+
+on:
+  pull_request:
+    paths:
+      - 'qa/discutils/**'
+      - 'tests/test_discutils_interop.py'
+      - '.github/workflows/discutils-experiment.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: discutils-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  managed:
+    name: Managed DiscUtils .NET 10 (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, rid: linux-x64}
+          - {os: windows-2025, rid: win-x64}
+          - {os: windows-2025, rid: win-x86}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build exact test-only packages
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o probe-managed
+      - name: Run Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./probe-managed/DiscUtilsProbe.exe selftest ./discutils-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Linux fixtures
+        if: runner.os == 'Linux'
+        run: ./probe-managed/DiscUtilsProbe selftest ./discutils-fixtures
+      - name: Record lock file and binary sizes
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-dependencies-${{ matrix.rid }}
+          path: qa/discutils/packages.lock.json
+          if-no-files-found: warn
+
+  native-aot:
+    name: Native AOT experimental (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-x86]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish standalone Native AOT probe (not a WCX DLL)
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishAot=true -o probe-aot
+      - name: Execute Native AOT fixture suite
+        shell: pwsh
+        run: |
+          Get-Item ./probe-aot/DiscUtilsProbe.exe | Select-Object Name,Length
+          & ./probe-aot/DiscUtilsProbe.exe selftest ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  independent:
+    name: QEMU + ISO-WCX + DiscUtils independent readback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install independent virtual disk implementation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils
+          qemu-img --version
+      - name: Compile native comparison CLI and test-only managed oracle
+        run: |
+          cmake -S . -B build-discutils -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture --parallel 2
+          dotnet build qa/discutils/DiscUtilsProbe.csproj -c Release -o probe
+      - name: Generate and change all virtual disk layouts
+        run: dotnet probe/DiscUtilsProbe.dll selftest ./discutils-fixtures
+      - name: Independently verify virtual bytes, native FAT edits and timing
+        run: |
+          python3 tests/test_discutils_interop.py "$(command -v qemu-img)" \
+            ./probe/DiscUtilsProbe.dll ./build-discutils/virtual_fat_inspect \
+            ./build-discutils/archive_edit_fixture ./discutils-fixtures
