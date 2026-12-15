@@ -91,6 +91,55 @@ def verify_ntfs(qemu, fixtures, root):
         decoded.unlink()
 
 
+def verify_large_vhdx(qemu, managed, native_reader, root):
+    """Cross the 32-bit byte-offset boundary without allocating a dense disk."""
+    gib = 1024 ** 3
+    boundary = 4 * gib
+    capacity = 5 * gib
+    raw = root / "large-reference.raw"
+    image = root / "large-dynamic.vhdx"
+    decoded = root / "large-decoded.raw"
+    seeds = [(0, 4096, 0x11), (boundary - 4096, 4096, 0x33),
+             (boundary + 8192, 4096, 0x44), (capacity - 4096, 4096, 0x77)]
+    with raw.open("xb") as stream:
+        stream.truncate(capacity)
+        for offset, length, value in seeds:
+            stream.seek(offset)
+            stream.write(bytes([value]) * length)
+    print(run(*managed, "create", raw, image, "dynamic").decode().strip(), flush=True)
+    print(run(*managed, "check", image, raw).decode().strip(), flush=True)
+    for offset, length, value in seeds:
+        run(native_reader, image, offset, length, value)
+    # Reopen and edit with DiscUtils. Construct expected bytes separately.
+    run(*managed, "large-vhdx-patch", image)
+    patches = [(boundary - 137, 8192, 0xa5),
+               (boundary + 256 * 1024 ** 2 + 7, 4096, 0x5a)]
+    with raw.open("r+b") as stream:
+        for offset, length, value in patches:
+            stream.seek(offset)
+            stream.write(bytes([value]) * length)
+    print(run(*managed, "check", image, raw).decode().strip(), flush=True)
+    probes = [(0, 4096, 0x11), (2 * gib, 4096, 0),
+              (boundary - 4096, 4096 - 137, 0x33),
+              (boundary + 8192 - 137, 137, 0),
+              (boundary + 8192, 4096, 0x44),
+              (patches[1][0] - 7, 7, 0),
+              (patches[1][0] + patches[1][1], 512, 0),
+              (capacity - 4096, 4096, 0x77)]
+    for offset, length, value in probes + patches:
+        run(native_reader, image, offset, length, value)
+    decode(qemu, "vhdx", image, decoded)
+    expected = sha(raw)
+    if decoded.stat().st_size != capacity or sha(decoded) != expected:
+        raise AssertionError("Large VHDX independent whole-disk SHA256 mismatch")
+    print(f"PASS 5-GiB dynamic VHDX: DiscUtils write, native read, QEMU "
+          f"complete logical SHA256={expected}; physical={image.stat().st_size}",
+          flush=True)
+    decoded.unlink()
+    image.unlink()
+    raw.unlink()
+
+
 def timing(command, expected):
     samples = []
     for _ in range(3):
@@ -101,7 +150,7 @@ def timing(command, expected):
             raise AssertionError("Extraction byte mismatch")
     return 1000 * statistics.median(samples)
 
-def main(qemu, probe, fat, editor, fixtures):
+def main(qemu, probe, fat, editor, fixtures, native_reader):
     managed = ["dotnet", str(probe)]
     formats = {"vhd": "vpc", "vhdx": "vhdx", "vdi": "vdi", "vmdk": "vmdk"}
     with tempfile.TemporaryDirectory(prefix="discutils-interop-") as tmp:
@@ -150,8 +199,9 @@ def main(qemu, probe, fat, editor, fixtures):
                   f"DiscUtils={managed_ms:.1f} ms", flush=True)
 
         verify_ntfs(qemu, fixtures, root)
+        verify_large_vhdx(qemu, managed, native_reader, root)
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
-        raise SystemExit("usage: test_discutils_interop.py QEMU PROBE_DLL FAT EDITOR FIXTURES")
+    if len(sys.argv) != 7:
+        raise SystemExit("usage: test_discutils_interop.py QEMU PROBE_DLL FAT EDITOR FIXTURES VHDX_READER")
     main(*(pathlib.Path(a).resolve() for a in sys.argv[1:]))

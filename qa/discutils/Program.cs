@@ -130,6 +130,30 @@ internal static class Program
         disk.Content.Flush();
     }
 
+    // Test-only generated 5-GiB dynamic VHDX fixture, with 64-bit offsets.
+    private static void PatchLargeVhdx(string image)
+    {
+        const long GiB = 1024L * MiB;
+        Require(Path.GetExtension(image).Equals(".vhdx", StringComparison.OrdinalIgnoreCase),
+            "Expected large VHDX fixture");
+        using var disk = Open(image, FileAccess.ReadWrite);
+        Require(disk.Content.Length == 5 * GiB, "Large fixture capacity mismatch");
+        foreach (var (offset, count, value) in new (long, int, byte)[]
+        {
+            (4 * GiB - 137, 8192, 0xa5),
+            (4 * GiB + 256L * MiB + 7, 4096, 0x5a)
+        })
+        {
+            Require(offset >= 0 && count <= disk.Content.Length - offset,
+                "Large fixture write outside capacity");
+            byte[] patch = new byte[count];
+            Array.Fill(patch, value);
+            disk.Content.Position = offset;
+            disk.Content.Write(patch);
+        }
+        disk.Content.Flush();
+    }
+
     private static void NtfsRoundTrip(string image, bool gpt)
     {
         const string dir = "Reports";
@@ -230,7 +254,8 @@ internal static class Program
                 case ["create", var raw, var image, var layout]: ImportRaw(raw, image, layout); break;
                 case ["check", var image, var raw]: Check(image, raw); break;
                 case ["fat-cat", var image, var path]: ExtractFat(image, path); break;
-                default: throw new ArgumentException("selftest ROOT | create RAW IMAGE dynamic/fixed | check IMAGE RAW | fat-cat IMAGE PATH");
+                case ["large-vhdx-patch", var image]: PatchLargeVhdx(image); break;
+                default: throw new ArgumentException("selftest ROOT | create RAW IMAGE dynamic/fixed | check IMAGE RAW | fat-cat IMAGE PATH | large-vhdx-patch IMAGE");
             }
             return 0;
         }

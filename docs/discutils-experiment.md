@@ -48,3 +48,20 @@ readback and this correction require a new successful CI run.
 
 - Initial run: https://github.com/sgennadi/ISO-WCX/actions/runs/49398702590
 - QEMU implementation: https://github.com/qemu/qemu/blob/v8.2.0/block/vpc.c
+
+## Large virtual-disk regression
+
+The second six-job experiment passed all managed/AOT jobs, seven full
+QEMU logical readbacks, native FAT VHD/VHDX edits and independent
+ntfs-3g GPT/MBR readback:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49464744810
+
+The next test creates a sparse 5-GiB RAW reference on Linux, imports it
+into a dynamic VHDX, then reopens it with DiscUtils to write across the
+4-GiB boundary and into an unallocated block above that boundary. Python
+constructs the expected bytes separately. The native WCX reader checks
+both writes, preserved neighbouring data, untouched holes, and the final
+logical sector. QEMU must decode the complete 5-GiB logical image with
+an exact length and matching SHA-256. This is a disk-capacity test, not
+yet a greater-than-4-GiB filesystem file or native dynamic VHDX write test.
+The large regression remains pending until its own CI succeeds.

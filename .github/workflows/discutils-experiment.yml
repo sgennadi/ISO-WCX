@@ -96,7 +96,7 @@ jobs:
       - name: Compile native comparison CLI and test-only managed oracle
         run: |
           cmake -S . -B build-discutils -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture --parallel 2
+          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture vhdx_read_fixture --parallel 2
           dotnet build qa/discutils/DiscUtilsProbe.csproj -c Release -o probe
       - name: Generate and change all virtual disk layouts
         run: dotnet probe/DiscUtilsProbe.dll selftest ./discutils-fixtures
@@ -104,4 +104,5 @@ jobs:
         run: |
           python3 tests/test_discutils_interop.py "$(command -v qemu-img)" \
             ./probe/DiscUtilsProbe.dll ./build-discutils/virtual_fat_inspect \
-            ./build-discutils/archive_edit_fixture ./discutils-fixtures
+            ./build-discutils/archive_edit_fixture ./discutils-fixtures \
+            ./build-discutils/vhdx_read_fixture
