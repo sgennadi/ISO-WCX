@@ -91,8 +91,9 @@ private:
     std::string text_;
     bool truncated_=false;
 };
+template<std::size_t N>
 bool read_at(std::ifstream& input,std::uint64_t file_bytes,
-             std::uint64_t offset,Sector& sector) {
+             std::uint64_t offset,std::array<std::uint8_t,N>& sector) {
     if(offset>file_bytes || file_bytes-offset<sector.size() ||
        offset>std::uint64_t(std::numeric_limits<std::streamoff>::max()))
         return false;
@@ -109,11 +110,182 @@ bool has_disc_signature(const Sector& data) {
                       std::string_view("CD001").begin());
 }
 bool boot_catalog_valid(const Sector& data) {
-    if(data[30]!=0x55 || data[31]!=0xaa)return false;
+    if(data[0]!=1 || data[30]!=0x55 || data[31]!=0xaa)return false;
     std::uint32_t sum=0;
     for(std::size_t i=0;i<32;i+=2)
         sum+=le16(data.data()+i);
     return (sum&0xffffu)==0;
+}
+// The catalog's platform and load count alone do not prove the full
+// boot resource. Associate it with an independently listed physical
+// file or MBR ESP; never infer a complete file from initial load size.
+struct BootPartitionProbe {
+    unsigned type{};
+    std::uint64_t at{},bytes{};
+};
+std::string hex_byte(unsigned value) {
+    constexpr char digits[]="0123456789ABCDEF";
+    std::string result="0x";
+    result+=digits[(value>>4)&15];result+=digits[value&15];
+    return result;
+}
+std::string platform_label(unsigned value) {
+    if(value==0)return "BIOS";
+    if(value==0xef)return "UEFI";
+    if(value==1)return "PowerPC";
+    if(value==2)return "Mac";
+    return "unknown";
+}
+// Published boot information conventions, not borrowed implementation.
+// genisoimage(1): El Torito Boot Information Table;
+// xorriso(1): boot_info_table / grub2_boot_info.
+// Only a matching, independently bounded file can validate a BIT.
+// All reads are diagnostic; a match does NOT authorize remastering.
+void probe_boot_image(Report& report,std::ifstream& input,std::uint64_t size,
+        const std::vector<Item>& files,const std::vector<BootPartitionProbe>& partitions,
+        std::uint32_t lba,unsigned platform,unsigned media,std::uint16_t load_count,
+        std::uint32_t pvd_lba) {
+    const auto at=std::uint64_t(lba)*sector_size;
+    const auto initial_bytes=std::uint64_t(load_count)*512u;
+    const bool valid=lba && at<size && initial_bytes<=size-at;
+    report.append("El Torito entry: platform="+hex_byte(platform)+" ("+
+        platform_label(platform)+") media="+std::to_string(media)+
+        " load_512="+std::to_string(load_count)+" image_lba="+std::to_string(lba)+
+        " initial_extent_in_image="+(valid?"yes":"no"));
+    if(!valid)return;
+    const Item* file=nullptr;
+    unsigned matches=0;
+    for(const auto& item:files) {
+        if(item.directory || !item.size || item.extents.size()!=1 ||
+           item.extents[0].sparse || item.extents[0].offset!=at ||
+           item.extents[0].length!=item.size || !item.inline_data.empty() ||
+           !item.direct_source.empty() || item.size>size-at)continue;
+        ++matches;file=&item;
+    }
+    if(matches==1) {
+        report.append_kv("Boot image ISO file",safe_text(file->path));
+        report.append_kv("Boot image file bytes",std::to_string(file->size));
+        std::string name=file->path;
+        std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){
+            return static_cast<char>(c>='A' && c<='Z'?c+32:c);
+        });
+        if(name=="isolinux.bin" || name.ends_with("/isolinux.bin"))
+            report.append_kv("Bootloader filename hint","ISOLINUX (not executable identity)");
+        else if(name=="eltorito.img" || name.ends_with("/eltorito.img") ||
+                name.find("/grub/")!=std::string::npos ||
+                name.find("/grub2/")!=std::string::npos)
+            report.append_kv("Bootloader filename hint","GRUB family (not executable identity)");
+    } else report.append_kv("Boot image ISO file",
+        matches?"ambiguous ownership":"not independently listed");
+    unsigned esp_matches=0;
+    for(const auto& partition:partitions) {
+        if(partition.type!=0xef || partition.at!=at)continue;
+        ++esp_matches;
+        report.append("Boot image MBR ESP: start_byte="+std::to_string(partition.at)+
+                      " bytes="+std::to_string(partition.bytes)+
+                      " initial_load_within_partition="+
+                      (initial_bytes<=partition.bytes?"yes":"no"));
+    }
+    if(esp_matches==1 && platform==0xef && !media)
+        report.append_kv("EFI partition reference","matching MBR start (geometry only)");
+    if(platform!=0 || media || matches!=1 || file->size<64 ||
+       file->size>std::numeric_limits<std::uint32_t>::max())return;
+    std::array<std::uint8_t,64> header{};
+    if(!read_at(input,size,at,header))return;
+    const auto recorded_pvd=le32(header.data()+8);
+    const auto recorded_lba=le32(header.data()+12);
+    const auto recorded_size=le32(header.data()+16);
+    const auto recorded_sum=le32(header.data()+20);
+    const bool reserved_zero=std::all_of(header.begin()+24,header.begin()+64,
+                                        [](auto b){return b==0;});
+    // Do not interpret arbitrary machine code as a BIT merely because
+    // it has nonzero data in the header. Require plausible exact fields.
+    const bool candidate=reserved_zero && recorded_size==file->size &&
+        (recorded_pvd==pvd_lba || recorded_lba==lba);
+    if(candidate) {
+        report.append("Boot Info Table candidate: pvd_lba="+std::to_string(recorded_pvd)+
+            " image_lba="+std::to_string(recorded_lba)+
+            " file_bytes="+std::to_string(recorded_size)+
+            " checksum="+std::to_string(recorded_sum));
+        if(recorded_pvd!=pvd_lba || recorded_lba!=lba)
+            report.append_kv("Boot Info Table validation","address mismatch");
+        else if(file->size>64ull*1024*1024)
+            report.append_kv("Boot Info Table validation","checksum not scanned (diagnostic 64 MiB limit)");
+        else {
+            // Sum unsigned little-endian words starting at byte 64.
+            // A final partial word is zero-padded, without reading into
+            // the next filesystem extent. Buffer size is independent of file size.
+            std::vector<std::uint8_t> buffer(64u*1024u);
+            std::uint64_t left=file->size-64;
+            std::uint32_t checksum=0;
+            input.clear();input.seekg(static_cast<std::streamoff>(at+64));
+            bool ok=bool(input);
+            while(ok && left) {
+                const auto amount=static_cast<std::size_t>(std::min<std::uint64_t>(left,buffer.size()));
+                const auto padded=(amount+3u)/4u*4u;
+                std::fill(buffer.begin(),buffer.begin()+static_cast<std::ptrdiff_t>(padded),0);
+                input.read(reinterpret_cast<char*>(buffer.data()),static_cast<std::streamsize>(amount));
+                ok=bool(input);
+                if(!ok)break;
+                for(std::size_t i=0;i<padded;i+=4)checksum+=le32(buffer.data()+i);
+                left-=amount;
+            }
+            report.append_kv("Boot Info Table validation",
+                !ok?"unreadable":checksum==recorded_sum?"matching addresses, length and checksum":
+                                                       "checksum mismatch");
+        }
+    } else report.append_kv("Boot Info Table validation","not established");
+    // GRUB2's separate absolute boot-image address convention uses
+    // a 64-bit field in the second optical sector. A matching number
+    // is a layout hint, not proof of trusted executable identity.
+    std::array<std::uint8_t,8> grub_address{};
+    if(file->size>=2556 && read_at(input,size,at+2548,grub_address)) {
+        const auto field=std::uint64_t(le32(grub_address.data())) |
+                         (std::uint64_t(le32(grub_address.data()+4))<<32);
+        report.append_kv("GRUB2 boot address field",
+            field==std::uint64_t(lba)*4u+5u?"matches boot-image LBA convention (hint)":
+                                             "not established");
+    }
+}
+
+void probe_boot_entries(Report& report,std::ifstream& input,std::uint64_t size,
+        const Sector& catalog,const std::vector<Item>& files,
+        const std::vector<BootPartitionProbe>& partitions,std::uint32_t pvd_lba) {
+    report.append("EL TORITO BOOT ENTRIES (READ ONLY)");
+    const auto inspect_entry=[&](std::size_t pos,unsigned platform) {
+        if(catalog[pos]==0)return true; // inactive
+        if(catalog[pos]!=0x88 || catalog[pos+1]>4)return false;
+        probe_boot_image(report,input,size,files,partitions,
+            le32(catalog.data()+pos+8),platform,catalog[pos+1],
+            le16(catalog.data()+pos+6),pvd_lba);
+        return true;
+    };
+    if(!inspect_entry(32,catalog[1])) {
+        report.append_kv("El Torito entry traversal","unsupported initial entry");
+        return;
+    }
+    std::size_t pos=64;
+    while(pos<catalog.size() && catalog[pos]) {
+        const auto kind=catalog[pos],platform=catalog[pos+1];
+        if(kind!=0x90 && kind!=0x91) {
+            report.append_kv("El Torito entry traversal","unsupported section or extension");
+            return;
+        }
+        const auto count=le16(catalog.data()+pos+2);
+        pos+=32;
+        if(count>(catalog.size()-pos)/32u) {
+            report.append_kv("El Torito entry traversal","section exceeds catalog sector");
+            return;
+        }
+        for(unsigned i=0;i<count;++i,pos+=32) {
+            if(!inspect_entry(pos,platform)) {
+                report.append_kv("El Torito entry traversal","unsupported section entry");
+                return;
+            }
+        }
+        if(kind==0x91)break;
+    }
+    report.append_kv("El Torito entry traversal","complete within first catalog sector");
 }
 std::string pvd_volume_id(const Sector& data) {
     const std::string raw(reinterpret_cast<const char*>(data.data()+40),32);
@@ -145,7 +317,7 @@ OpticalProbeInfo probe_optical(Report& report,
     std::ifstream input(image,std::ios::binary);
     if(!input)throw std::runtime_error("cannot open image for read-only metadata probe");
     Sector block{};
-    bool nonzero=false;
+    bool nonzero=false,nonzero_after_mbr=false;
     std::uint64_t checked=0;
     for(std::uint64_t offset=0;offset<32768u && offset<size;
         offset+=sector_size) {
@@ -154,6 +326,9 @@ OpticalProbeInfo probe_optical(Report& report,
         if(std::any_of(block.begin(),block.end(),
                        [](std::uint8_t c){return c!=0;}))
             nonzero=true;
+        const auto start=offset==0?512u:0u;
+        if(std::any_of(block.begin()+start,block.end(),[](auto b){return b!=0;}))
+            nonzero_after_mbr=true;
     }
     report.append_kv("System area (first 32 KiB) nonzero",
                      checked==32768u?(nonzero?"yes":"no"):"unknown");
@@ -162,10 +337,18 @@ OpticalProbeInfo probe_optical(Report& report,
     unsigned offset16_mbr_candidates=0;
     bool gpt_signature=false;
     std::uint64_t offset16_mbr_end=0;
+    std::vector<BootPartitionProbe> partitions;
+    bool mbr_bootstrap_nonzero=false;
     if(nonzero && read_at(input,size,0,block)) {
         report.append("HYBRID SYSTEM AREA (read-only signature/geometry probe)");
         const bool mbr=block[510]==0x55 && block[511]==0xaa;
         report.append_kv("MBR signature",mbr?"present":"not detected");
+        mbr_bootstrap_nonzero=std::any_of(block.begin(),block.begin()+440,
+                                         [](auto b){return b!=0;});
+        report.append_kv("MBR bootstrap bytes 0..439",
+                         mbr_bootstrap_nonzero?"nonzero (identity not established)":"all zero");
+        report.append_kv("System area beyond MBR sector",
+                         checked!=32768u?"incomplete":nonzero_after_mbr?"nonzero":"all zero");
         gpt_signature=std::string_view(
             reinterpret_cast<const char*>(block.data()+512),8)=="EFI PART";
         report.append_kv("GPT header signature at byte 512",
@@ -183,6 +366,8 @@ OpticalProbeInfo probe_optical(Report& report,
                     ++offset16_mbr_candidates;
                     offset16_mbr_end=(start+count)*512u;
                 }
+                if(type && count && start<size/512u && count<=size/512u-start)
+                    partitions.push_back({type,start*512u,count*512u});
                 std::string type_hex="0x";
                 type_hex+=hex[type>>4];type_hex+=hex[type&15];
                 report.append("MBR entry "+std::to_string(i+1)+
@@ -192,12 +377,17 @@ OpticalProbeInfo probe_optical(Report& report,
                     " end_byte_exclusive="+std::to_string((start+count)*512u)+
                     " in_image="+((count && start<size/512u && count<=size/512u-start)?
                                   "yes":"no"));
+                const auto triplet=[&](std::size_t p) {
+                    return hex_byte(block[p])+":"+hex_byte(block[p+1])+":"+hex_byte(block[p+2]);
+                };
+                report.append("MBR entry "+std::to_string(i+1)+" CHS: status="+
+                    hex_byte(block[at])+" start="+triplet(at+1)+" end="+triplet(at+5));
             }
         }
     }
     report.append("VOLUME DESCRIPTORS (2048-byte sectors 16..63)");
     bool pvd=false,joliet=false,el_torito=false,nsr02=false,nsr03=false;
-    std::uint32_t boot_catalog=0,declared_sectors=0;
+    std::uint32_t boot_catalog=0,declared_sectors=0,pvd_lba=0;
     std::uint32_t first_joliet_sectors=0;
     std::uint64_t first_terminator=0;
     unsigned additional_descriptors=0;
@@ -216,6 +406,7 @@ OpticalProbeInfo probe_optical(Report& report,
         }
         if(type==1 && !pvd) {
             pvd=true;
+            pvd_lba=static_cast<std::uint32_t>(lba);
             report.append("LBA "+std::to_string(lba)+" Type=1 Primary Volume Descriptor");
             report.append_kv("PVD Volume ID",pvd_volume_id(block));
             declared_sectors=le32(block.data()+80);
@@ -315,9 +506,8 @@ OpticalProbeInfo probe_optical(Report& report,
         else
             report.append("Offset-16 profile: descriptor/partition signature candidate only; full ownership proof not run");
         if(offset16_descriptor_candidate)
-            report.append("- Additional hybrid descriptor set: bounded F5 resize is conditional on native "
-                          "MBR partition-offset ownership proof; growth only in zero padding of the last "
-                          "allocated sector; namespace edits refused.");
+            report.append("- Additional hybrid descriptor set: use the native four-view partition-offset editor; "
+                          "relocation and namespace edits are conditional on complete ownership and boot validation.");
         else
             report.append("- Additional hybrid descriptor set: native offset-16 edit route not established; preserve image.");
     }
@@ -384,10 +574,39 @@ OpticalProbeInfo probe_optical(Report& report,
     }
     report.append_kv("UDF anchor candidates",candidate_anchor?"detected":"not detected");
     if(el_torito && boot_catalog!=0 &&
-       read_at(input,size,std::uint64_t(boot_catalog)*sector_size,block))
+       read_at(input,size,std::uint64_t(boot_catalog)*sector_size,block)) {
+        const bool valid=boot_catalog_valid(block);
         report.append_kv("El Torito catalog validation",
-                         boot_catalog_valid(block)?"checksum and signature OK":
-                                                   "invalid or non-standard");
+                         valid?"checksum and signature OK":"invalid or non-standard");
+        if(valid) {
+            // The TC panel synthesizes boot.images entries. Those aliases
+            // are not directory records and must not create false claims
+            // of shared file ownership. Parse the actual ISO namespace.
+            IsoNamespaceView actual;
+            try {
+                actual=inspect_iso_namespace(image,false,false,false);
+            }catch(const std::exception&) {
+                report.append_kv("Boot file namespace","unavailable; file ownership not established");
+            }
+            probe_boot_entries(report,input,size,block,actual.items,partitions,pvd_lba);
+        }
+    }
+    if(offset16_descriptor_candidate && partitions.size()==2) {
+        for(const auto& partition:partitions) {
+            if(partition.type!=0xef || partition.at!=offset16_mbr_end)continue;
+            const auto esp_end=partition.at+partition.bytes;
+            const bool geometry=std::uint64_t(declared_sectors)*sector_size==esp_end &&
+                std::uint64_t(first_joliet_sectors)*sector_size==partition.at &&
+                partition.at%sector_size==0 && partition.bytes%sector_size==0;
+            report.append_kv("Adjacent appended EFI partition",
+                geometry?"Dell-style absolute PVD/Joliet ends (candidate only)":
+                         "present; different volume geometry");
+            report.append_kv("Appended EFI relocation system-area preflight",
+                mbr_bootstrap_nonzero || nonzero_after_mbr?
+                    "unknown system-area content requires additional proof":
+                    "zero bootstrap and reserved area (not write authorization)");
+        }
+    }
     report.append("ISO-WCX EDIT ROUTE (preflight hint, not a write authorization)");
     if(!pvd && (nsr02||nsr03||candidate_anchor))
         report.append("- UDF-only: limited Type-1 native writer may be available after strict validation");
@@ -544,8 +763,8 @@ std::string build_image_structure_report(const std::filesystem::path& image){
             report.append("- Equal-size F5 / shrink / last-sector zero-padding growth: conditional "
                           "for the MBR partition-offset 16 profile; all namespaces, size-field ownership, "
                           "SUSP, path tables and boot ranges must agree");
-            report.append("- F5 add/growth beyond the existing allocation, F7 and Delete: "
-                          "not supported for additional descriptor sets");
+            report.append("- F5 add/relocation, F7 and Delete: conditional four-view editor; "
+                          "geometry alone never establishes write authorization");
         } else if(optical.hybrid_system_area && !optical.udf_signature) {
             report.append("- Existing regular files: exact-size F5 payload "
                           "replacement may be available after independent "

@@ -364,7 +364,7 @@ IsoRecord record(const Bytes& b,std::size_t p,bool joliet) {
     return r;
 }
 std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=false,
-                            bool ignore_rock_ridge=false) {
+                            bool ignore_rock_ridge=false,bool include_boot_views=true) {
     Bytes primary,alternative,boot_record;
     for(std::uint64_t i=16;i<16+128;i++) {
         require(i<=src.size()/iso_sector && src.size()/iso_sector-i>=1,"ISO volume descriptors truncated");
@@ -564,7 +564,7 @@ std::vector<Item> parse_iso(Source& src,std::string& format,bool primary_only=fa
         if(absolute_lba)format+=" / session absolute-LBA";
         walk(walk,root,"",0);
     }
-    if(!boot_record.empty()) {
+    if(include_boot_views && !boot_record.empty()) {
         // The virtual folder is a view on boot catalog sectors and load
         // images; never overwrite an ordinary ISO folder of the same name.
         const bool collision=std::any_of(out.begin(),out.end(),[](const Item& item){
@@ -1202,7 +1202,8 @@ void append_chd_audio_items(std::vector<Item>& entries, const ChdStream& chd) {
 }
 
 IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
-                                        bool primary_only,bool ignore_rock_ridge) {
+                                        bool primary_only,bool ignore_rock_ridge,
+                                        bool include_boot_views) {
     auto extension=image.extension().wstring();
     std::transform(extension.begin(),extension.end(),extension.begin(),
                    [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
@@ -1210,7 +1211,7 @@ IsoNamespaceView inspect_iso_namespace(const std::filesystem::path& image,
         throw std::runtime_error("ISO namespace inspection requires raw .iso/.udf");
     Source source(image);
     IsoNamespaceView view;
-    view.items=parse_iso(source,view.format,primary_only,ignore_rock_ridge);
+    view.items=parse_iso(source,view.format,primary_only,ignore_rock_ridge,include_boot_views);
     return view;
 }
 
