@@ -6,6 +6,7 @@ No KVM, network, production firmware payload or shipping dependency.
 """
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import re
 import shutil
@@ -38,7 +39,7 @@ def make_boot_images(source: pathlib.Path, root: pathlib.Path, appended: bool) -
     cfg = root/"early.cfg"
     cfg.write_text(CFG, encoding="ascii")
     common = ["iso9660", "serial", "terminal", "search", "search_label",
-              "cat", "echo", "halt", "normal"]
+              "cat", "echo", "halt", "normal", "part_msdos"]
     # The i386-pc-eltorito image format includes GRUB's CD bootstrap;
     # xorriso patches the boot information table in the mastered image.
     execute("grub-mkimage", "-O", "i386-pc-eltorito", "-p", "/boot/grub",
@@ -64,13 +65,19 @@ def ovmf_pair() -> tuple[pathlib.Path, pathlib.Path]:
 
 
 def boot(image: pathlib.Path, firmware: str, stage: str,
-         expected: bytes, root: pathlib.Path) -> None:
+         expected: bytes, root: pathlib.Path, disk: bool = False) -> None:
     serial = root/f"{stage}-{firmware}.serial"
     errors = root/f"{stage}-{firmware}.stderr"
     args = ["qemu-system-x86_64", "-machine", "q35,accel=tcg",
             "-m", "512", "-display", "none", "-monitor", "none",
             "-serial", f"file:{serial}", "-nic", "none",
-            "-no-reboot", "-boot", "order=d,strict=on", "-cdrom", str(image)]
+            "-no-reboot"]
+    if disk:
+        # Snapshot mode keeps even firmware writes off the fixture.
+        args += ["-snapshot", "-boot", "order=c,strict=on",
+                 "-drive", f"if=ide,format=raw,file={image}"]
+    else:
+        args += ["-boot", "order=d,strict=on", "-cdrom", str(image)]
     if firmware == "UEFI":
         code, original_vars = ovmf_pair()
         variables = root/f"{stage}-OVMF_VARS.fd"
@@ -197,8 +204,76 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
     print("PASS: real SeaBIOS + OVMF optical boot before and after bounded F5")
 
 
+def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
+    """Real executable GRUB2 MBR, reproducing the remaining field refusal.
+
+    Do not substitute a synthetic nonzero byte for an actual bootstrap.
+    Record the distro template identity without redistributing GRUB code.
+    This is the baseline before any additional writer profile is enabled.
+    """
+    with tempfile.TemporaryDirectory(prefix="iso-wcx-grub-mbr-") as temp:
+        root = pathlib.Path(temp)
+        source = root/"source"
+        (source/"data").mkdir(parents=True)
+        marker = b"WCX_GRUB_DISK_BOOT\n"
+        (source/"data/rr-file.txt").write_bytes(marker)
+        make_boot_images(source, root, True)
+        template = pathlib.Path("/usr/lib/grub/i386-pc/boot_hybrid.img")
+        code = template.read_bytes()
+        assert len(code) == 512 and any(code[:432])
+        # The Dell report lists a copy of the bootstrap in the ISO tree.
+        shutil.copyfile(template, source/"BOOT/BOOT_HYBRID.IMG")
+        esp = root/"appended.esp"
+        (source/"BOOT/EFI.IMG").rename(esp)
+        image = root/"grub-hybrid.iso"
+        execute(xorriso, "-as", "mkisofs", "-R", "-J", "-iso-level", "3",
+                "-partition_offset", str(BASE), "-iso_mbr_part_type", "0xcd",
+                "-partition_cyl_align", "off", "-V", "WCX_BOOT_TEST",
+                "--grub2-mbr", template, "-append_partition", "2", "0xef", esp,
+                "-b", "BOOT/BIOS.IMG", "-c", "BOOT/CATALOG.BIN",
+                "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+                "--grub2-boot-info", "-eltorito-alt-boot",
+                "-e", "--interval:appended_partition_2:all::", "-no-emul-boot",
+                "-o", image, source)
+        raw = image.read_bytes()
+        original = dell_report_geometry(raw)
+        assert original[:440] == raw[:440], "Geometry normalization changed bootstrap"
+        image.write_bytes(original)
+        catalog = struct.unpack_from("<I", original, 17*B+71)[0]*B
+        assert original[catalog+1] == 0 and original[catalog+32] == 0x88
+        bios_lba = struct.unpack_from("<I", original, catalog+40)[0]
+        pointer = struct.unpack_from("<Q", original, 0x1b0)[0]
+        assert pointer == bios_lba*4+4
+        assert struct.unpack_from("<Q", original, bios_lba*B+2548)[0] == bios_lba*4+5
+        assert original[512:16*B] == bytes(16*B-512)
+        print("GRUB template SHA256:", hashlib.sha256(code).hexdigest(), flush=True)
+        print("GRUB mastered bootstrap 0..431 SHA256:",
+              hashlib.sha256(original[:432]).hexdigest(), flush=True)
+        print("GRUB master prefix matches template:", original[:432] == code[:432],
+              "MBR pointer:", pointer, "BIOS LBA:", bios_lba, flush=True)
+        report = execute(xorriso, "-indev", image, "-report_system_area", "plain",
+                         "-report_el_torito", "plain")
+        print(report.stdout, report.stderr, flush=True)
+        boot(image, "BIOS", "grub-mbr-original-optical", marker, root)
+        boot(image, "BIOS", "grub-mbr-original-disk", marker, root, disk=True)
+        boot(image, "UEFI", "grub-mbr-original-optical", marker, root)
+        boot(image, "UEFI", "grub-mbr-original-disk", marker, root, disk=True)
+        assert image.read_bytes() == original
+        incoming = root/"force-growth.bin"
+        incoming.write_bytes(b"G"*(len(original)+B+17))
+        failure = execute(editor, image, "add", "data/large.bin", incoming,
+                          expect_success=False)
+        assert "appended ESP expansion refuses executable or unknown" in (
+            failure.stdout + failure.stderr), (failure.stdout, failure.stderr)
+        assert image.read_bytes() == original, "Refusal modified the source"
+        no_workspace_leak(root)
+        print("PASS: reproduced GRUB2 MBR expansion refusal; original disk/optical boot "
+              "and rollback verified. This does NOT certify GRUB2 expansion.", flush=True)
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("usage: test_partition_offset_boot.py <editor> <xorriso>")
     main(sys.argv[1], sys.argv[2])
     main(sys.argv[1], sys.argv[2], appended=True)
+    grub_mbr_reproduction(sys.argv[1], sys.argv[2])

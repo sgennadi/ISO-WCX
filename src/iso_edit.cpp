@@ -2312,9 +2312,12 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
          "appended ESP must immediately follow the ISO partition");
     const auto esp_end=boundary+esp_bytes;
     const auto system=image.read(0,16u*block);
-    need(std::all_of(system.begin(),system.begin()+440,[](auto b){return b==0;}) &&
-         std::all_of(system.begin()+512,system.end(),[](auto b){return b==0;}),
-         "appended ESP expansion refuses executable or unknown ISO system area");
+    // Distinguish the two actual blockers in the field log; do not
+    // authorize executable MBR relocation from a filename or pointer hint.
+    need(std::all_of(system.begin()+512,system.end(),[](auto b){return b==0;}),
+         "appended ESP expansion refuses executable or unknown reserved ISO system area (bytes 512..32767)");
+    need(std::all_of(system.begin(),system.begin()+440,[](auto b){return b==0;}),
+         "appended ESP expansion refuses executable or unknown MBR bootstrap (bytes 0..439)");
     std::optional<std::size_t> iso,esp;
     for(std::size_t at=446;at<510;at+=16) {
         const auto type=system[at+4];

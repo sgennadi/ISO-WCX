@@ -36,3 +36,23 @@ without the synthetic `boot.images` panel views. Those views may describe
 the same boot load address as a real ISO file, but must not count as a
 second physical owner. Actual directory aliases remain ambiguous. Header
 reads use exact field lengths and never rely on bytes beyond the file.
+
+## Field refusal on 15 December 2026
+
+The v0.21.8 appended-ESP growth route refuses a nonzero MBR bootstrap
+or reserved system area, even when the four-view/adjacent ESP geometry
+is otherwise eligible. Split the diagnostic to identify the exact range.
+The earlier T560 report lists boot/x86_64/loader/boot_hybrid.img (512 bytes)
+and eltorito.img, suggesting a GRUB2 mastering profile, not proving its
+executable identity. The real vendor ISO has not been tested.
+
+The dedicated GRUB2 fixture is independently mastered with the installed
+GRUB boot_hybrid.img, xorriso --grub2-mbr and --grub2-boot-info, a FAT
+appended ESP and the Dell-style descriptor ends. It reports package and
+mastered bootstrap digests and validates both documented pointers. It
+requires SeaBIOS and OVMF optical and disk boots of the original and a
+byte-exact transactional refusal on physical growth. This is a baseline
+for a future narrow writer profile, not a fix to the executable-MBR
+expansion limitation. Do not authorize arbitrary boot code or infer a
+trusted executable solely from matching self-reported image contents.
+No GRUB code or extra runtime dependency is distributed.
