@@ -8,7 +8,7 @@ using DiscUtils.Ntfs;
 using DiscUtils.Partitions;
 using DiscUtils.Streams;
 
-internal static class Program
+internal static partial class Program
 {
     private const int MiB = 1024 * 1024;
     private const long Capacity = 64L * MiB;
@@ -197,7 +197,11 @@ internal static class Program
                     Hash(input) == Convert.ToHexString(SHA256.HashData(replacement)),
                     "NTFS replacement readback mismatch");
             fs.DeleteFile(file);
-            using var keep = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Create, FileAccess.Write);
+            using (var marker = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Create, FileAccess.Write))
+                marker.Write("old"u8);
+            using (var ads = fs.OpenFile(@"Reports\KEEP.TXT:Audit", FileMode.Create, FileAccess.Write))
+                ads.Write("iso-wcx-stream"u8);
+            using var keep = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Truncate, FileAccess.Write);
             keep.Write(replacement);
         }
         using (var disk = Open(image, FileAccess.Read))
@@ -205,7 +209,12 @@ internal static class Program
         using (var fs = new NtfsFileSystem(volume))
         {
             Require(!fs.FileExists(file), "NTFS deletion not persistent");
-            using var input = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Open, FileAccess.Read);
+            Require(fs.GetAlternateDataStreams(@"Reports\KEEP.TXT").Contains("Audit"),
+                "NTFS named stream disappeared");
+            using (var ads = fs.OpenFile(@"Reports\KEEP.TXT:Audit", FileMode.Open, FileAccess.Read))
+                Require(Hash(ads) == Convert.ToHexString(SHA256.HashData("iso-wcx-stream"u8)),
+                    "NTFS named stream changed after default stream replacement");
+            using var input = fs.OpenFile, FileMode.Open, FileAccess.Read);
             Require(Hash(input) == Convert.ToHexString(SHA256.HashData(replacement)), "NTFS surviving file mismatch");
         }
         Console.WriteLine($"PASS NTFS {(gpt ? "GPT" : "MBR")} {Path.GetFileName(image)} Unicode create/replace/delete/reopen");
@@ -240,6 +249,9 @@ internal static class Program
         }
         NtfsRoundTrip(Path.Combine(root, "ntfs-gpt.vhdx"), true);
         NtfsRoundTrip(Path.Combine(root, "ntfs-mbr.vhd"), false);
+        Vhdx4Kn(root, false);
+        Vhdx4Kn(root, true);
+        VhdxChain(root);
         Console.WriteLine($"PASS managed/AOT {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, peak working set {Process.GetCurrentProcess().PeakWorkingSet64 / MiB} MiB");
     }
 

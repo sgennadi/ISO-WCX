@@ -23,8 +23,8 @@ exclusively; its .NET executables are not distributed with WCX.
   A successful AOT executable does not establish that a Native AOT DLL
   can be safely unloaded from Total Commander or updated in place.
 
-Not yet tested: differencing chains, dirty journals, NTFS alternate data
-streams/ACLs, >4 GiB file payloads, 4K logical sectors, DLL unloading, Windows TC UI and production
+Outside this experiment: arbitrary parent resolution, dirty journals, NTFS ACLs,
+>4 GiB file payloads, DLL unloading, Windows TC UI and production
 performance. No additional format is thereby enabled in ISO-WCX.
 Native dynamic VHDX editing remains outside the currently validated
 native writer scope.
@@ -64,4 +64,20 @@ both writes, preserved neighbouring data, untouched holes, and the final
 logical sector. QEMU must decode the complete 5-GiB logical image with
 an exact length and matching SHA-256. This is a disk-capacity test, not
 yet a greater-than-4-GiB filesystem file or native dynamic VHDX write test.
-The large regression remains pending until its own CI succeeds.
+All six jobs including the large regression passed in
+https://github.com/sgennadi/ISO-WCX/actions/runs/49511791215
+
+## Next independent checks
+
+- Generate fixed and dynamic 128 MiB VHDX disks with 4096-byte logical sectors.
+  Reopen and edit across sector and block boundaries. Compare every logical
+  byte against an independently constructed reference with the native reader.
+- Create a generated base, child and grandchild with DiscUtils. Reopen
+  each layer and compare full logical hashes, then verify the physical hashes
+  of the ancestors. Require rejection of explicit incomplete and wrong-ID
+  chains. The native reader must refuse the child based on parent metadata.
+- Preserve a named NTFS data stream across default-stream truncation in both
+  GPT and MBR fixtures. Check it independently with ntfscat.
+
+These cases require their own CI results. No automatic parent discovery is
+added to WCX. Only the generated fixtures use the library chain resolver.

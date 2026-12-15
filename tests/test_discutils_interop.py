@@ -5,6 +5,7 @@ No mount, host disk, runtime dependency or change to production archive code.
 import hashlib
 import json
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
@@ -81,6 +82,8 @@ def verify_ntfs(qemu, fixtures, root):
         actual = run("ntfscat", volume, "/Reports/KEEP.TXT")
         if actual != expected:
             raise AssertionError(f"Independent NTFS payload mismatch: {scheme}")
+        if run("ntfscat", "-n", "Audit", volume, "/Reports/KEEP.TXT") != b"iso-wcx-stream":
+            raise AssertionError(f"NTFS named stream not preserved: {scheme}")
         names = {name.strip() for name in
                  run("ntfsls", "-p", "/Reports", volume).decode("utf-8").splitlines()}
         if "KEEP.TXT" not in names or any("Unicode-" in name for name in names):
@@ -138,6 +141,37 @@ def verify_large_vhdx(qemu, managed, native_reader, root):
     decoded.unlink()
     image.unlink()
     raw.unlink()
+
+
+def verify_advanced_vhdx(native_reader, fixtures, root):
+    mib = 1024 ** 2
+    raw = root / "4kn-reference.raw"
+    with raw.open("xb") as stream:
+        stream.truncate(128 * mib)
+        for offset, length, value in [(0, 8192, 0x27), (4096 - 7, 19, 0x41),
+                                      (32 * mib - 137, 8192, 0xa5),
+                                      (128 * mib - 4096, 4096, 0x69)]:
+            stream.seek(offset)
+            stream.write(bytes([value]) * length)
+    for mode in ("fixed", "dynamic"):
+        image = fixtures / f"4kn-{mode}.vhdx"
+        before = sha(image)
+        run(native_reader, "--compare-4kn", image, raw)
+        if sha(image) != before:
+            raise AssertionError(f"Native read modified {mode} image")
+        print(f"PASS native {mode} VHDX 4096-byte logical sectors, full byte comparison", flush=True)
+
+    # Present the child with the supported suffix to test metadata rejection,
+    # independently of the extension filter. Never resolve parents natively.
+    child = fixtures / "child.avhdx"
+    alias = root / "child.vhdx"
+    shutil.copyfile(child, alias)
+    original = sha(alias)
+    result = subprocess.run([str(native_reader), str(alias), "0", "512", "0"],
+                            capture_output=True, timeout=20)
+    if result.returncode != 1 or b"parent" not in result.stderr or sha(alias) != original:
+        raise AssertionError(f"Missing explicit native parent refusal: {result.stderr!r}")
+    print("PASS native differencing VHDX refused without mutation", flush=True)
 
 
 def timing(command, expected):
@@ -199,6 +233,7 @@ def main(qemu, probe, fat, editor, fixtures, native_reader):
                   f"DiscUtils={managed_ms:.1f} ms", flush=True)
 
         verify_ntfs(qemu, fixtures, root)
+        verify_advanced_vhdx(native_reader, fixtures, root)
         verify_large_vhdx(qemu, managed, native_reader, root)
 
 if __name__ == "__main__":
