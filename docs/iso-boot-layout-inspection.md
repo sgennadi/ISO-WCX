@@ -56,3 +56,31 @@ for a future narrow writer profile, not a fix to the executable-MBR
 expansion limitation. Do not authorize arbitrary boot code or infer a
 trusted executable solely from matching self-reported image contents.
 No GRUB code or extra runtime dependency is distributed.
+
+## Narrow GRUB2 executable-MBR growth candidate
+
+Baseline CI 49523849281 / job 152470131809 reproduced the field refusal
+and booted the original in SeaBIOS and OVMF as optical media and disk.
+Ubuntu grub-pc-bin 2.12-1ubuntu7.3 supplied the template; its immutable
+432-byte SHA-256 is fd0ea3596eddaf552456c8ee823e108c4bc16d1effbab9654626c3ed3cf62476.
+Only that code identity is currently admitted. The MBR absolute pointer,
+first BIOS catalog entry, unique protected contiguous BIOS image and
+single diskboot block-list run are separately checked; the whole run
+must remain before the ESP. The rest of the reserved system area must
+still be zero. Existing four-view, geometry, byte-overlay, transaction
+and rollback checks remain mandatory. The BIOS image, MBR code/pointers
+and all suffix bytes are preserved, not regenerated. A template match is
+not a general proof of arbitrary GRUB scripts or an authenticity check.
+
+The new positive CI performs two physical expansions and checks all
+four boot modes after each, plus negative cases for unknown bootstrap,
+wrong absolute addresses, extra/unbounded block lists and nonzero
+reserved area. The report exposes the normalized MBR prefix digest to
+identify other vendor templates without exporting executable bytes.
+Actual Dell media, Secure Boot, other GRUB versions, other block-list
+layouts and unrecognized reserved-area data remain unverified. New CI
+must pass before the profile is merged or published.
+
+Format documentation: https://manpages.debian.org/bookworm/xorriso/xorriso.1.en.html
+(grub2_mbr and grub2_boot_info). No GRUB implementation bytes are copied
+into ISO-WCX; the profile records only a digest and format constraints.

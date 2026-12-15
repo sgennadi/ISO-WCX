@@ -205,11 +205,10 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
 
 
 def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
-    """Real executable GRUB2 MBR, reproducing the remaining field refusal.
+    """Known executable GRUB2 MBR: independent original/edited boots.
 
-    Do not substitute a synthetic nonzero byte for an actual bootstrap.
-    Record the distro template identity without redistributing GRUB code.
-    This is the baseline before any additional writer profile is enabled.
+    The independently installed template must match the pinned profile.
+    Negative fixtures retain the exact bytes on every refusal.
     """
     with tempfile.TemporaryDirectory(prefix="iso-wcx-grub-mbr-") as temp:
         root = pathlib.Path(temp)
@@ -221,6 +220,7 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
         template = pathlib.Path("/usr/lib/grub/i386-pc/boot_hybrid.img")
         code = template.read_bytes()
         assert len(code) == 512 and any(code[:432])
+        assert hashlib.sha256(code[:432]).hexdigest() == "fd0ea3596eddaf552456c8ee823e108c4bc16d1effbab9654626c3ed3cf62476", "GRUB package changed; review profile evidence"
         # The Dell report lists a copy of the bootstrap in the ISO tree.
         shutil.copyfile(template, source/"BOOT/BOOT_HYBRID.IMG")
         esp = root/"appended.esp"
@@ -261,14 +261,61 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
         assert image.read_bytes() == original
         incoming = root/"force-growth.bin"
         incoming.write_bytes(b"G"*(len(original)+B+17))
-        failure = execute(editor, image, "add", "data/large.bin", incoming,
-                          expect_success=False)
-        assert "appended ESP expansion refuses executable or unknown" in (
-            failure.stdout + failure.stderr), (failure.stdout, failure.stderr)
-        assert image.read_bytes() == original, "Refusal modified the source"
-        no_workspace_leak(root)
-        print("PASS: reproduced GRUB2 MBR expansion refusal; original disk/optical boot "
-              "and rollback verified. This does NOT certify GRUB2 expansion.", flush=True)
+        # Unknown code and corrupted pointers must not become authorized
+        # merely because other partition geometry is valid.
+        diskboot = bios_lba*B+2048
+        bad = []
+        altered = bytearray(original); altered[100] ^= 1
+        bad.append(("unknown-bootstrap", altered))
+        altered = bytearray(original); struct.pack_into("<Q", altered, 432, pointer+1)
+        bad.append(("wrong-mbr-pointer", altered))
+        altered = bytearray(original); struct.pack_into("<Q", altered, diskboot+500, pointer+2)
+        bad.append(("wrong-core-pointer", altered))
+        altered = bytearray(original); struct.pack_into("<H", altered, diskboot+508, 65535)
+        bad.append(("unbounded-core", altered))
+        altered = bytearray(original); altered[diskboot+496] = 1
+        bad.append(("extra-blocklist", altered))
+        altered = bytearray(original); altered[2048] = 1
+        bad.append(("unknown-system-area", altered))
+        for label, altered in bad:
+            image.write_bytes(altered)
+            failure = execute(editor, image, "add", "data/large.bin", incoming,
+                              expect_success=False)
+            assert image.read_bytes() == altered, label
+            no_workspace_leak(root)
+            print("PASS GRUB2 refusal", label, failure.stderr[-500:], flush=True)
+        image.write_bytes(original)
+        esp_slot = next(446+16*i for i in range(4) if original[446+16*i+4]==0xef)
+        boundary = struct.unpack_from("<I", original, esp_slot+8)[0]*512
+        partition = root/"partition.iso"
+        boot_size = (source/"BOOT/BIOS.IMG").stat().st_size
+        boot_bytes = (boot_size+B-1)//B*B
+        current = original
+        for step in (1, 2):
+            payload = bytes([65+step])*(len(current)+B+17)
+            incoming.write_bytes(payload)
+            execute(editor, image, "add", "data/large.bin", incoming)
+            grown = image.read_bytes()
+            shift = len(grown)-len(current)
+            assert shift>0 and shift%B==0
+            assert grown[:446] == current[:446]
+            assert grown[512:16*B] == current[512:16*B]
+            assert grown[bios_lba*B:bios_lba*B+boot_bytes] == current[bios_lba*B:bios_lba*B+boot_bytes]
+            assert grown[boundary+shift:] == current[boundary:]
+            assert struct.unpack_from("<I", grown, esp_slot+8)[0]*512 == boundary+shift
+            partition_image(grown,partition)
+            for view in (image,partition):
+                assert extract(xorriso,view,"data/large.bin",root)==payload
+                assert extract(xorriso,view,"data/rr-file.txt",root)==marker
+            for firmware in ("BIOS","UEFI"):
+                for disk in (False,True):
+                    boot(image,firmware,f"grub-growth-{step}-{'disk' if disk else 'cd'}",
+                         marker,root,disk=disk)
+            no_workspace_leak(root)
+            current=grown
+            boundary+=shift
+        print("PASS: known GRUB2 MBR, two physical ESP relocations, full BIOS/suffix "
+              "preservation, independent readback and optical/disk boots", flush=True)
 
 
 if __name__ == "__main__":
