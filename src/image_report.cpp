@@ -3,6 +3,7 @@
 // Optical metadata is probed only in byte-aligned 2048-sector ISO/UDF files;
 // other image formats are described without guessing their raw layout.
 #include "iso_wcx/image_report.hpp"
+#include "iso_wcx/boot_profile_sha256.hpp"
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/udf_edit_inspection.hpp"
 #ifdef _WIN32
@@ -347,6 +348,17 @@ OpticalProbeInfo probe_optical(Report& report,
                                          [](auto b){return b!=0;});
         report.append_kv("MBR bootstrap bytes 0..439",
                          mbr_bootstrap_nonzero?"nonzero (identity not established)":"all zero");
+        if(mbr_bootstrap_nonzero) {
+            const auto digest=boot_profile::sha256(
+                std::span<const std::uint8_t>(block.data(),boot_profile::grub2_mbr_code_bytes));
+            report.append_kv("MBR bootstrap prefix 0..431 SHA256",boot_profile::hex(digest));
+            report.append_kv("GRUB2 MBR code profile",
+                digest==boot_profile::grub2_ubuntu_212?
+                    "recognized template (not write authorization)":"unrecognized");
+            report.append_kv("MBR GRUB2 candidate sector pointer",
+                std::to_string(std::uint64_t(le32(block.data()+432)) |
+                    (std::uint64_t(le32(block.data()+436))<<32)));
+        }
         report.append_kv("System area beyond MBR sector",
                          checked!=32768u?"incomplete":nonzero_after_mbr?"nonzero":"all zero");
         gpt_signature=std::string_view(

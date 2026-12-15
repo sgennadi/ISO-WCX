@@ -1,4 +1,5 @@
 #include "iso_wcx/archive_edit.hpp"
+#include "iso_wcx/boot_profile_sha256.hpp"
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/edit_transaction.hpp"
 #include "iso_wcx/image_stage_clone.hpp"
@@ -2312,9 +2313,14 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
          "appended ESP must immediately follow the ISO partition");
     const auto esp_end=boundary+esp_bytes;
     const auto system=image.read(0,16u*block);
-    need(std::all_of(system.begin(),system.begin()+440,[](auto b){return b==0;}) &&
-         std::all_of(system.begin()+512,system.end(),[](auto b){return b==0;}),
-         "appended ESP expansion refuses executable or unknown ISO system area");
+    need(std::all_of(system.begin()+512,system.end(),[](auto b){return b==0;}),
+         "appended ESP expansion refuses executable or unknown reserved ISO system area (bytes 512..32767)");
+    const bool has_bootstrap=std::any_of(system.begin(),system.begin()+440,
+                                         [](auto b){return b!=0;});
+    // Only the independently tested exact GRUB2 MBR code is eligible.
+    // Its separately validated absolute sector pointer is NOT hashed.
+    need(!has_bootstrap || boot_profile::known_grub2_mbr(system),
+         "appended ESP expansion refuses executable or unknown MBR bootstrap (bytes 0..439)");
     std::optional<std::size_t> iso,esp;
     for(std::size_t at=446;at<510;at+=16) {
         const auto type=system[at+4];
@@ -2440,6 +2446,44 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
     const auto catalog=std::uint64_t(le(boot_vd,71))*block;
     prefix_extent(catalog,block);
     const auto bytes=image.read(catalog,block);
+    if(has_bootstrap) {
+        // xorriso's modern GRUB2 profile: the MBR points to the diskboot
+        // sector in the first BIOS El Torito file. Its single block-list
+        // run must stay inside the independently owned BIOS file. No
+        // bootstrap, core, block-list or original BIOS LBA is rewritten.
+        need(system[*iso]==0x80 && bytes[1]==0 && bytes[32]==0x88 &&
+             !bytes[33] && le(bytes,38,2)==4 && image.boot_entries.size()==2,
+             "GRUB2 appended ESP requires the validated BIOS/EFI catalog profile");
+        const auto bios_lba=le(bytes,40);
+        const auto bios_at=std::uint64_t(bios_lba)*block;
+        need(bios_lba && bios_at<boundary &&
+             le64(system,432)==std::uint64_t(bios_lba)*4u+4u,
+             "GRUB2 MBR boot address does not match the unchanged BIOS image");
+        const Node* bios=nullptr;
+        for(const auto* node:nodes)
+            if(!node->directory && node->lba==bios_lba && node->size) {
+                need(!bios && node->sections.size()==1 &&
+                     node->sections.front().lba==bios_lba &&
+                     node->sections.front().length==node->size,
+                     "GRUB2 BIOS image lacks unique contiguous ISO ownership");
+                bios=node;
+            }
+        need(bios && bios->size>=2560u && bios->size<=boundary-bios_at,
+             "GRUB2 BIOS image is missing or outside the unchanged prefix");
+        const auto rounded=(bios->size+511u)/512u*512u;
+        need(rounded<=boundary-bios_at &&
+             std::find(image.boot_regions.begin(),image.boot_regions.end(),
+                       std::make_pair(bios_at,bios->size))!=image.boot_regions.end(),
+             "GRUB2 BIOS image is not fully protected");
+        const auto diskboot=image.read(bios_at+2048u,512u);
+        const auto count=le(diskboot,508,2);
+        need(le64(diskboot,500)==std::uint64_t(bios_lba)*4u+5u &&
+             count && std::uint64_t(count)*512u<=rounded-2560u &&
+             le(diskboot,510,2)==0x0820u &&
+             std::all_of(diskboot.begin()+488,diskboot.begin()+500,
+                         [](auto b){return b==0;}),
+             "GRUB2 diskboot block list is not a bounded single contiguous BIOS run");
+    }
     unsigned moved=0;
     const auto entry=[&](std::size_t at,unsigned platform) {
         if(bytes[at]!=0x88)return;
