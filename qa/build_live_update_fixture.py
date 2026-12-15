@@ -3,7 +3,7 @@
 Only the first build replaces HTTP retrieval in a temporary CI checkout.
 All package validation, WCX UI, worker launch, ACL checks and replacement
 code are the actual production sources. The second build restores the
-ordinary HTTPS implementation and changes only the version to 0.21.9.
+ordinary HTTPS implementation and changes only the version to 0.21.10.
 The inactive architecture's members remain the pinned v0.21.5 fixture;
 each Windows matrix lane builds and tests its own active architecture.
 """
@@ -37,7 +37,7 @@ std::vector<std::uint8_t> http_get(const std::wstring& url,std::size_t maximum) 
     else if(url==github_preview_api)relative=L"preview.json";
     else {
         const std::wstring base=L"https://github.com/sgennadi/ISO-WCX/releases/download/";
-        for(const auto tag:{L"v0.21.8",L"v0.21.9"}) {
+        for(const auto tag:{L"v0.21.9",L"v0.21.10"}) {
             for(const auto& name:{std::wstring(L"SHA256SUMS.txt"),
                                   L"ISO-WCX-"+std::wstring(tag)+L".zip"}) {
                 if(url==base+tag+L"/"+name)relative=std::filesystem::path(tag)/name;
@@ -80,8 +80,8 @@ def next_build(cache):
     (ROOT / "src/wcx_updater.cpp").write_bytes((cache / "wcx_updater.original").read_bytes())
     cm = (cache / "CMakeLists.original").read_bytes()
     (ROOT / "CMakeLists.txt").write_bytes(replace_once(
-        cm, b"project(ISO_WCX VERSION 0.21.8 LANGUAGES C CXX)",
-        b"project(ISO_WCX VERSION 0.21.9 LANGUAGES C CXX)"))
+        cm, b"project(ISO_WCX VERSION 0.21.9 LANGUAGES C CXX)",
+        b"project(ISO_WCX VERSION 0.21.10 LANGUAGES C CXX)"))
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -95,18 +95,18 @@ def packages(cache, template, target, binary_name):
     for n, pin in FAST_PINS.items():
         assert hashlib.sha256(common[n]).hexdigest() == pin
     target.mkdir()
-    (target / "latest.json").write_text(json.dumps({"tag_name": "v0.21.9"}), encoding="ascii")
+    (target / "latest.json").write_text(json.dumps({"tag_name": "v0.21.10"}), encoding="ascii")
     (target / "preview.json").write_text('{"workflow_runs":[]}', encoding="ascii")
-    for version, source in (("0.21.8", "old.wcx"), ("0.21.9", "new.wcx")):
+    for version, source in (("0.21.9", "old.wcx"), ("0.21.10", "new.wcx")):
         files = dict(common)
         active = (cache / source).read_bytes()
-        assert (MARKER in active) == (version == "0.21.8"), "wrong QA transport marker"
-        assert ("ISO_WCX_QA_RELEASES".encode("utf-16le") in active) == (version == "0.21.8")
+        assert (MARKER in active) == (version == "0.21.9"), "wrong QA transport marker"
+        assert ("ISO_WCX_QA_RELEASES".encode("utf-16le") in active) == (version == "0.21.9")
         check_pe(active, binary_name)
         assert b"IsoWcxOfflineUpdateWorkerW\0" in active
         files[binary_name] = active
         files["pluginst.inf"] = (ROOT / "pluginst.inf").read_bytes().replace(
-            b"0.21.8", version.encode("ascii"))
+            b"0.21.9", version.encode("ascii"))
         check_inf(files["pluginst.inf"], version, 0, 0)
         for name in ("README.md", "CHANGELOG.md", "RELEASE_NOTES.md", "PREVIEW.md"):
             if name in files:

@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.21.8 — candidate — Physical ISO expansion before an appended EFI partition
+## v0.21.9 — candidate — GRUB2 hybrid ISO growth and WIM progress shutdown
+
+- Allow physical expansion before an adjacent EFI partition for one verified GRUB2 MBR profile. Check the boot pointers, catalog ownership, diskboot block list and reserved bytes before relocation.
+- Report the first 432 MBR bytes as a SHA-256 digest and distinguish unsupported boot code from nonzero reserved data. Inspect hybrid boot layout without changing the image.
+- Service synchronous Windows messages while joining the WIM progress thread to avoid a shutdown stall. Keep the existing timeout tests.
+- Test two consecutive expansions with optical and disk BIOS/UEFI boots on generated media. Actual Dell media and Secure Boot remain unverified.
+
+## v0.21.8 — released — Physical ISO expansion before an appended EFI partition
 
 - Expand the validated four-view partition-offset MBR ISO before an adjacent hidden EFI partition, preserving the complete relocated ESP and trailer.
 - Update exact asymmetric volume sizes, recognized MBR geometry and the bounded El Torito EFI reference in a private transaction.

@@ -1,20 +1,16 @@
-# ISO-WCX v0.21.8 — Partition-offset ISO growth with appended ESP
-
-Stable candidate. Publication requires all exact-source Stable gates, including genuine Total Commander acceptance, to succeed.
+# ISO-WCX v0.21.9 — GRUB2 hybrid ISO growth and WIM progress fixes
 
 ## Changes
 
-- Extend the native four-view partition-offset ISO writer to grow before an immediately adjacent, independently bounded hidden MBR EFI partition.
-- Preserve the complete relocated EFI image and trailing padding; update only the validated MBR CHS/LBA fields, asymmetric Primary/Joliet volume ends and one hidden no-emulation EFI El Torito load address.
-- Remove the artificial 256 MiB growth/zero-tail scan and fixed retry-count limits for supported partition-offset layouts. Enforce actual MBR addressability, ISO extent limits, bounded-memory validation and cancellation.
-- Reparse all four namespace mappings and verify every unchanged source byte, including the relocated suffix, before the ordinary F5 transaction and final atomic replacement.
-- Exercise independent xorriso large-file readback beyond the old quota, repeated physical expansion, cancellation and SeaBIOS/OVMF optical boot of reproduced Dell-style geometry.
-- Retain the existing ISO/UDF/WIM capabilities, pinned optional wimlib 1.14.5, a single combined x86/x64 ZIP, and native verified Update with graceful TC restart and unchanged associations on supported installations.
+- F5 can expand a four-view partition-offset ISO before its adjacent EFI partition with one verified GRUB2 MBR template. The writer validates the catalog, absolute addresses, BIOS image ownership, block list and reserved area. It preserves boot code and checks the relocated EFI partition and trailer byte for byte before replacement.
+- Export Image Structure reports the SHA-256 of the first 432 bytes of the MBR and more boot-layout details. Refusals distinguish an unknown bootstrap from unexpected reserved data.
+- WIM progress shutdown services synchronous Windows messages while waiting for the worker thread. This addresses a possible hang during cleanup.
+- The installer remains one combined x86/x64 ZIP with native Update and optional pinned wimlib. DiscUtils is a separate experiment.
 
-## Limits
+## Compatibility
 
-This is not universal hybrid remastering. Unknown/executable MBR bootstrap, unknown system-area contents, GPT/UDF partition-offset expansion, unmatched CHS, additional partitions and visible files in the relocated suffix remain protected. The partition-offset profile currently uses single-extent regular files; other filesystem profiles have their separate size and validation rules. Recursive directory operations and arbitrary boot-code relocation remain incomplete. Actual Dell vendor media, USB/HDD boot and Secure Boot are not certified. ESD/SWM remain read-only.
+Generated GRUB2 media passed optical and disk boots with SeaBIOS and OVMF after each of two expansions. The tested MBR prefix SHA-256 is fd0ea3596eddaf552456c8ee823e108c4bc16d1effbab9654626c3ed3cf62476. This identifies the code template only. Actual Dell T560 media, other GRUB templates and Secure Boot remain unverified. Test on a copy, reopen it and verify extracted files before deployment. Unknown layouts remain protected. ESD/SWM remain read-only.
 
 ## Installation and publication
 
-After publication obtain ISO-WCX-v0.21.8.zip from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify SHA256SUMS.txt and publisher signature where applicable. SHA-256 alone verifies integrity, not publisher identity. Earlier releases remain immutable. Signed publication or separate explicit v0.21.8-specific unsigned authorization is required by the protected workflow. Prior release authorization is not carried forward.
+After publication obtain ISO-WCX-v0.21.9.zip from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify SHA256SUMS.txt and publisher signature where applicable. SHA-256 alone verifies integrity, not publisher identity. Earlier releases remain immutable. This candidate does not authorize publication.
