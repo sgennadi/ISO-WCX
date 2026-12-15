@@ -358,6 +358,40 @@ int main() {
             reject(empty);
             put(stage,baseline);
             verify(empty);
+            // Relocation verifier: the original suffix must match at its
+            // shifted address, and every byte inserted without an overlay
+            // must be zero. Test both boundaries and a shifted suffix.
+            const std::size_t insertion=baseline.size()/2;
+            const std::size_t shift=4096;
+            auto inserted=baseline.substr(0,insertion)+std::string(shift,'\0')+
+                          baseline.substr(insertion);
+            put(stage,inserted);
+            iso_wcx::verify_optical_overlay(src,stage,baseline.size(),{}, {},
+                                            inserted.size(),insertion);
+            const auto reject_insertion=[&](std::size_t at) {
+                auto damaged=inserted;
+                damaged[at]^=1;
+                put(stage,damaged);
+                bool refused=false;
+                try {
+                    iso_wcx::verify_optical_overlay(src,stage,baseline.size(),{}, {},
+                                                    inserted.size(),insertion);
+                }catch(const iso_wcx::EditUnsupported&){refused=true;}
+                require(refused,"shifted overlay accepted corrupted bytes");
+            };
+            reject_insertion(insertion-1);
+            reject_insertion(insertion);
+            reject_insertion(insertion+shift-1);
+            reject_insertion(insertion+shift);
+            reject_insertion(inserted.size()-1);
+            put(stage,inserted);
+            bool insertion_cancelled=false;
+            try {
+                iso_wcx::verify_optical_overlay(src,stage,baseline.size(),{},
+                    []{return false;},inserted.size(),insertion);
+            }catch(const iso_wcx::EditCancelled&){insertion_cancelled=true;}
+            require(insertion_cancelled,"shifted overlay ignored cancellation");
+            put(stage,baseline);
             std::cout<<"PASS full optical overlay readback, corruption, bounds, growth and cancel\n";
         }
 

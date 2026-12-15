@@ -154,8 +154,8 @@ def main():
     assert exe.is_relative_to(root)
     assert releases.is_relative_to(Path(os.environ["RUNNER_TEMP"]).resolve())
     evidence.mkdir(parents=True, exist_ok=True)
-    old = releases / "v0.21.7/ISO-WCX-v0.21.7.zip"
-    new = releases / "v0.21.8/ISO-WCX-v0.21.8.zip"
+    old = releases / "v0.21.8/ISO-WCX-v0.21.8.zip"
+    new = releases / "v0.21.9/ISO-WCX-v0.21.9.zip"
     for path in (old, new):
         expected = (path.parent / "SHA256SUMS.txt").read_text().split()[0]
         assert h.digest(path) == expected
@@ -176,7 +176,7 @@ def main():
     image.write_bytes(h.fixture(joliet=True) + bytes(9*h.B))
     before_image = h.digest(image)
     os.environ["ISO_WCX_QA_RELEASES"] = str(releases)
-    os.environ["TC_QA_VERSION"] = "0.21.7"
+    os.environ["TC_QA_VERSION"] = "0.21.8"
     host = FilesystemHost(exe, root / "host", plugin, source, target)
     ini = host.root / "wincmd.ini"
     stages = lambda: list(plugin.parent.glob(".iso-wcx-worker-*"))
@@ -184,11 +184,11 @@ def main():
     try:
         host.startup()
         original_pid = host.proc.pid
-        pack, settings = open_settings(host, "0.21.7")
+        pack, settings = open_settings(host, "0.21.8")
         old_associations = associations(ini)
         click_id(settings, 4102)
-        h.wait_for("Stable v0.21.8 available", lambda: find_update_button(settings) and
-            "Latest Stable: v0.21.8" in h.all_text(settings), 45)
+        h.wait_for("Stable v0.21.9 available", lambda: find_update_button(settings) and
+            "Latest Stable: v0.21.9" in h.all_text(settings), 45)
 
         warning = verify_dialog(host, settings)
         click_named(warning, {"Cancel", "No"})
@@ -219,7 +219,7 @@ def main():
                                lambda: restart_window(original_pid, exe, stages), 180)
         host.proc = restarted
         host.main = None
-        host.env["TC_QA_VERSION"] = "0.21.8"
+        host.env["TC_QA_VERSION"] = "0.21.9"
         host.startup()
         assert restarted.pid != original_pid
         h.wait_for("durable commit report", lambda: any(
@@ -233,13 +233,13 @@ def main():
         # TC may restore a different saved panel by its own setting.
         # Navigate in the already restarted instance; do not restart it.
         subprocess.run([str(exe), "/O0", "/P=L", f"/L={source}"], check=True, timeout=15)
-        pack, settings = open_settings(host, "0.21.8")
+        pack, settings = open_settings(host, "0.21.9")
         click_id(settings, 2)
         h.wait_for("updated pack dialog enabled", pack.is_enabled, 20)
         click_named(pack, {"Cancel"})
         h.wait_for("updated TC ready", host.main.is_enabled, 20)
         assert associations(ini) == old_associations
-        print("PASS: actual Settings displays v0.21.8 after automatic restart, no Associate", flush=True)
+        print("PASS: actual Settings displays v0.21.9 after automatic restart, no Associate", flush=True)
     except Exception:
         for i, w in enumerate(h.DESK.windows(visible_only=True)):
             try:

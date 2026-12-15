@@ -151,12 +151,13 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
                                   std::uint64_t size,
                                   std::span<const OpticalOverlay> overlays,
                                   const EditProgress& progress = {},
-                                  std::uint64_t final_size=0) {
-    // Default remains strict fixed-size verification. Explicit growth
-    // additionally proves every appended gap is zero, not just the
-    // old prefix and newly allocated payloads.
+                                  std::uint64_t final_size=0,
+                                  std::uint64_t insertion_at=std::numeric_limits<std::uint64_t>::max()) {
+    // Default growth appends zero space. Explicit insertion maps every
+    // original suffix byte to its shifted physical position.
     if(!final_size)final_size=size;
-    if(final_size<size || std::filesystem::file_size(original)!=size ||
+    if(insertion_at==std::numeric_limits<std::uint64_t>::max())insertion_at=size;
+    if(insertion_at>size || final_size<size || std::filesystem::file_size(original)!=size ||
        std::filesystem::file_size(staged)!=final_size ||
        final_size>static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw EditUnsupported("staged optical size differs from original");
@@ -203,25 +204,30 @@ inline void verify_optical_overlay(const std::filesystem::path& original,
             }
         };
         const auto compare_gap=[&](std::uint64_t at,std::uint64_t length) {
-            if(!length)return;
-            if(at<size) {
-                const auto original_length=std::min(length,size-at);
-                source.seekg(static_cast<std::streamoff>(at));
-                if(!source)throw EditUnsupported("cannot seek protected optical extent");
-                compare_stream(source,original_length,
-                    "staged writer changed protected ISO/El Torito data");
-                length-=original_length;
-            }
+            const auto shift=final_size-size;
+            const auto insert_end=insertion_at+shift;
             while(length) {
-                tick();
-                const auto amount=static_cast<std::streamsize>(
-                    std::min<std::uint64_t>(length,capacity));
-                copy.read(actual.data(),amount);
-                if(!copy || copy.gcount()!=amount ||
-                   !std::all_of(actual.begin(),actual.begin()+amount,
-                       [](char b){return b==0;}))
-                    throw EditUnsupported("staged optical appended gap is not zero");
-                length-=static_cast<std::uint64_t>(amount);
+                if(at<insertion_at || at>=insert_end) {
+                    const auto old_at=at<insertion_at?at:at-shift;
+                    const auto boundary=at<insertion_at?insertion_at:final_size;
+                    const auto count=std::min(length,boundary-at);
+                    source.seekg(static_cast<std::streamoff>(old_at));
+                    if(!source)throw EditUnsupported("cannot seek protected optical extent");
+                    compare_stream(source,count,
+                        "staged writer changed protected ISO/El Torito data");
+                    at+=count;length-=count;
+                } else {
+                    tick();
+                    const auto amount=static_cast<std::streamsize>(
+                        std::min<std::uint64_t>({length,insert_end-at,capacity}));
+                    copy.read(actual.data(),amount);
+                    if(!copy || copy.gcount()!=amount ||
+                       !std::all_of(actual.begin(),actual.begin()+amount,
+                           [](char b){return b==0;}))
+                        throw EditUnsupported("staged optical inserted gap is not zero");
+                    at+=static_cast<std::uint64_t>(amount);
+                    length-=static_cast<std::uint64_t>(amount);
+                }
             }
         };
         std::uint64_t cursor=0;

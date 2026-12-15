@@ -179,6 +179,21 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
                 boot(image, firmware, stage, replacement, root)
             no_workspace_leak(root)
             current = replacement
+        if appended:
+            before=image.read_bytes()
+            boundary=esp_entry[1]*512
+            incoming.write_bytes(b"G"*(boundary+B+17))
+            execute(editor,image,"add","data/growth.bin",incoming)
+            grown=image.read_bytes()
+            shift=len(grown)-len(before)
+            assert shift>0 and grown[boundary+shift:]==before[boundary:]
+            partition_image(grown,partition)
+            for view in (image,partition):
+                assert extract(xorriso,view,"data/growth.bin",root)==incoming.read_bytes()
+                assert extract(xorriso,view,logical,root)==current
+            for firmware in ("BIOS","UEFI"):
+                boot(image,firmware,"appended-esp-relocated",current,root)
+            no_workspace_leak(root)
     print("PASS: real SeaBIOS + OVMF optical boot before and after bounded F5")
 
 

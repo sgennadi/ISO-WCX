@@ -1,6 +1,14 @@
 # Changelog
 
-## v0.21.7 — candidate — Partition-offset ISO editing and bounded expansion
+## v0.21.8 — candidate — Physical ISO expansion before an appended EFI partition
+
+- Expand the validated four-view partition-offset MBR ISO before an adjacent hidden EFI partition, preserving the complete relocated ESP and trailer.
+- Update exact asymmetric volume sizes, recognized MBR geometry and the bounded El Torito EFI reference in a private transaction.
+- Remove artificial 256 MiB allocation/growth and fixed retry-count limits for supported partition-offset layouts; retain format and ownership checks, bounded memory and cancellation.
+- Independently verify large F5, repeated growth, source rollback and optical BIOS/UEFI boot of reconstructed Dell-style geometry.
+- Retain the single native x86/x64 installable ZIP and verified automatic Update. Original Dell vendor media and USB/HDD/Secure Boot are not certified.
+
+## v0.21.7 — released — Partition-offset ISO editing and bounded expansion
 
 - Add, replace, relocate and unlink regular files across all four validated absolute/relative ISO9660/Rock Ridge and Joliet trees.
 - Create and remove individual empty directories, update path tables and relocate full path tables or directories into verified zero suffixes.
