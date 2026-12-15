@@ -3,6 +3,7 @@
 No mount, host disk, runtime dependency or change to production archive code.
 """
 import hashlib
+import json
 import pathlib
 import statistics
 import subprocess
@@ -22,6 +23,73 @@ def run(*args):
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+def decode(qemu, fmt, image, decoded):
+    if fmt != "vpc":
+        run(qemu, "convert", "-f", fmt, "-O", "raw", image, decoded)
+        return
+    # DiscUtils writes creator "dutl", which QEMU 8.2 treats as legacy
+    # CHS geometry by default. The reference uses the footer current_size.
+    with image.open("rb") as stream:
+        stream.seek(-512, 2)
+        footer = stream.read(512)
+    if len(footer) != 512 or footer[:8] != b"conectix":
+        raise AssertionError("Missing VHD footer")
+    current = int.from_bytes(footer[48:56], "big")
+    chs = int.from_bytes(footer[56:58], "big") * footer[58] * footer[59] * 512
+    auto = json.loads(run(qemu, "info", "-f", fmt, "--output=json", image))
+    if current <= 0 or current % 512 or auto["virtual-size"] not in (current, chs):
+        raise AssertionError(f"Unexpected VHD capacity: {auto}")
+    print(f"VHD geometry {image.name}: creator={footer[28:32]!r}, "
+          f"default={auto['virtual-size']}, CHS={chs}, current_size={current}",
+          flush=True)
+    escaped = str(image).replace(",", ",,")
+    opts = f"driver=vpc,file.driver=file,file.filename={escaped},force_size_calc=current_size"
+    run(qemu, "convert", "--image-opts", "-O", "raw", opts, decoded)
+    if decoded.stat().st_size != current:
+        raise AssertionError("QEMU did not honor VHD current_size")
+
+
+def verify_ntfs(qemu, fixtures, root):
+    expected = "Independent NTFS edit: שלום данные".encode("utf-8")
+    for extension, scheme, fmt in (("vhdx", "gpt", "vhdx"), ("vhd", "mbr", "vpc")):
+        image = fixtures / f"ntfs-{scheme}.{extension}"
+        decoded = root / f"ntfs-{scheme}-decoded.raw"
+        decode(qemu, fmt, image, decoded)
+        table = json.loads(run("sfdisk", "--json", decoded))["partitiontable"]
+        if table["label"] != ("dos" if scheme == "mbr" else "gpt"):
+            raise AssertionError(f"Wrong independent partition scheme: {table}")
+        parts = table["partitions"]
+        if len(parts) != 1 or table["unit"] != "sectors":
+            raise AssertionError(f"Unexpected independent partition table: {table}")
+        sector = table["sectorsize"]
+        start, size = parts[0]["start"] * sector, parts[0]["size"] * sector
+        if not (0 < start < decoded.stat().st_size and
+                0 < size <= decoded.stat().st_size - start):
+            raise AssertionError("Partition outside decoded disk")
+        volume = root / f"ntfs-{scheme}-partition.img"
+        with decoded.open("rb") as source, volume.open("xb") as target:
+            source.seek(start)
+            remaining = size
+            while remaining:
+                data = source.read(min(remaining, 1024 * 1024))
+                if not data:
+                    raise AssertionError("Unexpected EOF in partition")
+                target.write(data)
+                remaining -= len(data)
+        # Independent libntfs-3g, no mount and no forced dirty-volume access.
+        actual = run("ntfscat", volume, "/Reports/KEEP.TXT")
+        if actual != expected:
+            raise AssertionError(f"Independent NTFS payload mismatch: {scheme}")
+        names = {name.strip() for name in
+                 run("ntfsls", "-p", "/Reports", volume).decode("utf-8").splitlines()}
+        if "KEEP.TXT" not in names or any("Unicode-" in name for name in names):
+            raise AssertionError(f"Independent NTFS deletion/listing mismatch: {names!r}")
+        print(f"PASS independent NTFS {scheme.upper()} QEMU/sfdisk/ntfs-3g "
+              f"sha256={hashlib.sha256(actual).hexdigest()}", flush=True)
+        volume.unlink()
+        decoded.unlink()
+
 
 def timing(command, expected):
     samples = []
@@ -46,8 +114,8 @@ def main(qemu, probe, fat, editor, fixtures):
                 image = fixtures / f"{key}.{extension}"
                 expected = fixtures / f"{key}.raw"
                 decoded = root / f"{key}-qemu.raw"
-                run(qemu, "convert", "-f", fmt, "-O", "raw", image, decoded)
-                if sha(decoded) != sha(expected):
+                decode(qemu, fmt, image, decoded)
+                if decoded.stat().st_size != expected.stat().st_size or sha(decoded) != sha(expected):
                     raise AssertionError(f"QEMU complete logical SHA256 mismatch: {key}; decoded size {decoded.stat().st_size}, expected size {expected.stat().st_size}")
                 decoded.unlink()
                 print("PASS QEMU full logical readback", key, flush=True)
@@ -73,13 +141,15 @@ def main(qemu, probe, fat, editor, fixtures):
             native_ms = timing(native_command, expected)
             managed_ms = timing(discutils_command, expected)
             decoded = root / f"native-write-{extension}.raw"
-            run(qemu, "convert", "-f", fmt, "-O", "raw", image, decoded)
+            decode(qemu, fmt, image, decoded)
             print(run(*managed, "check", image, decoded).decode().strip())
             if run(fat, "cat", decoded, "1", "PROBE.BIN") != expected:
                 raise AssertionError("QEMU-decoded native edit payload mismatch")
             print(f"PASS {extension} native write / DiscUtils read / QEMU decode; "
                   f"median wall time including process startup: native={native_ms:.1f} ms "
                   f"DiscUtils={managed_ms:.1f} ms", flush=True)
+
+        verify_ntfs(qemu, fixtures, root)
 
 if __name__ == "__main__":
     if len(sys.argv) != 6:

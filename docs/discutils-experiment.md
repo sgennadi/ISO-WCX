@@ -16,14 +16,15 @@ exclusively; its .NET executables are not distributed with WCX.
   images, while DiscUtils independently checks native FAT16 edits to
   QEMU-authored dynamic VHD and fixed VHDX. Compare extraction bytes and
   report three-run median process wall time (includes startup).
+- Independent NTFS regression: QEMU raw decode, sfdisk partition geometry,
+  and ntfs-3g content/listing after DiscUtils create/replace/delete; no mount.
 - Native AOT x86/x64 standalone executable feasibility jobs. A failed
   architecture is an experiment result, not a permission to weaken tests.
   A successful AOT executable does not establish that a Native AOT DLL
   can be safely unloaded from Total Commander or updated in place.
 
 Not yet tested: differencing chains, dirty journals, NTFS alternate data
-streams/ACLs, >4 GiB file payloads, 4K logical sectors, independent NTFS
-filesystem readback, DLL unloading, Windows TC UI and production
+streams/ACLs, >4 GiB file payloads, 4K logical sectors, DLL unloading, Windows TC UI and production
 performance. No additional format is thereby enabled in ISO-WCX.
 Native dynamic VHDX editing remains outside the currently validated
 native writer scope.
@@ -33,3 +34,17 @@ Packages: https://www.nuget.org/packages/LTRData.DiscUtils/1.0.91
 
 See the separate DiscUtils independent interoperability experiment CI
 for actual results. Never interpret a queued or skipped job as PASS.
+
+## Initial CI evidence (14 December 2026)
+
+Five of six jobs passed: managed Windows x86/x64 and Linux x64,
+standalone Native AOT Windows x86/x64. The independent job failed at
+VHD dynamic decoding: 67,055,616 bytes versus 67,108,864 expected.
+QEMU 8.2 selects legacy CHS for unknown creator IDs (DiscUtils writes
+`dutl`). Explicit `force_size_calc=current_size` selects the same logical
+capacity as DiscUtils; both sizes are reported, and the full unmodified
+reference SHA-256 and exact length must still match. Independent NTFS
+readback and this correction require a new successful CI run.
+
+- Initial run: https://github.com/sgennadi/ISO-WCX/actions/runs/49398702590
+- QEMU implementation: https://github.com/qemu/qemu/blob/v8.2.0/block/vpc.c
