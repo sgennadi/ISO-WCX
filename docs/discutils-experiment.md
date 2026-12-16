@@ -189,3 +189,16 @@ open payload files/operations. Paths relying on filesystem aliases or
 conflicting final states remain outside the validated scope. Tests exercise
 NTFS, FAT16 and FAT32 with two adds, mkdir, delete, late failure and
 verification cancellation. No in-place publication or production integration.
+
+ABI v5 passed both native DLL jobs on NTFS, FAT16 and FAT32:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49867549439.
+
+## ABI v5 large NTFS guest-file regression
+
+A separate dynamic 6 GiB GPT VHDX fixture receives exactly 4 GiB + 37
+bytes through the native streaming ABI. Each 1 MiB block contains its
+64-bit block index to expose 32-bit truncation or wrap. The DLL verifies
+the complete payload before publication; the C++ host reopens and compares
+every byte, checks EOF and the original file, and reports elapsed wall time.
+Both architectures must run the test without a skipped low-space fallback.
+The original fixture is included in the workflow's physical SHA-256 check.

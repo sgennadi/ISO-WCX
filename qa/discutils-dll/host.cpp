@@ -275,6 +275,61 @@ void verifyStreaming(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,
     fs::remove(output); fs::remove(payload);
     std::cout<<"PASS streaming "<<label<<" "<<bytes<<" bytes, all three progress phases, cancellation and exact readback\n";
 }
+// 64-bit offset regression; the per-chunk identity prevents repeated-block
+// patterns from hiding a 32-bit wrap. Byte-for-byte readback stays bounded.
+void largePattern(std::vector<uint8_t>& data,uint64_t pos) {
+    const uint64_t chunk=pos/MiB;
+    std::fill(data.begin(),data.end(),static_cast<uint8_t>((chunk*19+7)%251));
+    for(size_t i=0;i<8;++i) data[i]=static_cast<uint8_t>(chunk>>(8*i));
+}
+void verifyLargeNtfs(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,const fs::path& root) {
+    constexpr uint64_t bytes=4096*MiB+37;
+    auto source=root/L"ntfs-large.vhdx",output=root/L"large-result.vhdx",payload=root/L"large-payload.bin";
+    require(fs::space(root).available>=10ull*1024*MiB,"large NTFS fixture needs 10 GiB free");
+    std::wstring target=L"OVER4G.BIN";
+    std::vector<uint8_t> expected(MiB),actual(MiB);
+    {
+        std::ofstream out(payload,std::ios::binary);
+        for(uint64_t pos=0;pos<bytes;pos+=MiB) {
+            largePattern(expected,pos);
+            auto count=static_cast<std::streamsize>((std::min)(MiB,bytes-pos));
+            out.write(reinterpret_cast<const char*>(expected.data()),count);
+        }
+        require(static_cast<bool>(out),"large payload creation");
+    }
+    require(fs::file_size(payload)==bytes,"large payload exact size");
+    const auto start=std::chrono::steady_clock::now();
+    ProgressState finished;
+    auto result=streamEdit(fn,source,output,1,target,payload,finished);
+    if(result!=DU_OK) throw std::runtime_error("large NTFS edit status="+std::to_string(result)+
+        " phase="+std::to_string(finished.phase)+" offset="+std::to_string(finished.done));
+    require(finished.valid && finished.phase==3 && finished.done==bytes && finished.total==bytes,
+        "large NTFS 64-bit progress");
+    uint64_t id=0,n=0;
+    require(disk.openPath(output,&id)==DU_OK && api.mount(id,0,1)==DU_OK,"large NTFS reopen");
+    require(api.size(id,u16(target),units(target),&n)==DU_OK && n==bytes,"large NTFS file size");
+    file(api,id,L"KEEP.TXT","original");
+    for(uint64_t pos=0;pos<bytes;pos+=MiB) {
+        largePattern(expected,pos);
+        auto count=static_cast<uint32_t>((std::min)(MiB,bytes-pos));
+        require(api.read(id,u16(target),units(target),pos,actual.data(),count)==DU_OK,"large NTFS read");
+        if(!std::equal(actual.begin(),actual.begin()+count,expected.begin()))
+            throw std::runtime_error("large NTFS byte mismatch at chunk "+std::to_string(pos));
+    }
+    require(api.read(id,u16(target),units(target),bytes,nullptr,0)==DU_OK,"large NTFS EOF");
+    require(api.read(id,u16(target),units(target),bytes,actual.data(),1)==DU_RANGE,"large NTFS bounds");
+    require(disk.close(id)==DU_OK,"large NTFS close");
+    require(disk.openPath(source,&id)==DU_OK && api.mount(id,0,1)==DU_OK,"large NTFS original reopen");
+    require(api.size(id,u16(target),units(target),&n)==DU_NOT_FOUND,"large NTFS original unchanged");
+    file(api,id,L"KEEP.TXT","original");
+    require(disk.close(id)==DU_OK,"large NTFS original close");
+    fs::remove(output); fs::remove(payload);
+    for(const auto& item:fs::directory_iterator(root))
+        require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"large NTFS temporary leak");
+    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    std::cout<<"PASS large NTFS "<<bytes<<" bytes, 64-bit progress, exact readback, elapsed_ms="<<elapsed<<"\n";
+}
 struct BatchState {
     uint32_t phase=0, index=UINT32_MAX, count=0, clones=0;
     uint32_t cancelPhase=0,cancelIndex=UINT32_MAX;
@@ -374,6 +429,7 @@ int wmain(int argc,wchar_t** argv) {
         auto editFile=symbol<du_edit_copy_file_fn>(dll,"du_edit_copy_file");
         verifyStreaming(api,fileApi,editFile,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyStreaming(api,fileApi,editFile,root,root/L"fat32.vhdx",2,"FAT32");
+        verifyLargeNtfs(api,fileApi,editFile,root);
         auto batch=symbol<du_edit_batch_fn>(dll,"du_edit_batch");
         verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyBatch(api,fileApi,batch,root,root/L"fat16.vhdx",2,"FAT16");

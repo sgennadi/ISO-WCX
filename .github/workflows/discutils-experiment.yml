@@ -86,6 +86,11 @@ jobs:
             & ./probe-aot/DiscUtilsProbe.exe create "./aot-fixtures/$kind.raw" "./aot-fixtures/$kind.vhdx" dynamic
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Generate 6 GiB dynamic NTFS VHDX fixture
+        shell: pwsh
+        run: |
+          & ./probe-aot/DiscUtilsProbe.exe large-ntfs-fixture ./aot-fixtures/ntfs-large.vhdx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish native shared DLL
         run: dotnet publish qa/discutils-dll/DiscUtilsNative.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o discutils-native
       - name: Compile C++ ABI host

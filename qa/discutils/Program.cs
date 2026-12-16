@@ -266,6 +266,20 @@ internal static partial class Program
         Console.WriteLine($"PASS managed/AOT {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, peak working set {Process.GetCurrentProcess().PeakWorkingSet64 / MiB} MiB");
     }
 
+    private static void CreateLargeNtfsFixture(string image)
+    {
+        Create(image, "dynamic", 6L * 1024 * 1024 * 1024, disk =>
+        {
+            var table = GuidPartitionTable.Initialize(disk, WellKnownPartitionType.WindowsNtfs);
+            var part = table.Partitions[0];
+            using var volume = part.Open();
+            using var fs = NtfsFileSystem.Format(volume, "WCXLARGE",
+                disk.Geometry ?? disk.BiosGeometry, part.FirstSector, part.SectorCount);
+            using var output = fs.OpenFile("KEEP.TXT", FileMode.CreateNew, FileAccess.Write);
+            output.Write(Encoding.UTF8.GetBytes("original"));
+        });
+    }
+
     private static int Main(string[] args)
     {
         try
@@ -273,12 +287,13 @@ internal static partial class Program
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             switch (args)
             {
+                case ["large-ntfs-fixture", var image]: CreateLargeNtfsFixture(image); break;
                 case ["selftest", var root]: SelfTest(Path.GetFullPath(root)); break;
                 case ["create", var raw, var image, var layout]: ImportRaw(raw, image, layout); break;
                 case ["check", var image, var raw]: Check(image, raw); break;
                 case ["fat-cat", var image, var path]: ExtractFat(image, path); break;
                 case ["large-vhdx-patch", var image]: PatchLargeVhdx(image); break;
-                default: throw new ArgumentException("selftest ROOT | create RAW IMAGE dynamic/fixed | check IMAGE RAW | fat-cat IMAGE PATH | large-vhdx-patch IMAGE");
+                default: throw new ArgumentException("selftest ROOT | create RAW IMAGE dynamic/fixed | check IMAGE RAW | fat-cat IMAGE PATH | large-vhdx-patch IMAGE | large-ntfs-fixture IMAGE");
             }
             return 0;
         }
