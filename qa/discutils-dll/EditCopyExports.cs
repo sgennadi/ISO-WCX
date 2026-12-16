@@ -1,4 +1,4 @@
-// ABI v4 experimental writer. Never opens the original image for writing.
+// ABI v5 experimental writer. Never opens the original image for writing.
 // All mutations are applied to a separate copy, reopened and checked before
 // a no-overwrite rename to the caller's requested new destination.
 using System.Runtime.CompilerServices;
@@ -60,33 +60,48 @@ internal static unsafe partial class Exports
 
     private const int Cancelled = 9;
     private const int ChunkSize = 1024 * 1024;
-    // Callback phase: 1 physical image copy, 2 payload write, 3 payload verification.
-    private static void Report(delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb,
-        nint context, uint phase, long done, long total)
+    // Existing single-file callback and richer batch callback share the same engine.
+    private readonly struct Progress
     {
-        if (cb != null && cb(phase, (ulong)done, (ulong)total, context) != 0)
-            throw new OperationCanceledException();
+        private readonly delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> single;
+        private readonly delegate* unmanaged[Cdecl]<uint, uint, uint, ulong, ulong, nint, int> batch;
+        private readonly nint context;
+        private readonly uint index, count;
+        public Progress(delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb, nint ctx)
+        { single = cb; batch = null; context = ctx; index = uint.MaxValue; count = 1; }
+        public Progress(delegate* unmanaged[Cdecl]<uint, uint, uint, ulong, ulong, nint, int> cb,
+            nint ctx, uint index, uint count)
+        { single = null; batch = cb; context = ctx; this.index = index; this.count = count; }
+        public Progress At(uint value) => batch == null ? this : new Progress(batch, context, value, count);
+        public void Report(uint phase, long done, long total)
+        {
+            int stop = batch != null ? batch(phase, index, count, (ulong)done, (ulong)total, context)
+                : single != null ? single(phase, (ulong)done, (ulong)total, context) : 0;
+            if (stop != 0) throw new OperationCanceledException();
+        }
     }
 
+    private sealed record EditSpec(uint Operation, string Path, Stream Payload);
+
     private static void Transfer(Stream input, Stream output,
-        delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb, nint context, uint phase)
+        Progress progress, uint phase)
     {
         input.Position = 0;
         long total = input.Length, done = 0;
         byte[] buffer = new byte[ChunkSize];
-        Report(cb, context, phase, 0, total);
+        progress.Report(phase, 0, total);
         while (done < total) {
             int n = (int)Math.Min(buffer.Length, total - done);
             input.ReadExactly(buffer.AsSpan(0, n));
             output.Write(buffer, 0, n);
             done += n;
-            Report(cb, context, phase, done, total);
+            progress.Report(phase, done, total);
         }
         if (input.ReadByte() != -1) throw new IOException("Input length changed");
     }
 
     private static int ApplyEdit(DiscFileSystem fs, string path, uint op, Stream payload,
-        delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb, nint context)
+        Progress progress)
     {
         if (!OrdinaryPath(fs, path)) return Unsupported;
         bool file = fs.FileExists(path), dir = fs.DirectoryExists(path);
@@ -95,7 +110,7 @@ internal static unsafe partial class Exports
                 if (dir) return Invalid;
                 using (var stream = fs.OpenFile(path,
                     file ? FileMode.Truncate : FileMode.CreateNew, FileAccess.Write)) {
-                    Transfer(payload, stream, cb, context, 2);
+                    Transfer(payload, stream, progress, 2);
                     stream.Flush();
                 }
                 return Ok;
@@ -117,7 +132,7 @@ internal static unsafe partial class Exports
     }
 
     private static bool VerifyEdit(DiscFileSystem fs, string path, uint op, Stream payload,
-        delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb, nint context)
+        Progress progress)
     {
         if (op == 2) return fs.DirectoryExists(path);
         if (op == 3 || op == 4) return !fs.FileExists(path) && !fs.DirectoryExists(path);
@@ -127,14 +142,14 @@ internal static unsafe partial class Exports
         payload.Position = 0;
         byte[] expected = new byte[ChunkSize], actual = new byte[ChunkSize];
         long pos = 0;
-        Report(cb, context, 3, 0, length);
+        progress.Report(3, 0, length);
         while (pos < length) {
             int n = (int)Math.Min(expected.Length, length - pos);
             payload.ReadExactly(expected.AsSpan(0, n));
             stream.ReadExactly(actual.AsSpan(0, n));
             if (!actual.AsSpan(0, n).SequenceEqual(expected.AsSpan(0, n))) return false;
             pos += n;
-            Report(cb, context, 3, pos, length);
+            progress.Report(3, pos, length);
         }
         return stream.ReadByte() == -1 && payload.ReadByte() == -1;
     }
@@ -148,8 +163,10 @@ internal static unsafe partial class Exports
             return Invalid;
         try {
             using Stream payload = count == 0 ? new MemoryStream() : new UnmanagedMemoryStream(data, count);
+            string? guest = GuestPath(path, chars, false);
+            if (guest == null) return Invalid;
             return EditCore(source, sourceChars, destination, destinationChars, partition, kind,
-                operation, path, chars, payload, null, 0);
+                [new EditSpec(operation, guest, payload)], default, null);
         } catch (Exception) { return Io; }
     }
 
@@ -164,22 +181,22 @@ internal static unsafe partial class Exports
             if (host == null) return Invalid;
             // Keep the source payload locked against other writers until verification completes.
             using var payload = new FileStream(host, FileMode.Open, FileAccess.Read, FileShare.Read);
+            string? guest = GuestPath(path, chars, false);
+            if (guest == null) return Invalid;
             return EditCore(source, sourceChars, destination, destinationChars, partition, kind,
-                1, path, chars, payload, cb, context);
+                [new EditSpec(1, guest, payload)], new Progress(cb, context), null);
         } catch (Exception) { return Io; }
     }
 
     private static int EditCore(ushort* source, uint sourceChars, ushort* destination, uint destinationChars,
-        uint partition, uint kind, uint operation, ushort* path, uint chars, Stream payload,
-        delegate* unmanaged[Cdecl]<uint, ulong, ulong, nint, int> cb, nint context)
+        uint partition, uint kind, IReadOnlyList<EditSpec> edits, Progress progress, uint* failedIndex)
     {
         string? temp = null;
         bool ownsTemp = false;
         try {
             string? input = HostPath(source, sourceChars, true);
             string? output = HostPath(destination, destinationChars, true);
-            string? name = GuestPath(path, chars, false);
-            if (input == null || output == null || name == null ||
+            if (input == null || output == null ||
                 StringComparer.OrdinalIgnoreCase.Equals(input, output) ||
                 File.Exists(output) || Directory.Exists(output)) return Invalid;
             string? folder = Path.GetDirectoryName(output);
@@ -194,7 +211,7 @@ internal static unsafe partial class Exports
             temp = Path.Combine(folder, ".du-edit-" + Guid.NewGuid().ToString("N") + ".tmp");
             using (var staged = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
                 ownsTemp = true;
-                Transfer(original, staged, cb, context, 1);
+                Transfer(original, staged, progress.At(uint.MaxValue), 1);
                 staged.Flush(true);
                 staged.Position = 0;
                 using (var layer = new VImage(staged, Ownership.None))
@@ -206,8 +223,15 @@ internal static unsafe partial class Exports
                     if (!volume.CanWrite) return Unsupported;
                     using var fs = OpenFs(volume, kind);
                     if (fs == null || !fs.CanWrite) return Unsupported;
-                    int status = ApplyEdit(fs, name, operation, payload, cb, context);
-                    if (status != Ok) return status;
+                    for (int i = 0; i < edits.Count; ++i) {
+                        if (failedIndex != null) *failedIndex = (uint)i;
+                        EditSpec edit = edits[i];
+                        Progress item = progress.At((uint)i);
+                        if (edit.Operation != 1) item.Report(2, 0, 0);
+                        int status = ApplyEdit(fs, edit.Path, edit.Operation, edit.Payload, item);
+                        if (status != Ok) return status;
+                    }
+                    if (failedIndex != null) *failedIndex = uint.MaxValue;
                 }
                 staged.Flush(true);
                 staged.Position = 0;
@@ -218,7 +242,15 @@ internal static unsafe partial class Exports
                     if (table == null || partition >= table.Partitions.Count) return Io;
                     using var volume = table.Partitions[(int)partition].Open();
                     using var fs = OpenFs(volume, kind);
-                    if (fs == null || !VerifyEdit(fs, name, operation, payload, cb, context)) return Io;
+                    if (fs == null) return Io;
+                    for (int i = 0; i < edits.Count; ++i) {
+                        if (failedIndex != null) *failedIndex = (uint)i;
+                        EditSpec edit = edits[i];
+                        Progress item = progress.At((uint)i);
+                        if (edit.Operation != 1) item.Report(3, 0, 0);
+                        if (!VerifyEdit(fs, edit.Path, edit.Operation, edit.Payload, item)) return Io;
+                    }
+                    if (failedIndex != null) *failedIndex = uint.MaxValue;
                 }
                 staged.Flush(true);
             }

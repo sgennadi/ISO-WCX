@@ -172,3 +172,20 @@ Native x86/x64 host tests 24 MiB + 37 bytes on NTFS and FAT32, with
 cancellation in each phase. The original in-memory API retains its 16 MiB
 limit. Real >4 GiB guest-file tests, multi-operation batch, sparse cloning,
 crash recovery and production TC integration remain separate tasks.
+
+ABI v4 streaming and cancellation passed both Windows architectures:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49863623089.
+
+## ABI v5 ordered batch edits
+
+du_edit_batch locks every payload before copying the image, applies the
+ordered list through a single open guest filesystem, reopens the staged
+image and verifies each final result, then publishes a new destination.
+One physical clone per batch; no publication on a late operation failure
+or cancellation. The callback identifies phase and operation index, and
+the return value includes the failed operation index. Duplicate guest
+paths (case-insensitive) are refused, and batch size is bounded to 1024
+open payload files/operations. Paths relying on filesystem aliases or
+conflicting final states remain outside the validated scope. Tests exercise
+NTFS, FAT16 and FAT32 with two adds, mkdir, delete, late failure and
+verification cancellation. No in-place publication or production integration.

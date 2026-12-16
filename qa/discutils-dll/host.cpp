@@ -275,6 +275,80 @@ void verifyStreaming(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,
     fs::remove(output); fs::remove(payload);
     std::cout<<"PASS streaming "<<label<<" "<<bytes<<" bytes, all three progress phases, cancellation and exact readback\n";
 }
+struct BatchState {
+    uint32_t phase=0, index=UINT32_MAX, count=0, clones=0;
+    uint32_t cancelPhase=0,cancelIndex=UINT32_MAX;
+    uint64_t done=0,total=0;
+    bool valid=true;
+};
+int32_t __cdecl batchProgress(uint32_t phase,uint32_t index,uint32_t count,
+    uint64_t done,uint64_t total,intptr_t context) {
+    auto& s=*reinterpret_cast<BatchState*>(context);
+    bool newItem=phase!=s.phase || index!=s.index;
+    if(phase<1 || phase>3 || count==0 || done>total ||
+        (s.count!=0 && count!=s.count) ||
+        (phase==1 ? index!=UINT32_MAX : index>=count) ||
+        (!newItem && (done<s.done || total!=s.total)) ||
+        (newItem && (done!=0 || (s.phase!=0 && s.done!=s.total))) ||
+        (phase==s.phase && newItem && index!=s.index+1) ||
+        (phase!=s.phase && (phase!=s.phase+1 || (phase>1 && index!=0) ||
+            (phase==3 && s.index!=s.count-1)))) {
+        s.valid=false;
+        return 1;
+    }
+    if(newItem && phase==1) ++s.clones;
+    s.phase=phase; s.index=index; s.count=count; s.done=done; s.total=total;
+    return phase==s.cancelPhase && index==s.cancelIndex ? 1 : 0;
+}
+du_batch_operation batchOp(uint32_t op,const std::wstring& guest,const std::wstring* payload=nullptr) {
+    return {op,units(guest),payload?units(*payload):0u,0,u16(guest),payload?u16(*payload):nullptr};
+}
+int32_t invokeBatch(du_edit_batch_fn fn,const fs::path& source,const fs::path& dest,uint32_t kind,
+    const std::vector<du_batch_operation>& ops,BatchState& state,uint32_t& failed) {
+    auto s=fs::absolute(source).wstring(),d=fs::absolute(dest).wstring();
+    return fn(u16(s),units(s),u16(d),units(d),0,kind,ops.data(),static_cast<uint32_t>(ops.size()),
+        batchProgress,reinterpret_cast<intptr_t>(&state),&failed);
+}
+void verifyBatch(const Api& disk,const FsApi& api,du_edit_batch_fn fn,const fs::path& root,
+    const fs::path& source,uint32_t kind,const std::string& label) {
+    static_assert(sizeof(du_batch_operation)==16+2*sizeof(void*));
+    auto output=root/L"batch-result.vhdx",payloadFile=root/L"batch-payload.bin";
+    const std::string content(1024*1024+73,'Q');
+    { std::ofstream out(payloadFile,std::ios::binary); out.write(content.data(),content.size());
+      require(static_cast<bool>(out),"batch payload create"); }
+    auto payload=fs::absolute(payloadFile).wstring();
+    std::wstring dir=L"BatchDir",one=L"BatchDir\\ONE.BIN",two=L"BatchDir\\TWO.BIN",
+        missing=L"MISSING.TXT",alias=L"batchdir",
+        removed=kind==1?L"Reports\\\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt":L"TESTDIR\\NESTED.TXT";
+    std::vector<du_batch_operation> ops{batchOp(2,dir),batchOp(1,one,&payload),
+        batchOp(1,two,&payload),batchOp(3,removed)};
+    uint32_t failed=0;
+    BatchState duplicate;
+    require(invokeBatch(fn,source,output,kind,{batchOp(2,dir),batchOp(2,alias)},duplicate,failed)==DU_INVALID
+        && failed==1 && duplicate.phase==0 && !fs::exists(output),"duplicate batch target refusal");
+    auto invalid=ops; invalid[3]=batchOp(3,missing);
+    BatchState rollback;
+    require(invokeBatch(fn,source,output,kind,invalid,rollback,failed)==DU_NOT_FOUND
+        && failed==3 && rollback.valid && rollback.clones==1 && !fs::exists(output),"batch late failure rollback");
+    BatchState cancelled; cancelled.cancelPhase=3; cancelled.cancelIndex=2;
+    require(invokeBatch(fn,source,output,kind,ops,cancelled,failed)==DU_CANCELLED
+        && failed==2 && cancelled.valid && cancelled.clones==1 && !fs::exists(output),"batch verification cancellation");
+    BatchState completed;
+    require(invokeBatch(fn,source,output,kind,ops,completed,failed)==DU_OK
+        && failed==UINT32_MAX && completed.valid && completed.clones==1 && completed.phase==3
+        && completed.index==ops.size()-1,"batch success");
+    verifyEditedFile(disk,api,output,kind,one,content);
+    verifyEditedFile(disk,api,output,kind,two,content);
+    verifyEditedFile(disk,api,output,kind,removed,"",true);
+    uint64_t id=0;
+    require(disk.openPath(output,&id)==DU_OK && api.mount(id,0,kind)==DU_OK,"batch final reopen");
+    contains(names(api,id,L"",1),dir);
+    require(disk.close(id)==DU_OK,"batch final close");
+    fs::remove(output); fs::remove(payloadFile);
+    for(const auto& item:fs::directory_iterator(root))
+        require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"batch temporary leak");
+    std::cout<<"PASS batch "<<label<<" 4 operations, one clone, late failure and cancel rollback\n";
+}
 int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==3,"usage: HOST DLL FIXTURES");
@@ -282,7 +356,7 @@ int wmain(int argc,wchar_t** argv) {
         require(dll!=nullptr,"LoadLibraryExW");
         Api api{symbol<du_abi_version_fn>(dll,"du_abi_version"),symbol<du_open_read_fn>(dll,"du_open_read"),
             symbol<du_geometry_fn>(dll,"du_geometry"),symbol<du_read_fn>(dll,"du_read"),symbol<du_close_fn>(dll,"du_close")};
-        require(api.version()==4,"ABI version");
+        require(api.version()==5,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=argv[2];
         FsApi fileApi{symbol<du_partition_count_fn>(dll,"du_partition_count"),
@@ -300,6 +374,10 @@ int wmain(int argc,wchar_t** argv) {
         auto editFile=symbol<du_edit_copy_file_fn>(dll,"du_edit_copy_file");
         verifyStreaming(api,fileApi,editFile,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyStreaming(api,fileApi,editFile,root,root/L"fat32.vhdx",2,"FAT32");
+        auto batch=symbol<du_edit_batch_fn>(dll,"du_edit_batch");
+        verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
+        verifyBatch(api,fileApi,batch,root,root/L"fat16.vhdx",2,"FAT16");
+        verifyBatch(api,fileApi,batch,root,root/L"fat32.vhdx",2,"FAT32");
         for(auto mode:{L"fixed",L"dynamic"}) {
             auto stem=std::wstring(L"vhdx-")+mode;
             verify(api,root/(stem+L".vhdx"),root/(stem+L".raw"),512);

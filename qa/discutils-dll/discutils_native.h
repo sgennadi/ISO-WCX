@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-// ABI v4: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
+// ABI v5: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
 // Read returns zero only if every requested byte was read. On failure discard buffer.
 // IDs are opaque, never pointers. Close each successful open exactly once.
 // Native AOT DLL MUST remain loaded until process exit (no FreeLibrary).
@@ -34,3 +34,17 @@ typedef int32_t (__cdecl *du_edit_copy_fn)(const uint16_t*,uint32_t,const uint16
 typedef int32_t (__cdecl *du_progress_fn)(uint32_t,uint64_t,uint64_t,intptr_t);
 typedef int32_t (__cdecl *du_edit_copy_file_fn)(const uint16_t*,uint32_t,const uint16_t*,uint32_t,
     uint32_t,uint32_t,const uint16_t*,uint32_t,const uint16_t*,uint32_t,du_progress_fn,intptr_t);
+
+// Ordered batch, unique case-insensitive guest paths, up to 1024 operations.
+// PayloadPath is mandatory for add/replace and null for other operations.
+// Callback: phase, zero-based op index (UINT32_MAX for clone), operation count,
+// byte progress for that operation, user context. Nonzero cancels.
+// failed_index is UINT32_MAX on success or a transaction-wide failure.
+typedef struct du_batch_operation {
+    uint32_t operation, path_chars, payload_chars, reserved;
+    const uint16_t* path;
+    const uint16_t* payload_path;
+} du_batch_operation;
+typedef int32_t (__cdecl *du_batch_progress_fn)(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,intptr_t);
+typedef int32_t (__cdecl *du_edit_batch_fn)(const uint16_t*,uint32_t,const uint16_t*,uint32_t,
+    uint32_t,uint32_t,const du_batch_operation*,uint32_t,du_batch_progress_fn,intptr_t,uint32_t*);
