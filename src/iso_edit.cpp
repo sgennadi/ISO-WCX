@@ -1,5 +1,6 @@
 #include "iso_wcx/archive_edit.hpp"
 #include "iso_wcx/boot_profile_sha256.hpp"
+#include "iso_wcx/mbr_chs.hpp"
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/edit_transaction.hpp"
 #include "iso_wcx/image_stage_clone.hpp"
@@ -2344,50 +2345,20 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
         }
     }
     need(iso && esp,"appended ESP expansion requires exactly two MBR entries");
-    // Match all four existing CHS values to one recognized geometry.
-    // xorriso may clamp CHS at cylinder 1023 or use an LBA-only sentinel.
-    // Refuse ambiguity if the possible encodings disagree after relocation.
-    const auto chs=[](std::uint64_t lba,unsigned heads,unsigned sectors,unsigned overflow) {
-        if(lba/(heads*sectors)>1023) {
-            if(overflow==1)return Bytes{0xfe,0xff,0xff};
-            if(overflow==2)return Bytes{0xff,0xff,0xff};
-            lba=1024ull*heads*sectors-1;
-        }
-        const auto cylinder=lba/(heads*sectors);
-        const auto head=(lba/sectors)%heads;
-        const auto sector=lba%sectors+1;
-        return Bytes{static_cast<unsigned char>(head),
-                     static_cast<unsigned char>(sector|((cylinder>>2)&0xc0u)),
-                     static_cast<unsigned char>(cylinder&0xffu)};
-    };
+    // Match all four existing CHS/LBA pairs to a consistent mastering
+    // geometry. Refuse if candidate geometries disagree after relocation.
     const std::array<std::size_t,4> chs_at{*iso+1,*iso+5,*esp+1,*esp+5};
-    const std::array<std::uint64_t,4> old_lba{64,boundary/512u-1,boundary/512u,esp_end/512u-1};
-    const std::array<std::uint64_t,4> new_lba{64,(boundary+shift)/512u-1,
-                                          (boundary+shift)/512u,(esp_end+shift)/512u-1};
-    std::array<Bytes,4> old_chs,updated_chs;
+    const mbr_chs::Lbas old_lba{64,boundary/512u-1,boundary/512u,esp_end/512u-1};
+    const mbr_chs::Lbas new_lba{64,(boundary+shift)/512u-1,
+                                (boundary+shift)/512u,(esp_end+shift)/512u-1};
+    mbr_chs::Fields old_chs{},updated_chs{};
     for(std::size_t i=0;i<4;++i)
-        old_chs[i]=Bytes(system.begin()+static_cast<std::ptrdiff_t>(chs_at[i]),
-                         system.begin()+static_cast<std::ptrdiff_t>(chs_at[i]+3));
-    bool matched=false;
-    if(std::all_of(old_chs.begin(),old_chs.end(),[&](const auto& value){
-        return value==old_chs[0] && (value==Bytes{0xfe,0xff,0xff} || value==Bytes{0xff,0xff,0xff});
-    })) {updated_chs=old_chs;matched=true;}
-    else for(const auto& [heads,sectors]:
-             std::array<std::pair<unsigned,unsigned>,3>{{{64,32},{255,63},{16,63}}}) {
-        for(unsigned overflow=0;overflow<3;++overflow) {
-            bool match=true;
-            std::array<Bytes,4> candidate;
-            for(std::size_t i=0;i<4;++i) {
-                if(chs(old_lba[i],heads,sectors,overflow)!=old_chs[i])match=false;
-                candidate[i]=chs(new_lba[i],heads,sectors,overflow);
-            }
-            if(!match)continue;
-            need(!matched || updated_chs==candidate,
-                 "appended ESP expansion has ambiguous MBR CHS geometry");
-            updated_chs=std::move(candidate);matched=true;
-        }
-    }
-    need(matched,"appended ESP expansion requires recognized MBR CHS geometry");
+        std::copy_n(system.begin()+static_cast<std::ptrdiff_t>(chs_at[i]),3,old_chs[i].begin());
+    const auto match=mbr_chs::relocate(old_chs,old_lba,new_lba,updated_chs);
+    need(match!=mbr_chs::Result::ambiguous,
+         "appended ESP expansion has ambiguous MBR CHS geometry");
+    need(match==mbr_chs::Result::matched,
+         "appended ESP expansion requires recognized MBR CHS geometry");
     const auto prefix_extent=[&](std::uint64_t at,std::uint64_t bytes) {
         need(!bytes || (at<=boundary && bytes<=boundary-at),
              "appended ESP expansion would move visible ISO data or metadata");
@@ -2431,7 +2402,7 @@ PartitionOffsetEspPlan plan_partition_offset_esp_growth(Image& image,std::uint64
     update_views(plan.descriptors,0);
     update_views(plan.offset_descriptors,image.offset_partition_blocks);
     for(std::size_t i=1;i<4;++i)
-        add_field(chs_at[i],updated_chs[i]);
+        add_field(chs_at[i],Bytes(updated_chs[i].begin(),updated_chs[i].end()));
     Bytes iso_length(4),esp_start(4);
     put(iso_length,0,static_cast<std::uint32_t>((boundary+shift)/512u-64));
     put(esp_start,0,static_cast<std::uint32_t>((boundary+shift)/512u));
