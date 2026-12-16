@@ -1,6 +1,13 @@
 # Changelog
 
-## v0.21.9 — candidate — GRUB2 hybrid ISO growth and WIM progress shutdown
+## v0.21.10 — candidate — Dell T560 appended EFI partition growth
+
+- Infer additional consistent MBR CHS geometries from all four original CHS/LBA pairs; preserve previously supported profiles and refuse ambiguous updated encodings.
+- Reproduce the reported Dell 178-head, 32-sector geometry, cylinder saturation and repeated growth with exact field regression tests.
+- Verify optical and disk BIOS/UEFI boots after moving the ESP twice in a generated GRUB2 image. Actual Dell ISO and Secure Boot remain unverified.
+- Improve read-only GRUB2 system-area diagnostics.
+
+## v0.21.9 — released — GRUB2 hybrid ISO growth and WIM progress shutdown
 
 - Allow physical expansion before an adjacent EFI partition for one verified GRUB2 MBR profile. Check the boot pointers, catalog ownership, diskboot block list and reserved bytes before relocation.
 - Report the first 432 MBR bytes as a SHA-256 digest and distinguish unsupported boot code from nonzero reserved data. Inspect hybrid boot layout without changing the image.

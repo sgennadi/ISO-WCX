@@ -1,16 +1,15 @@
-# ISO-WCX v0.21.9 — GRUB2 hybrid ISO growth and WIM progress fixes
+# ISO-WCX v0.21.10 — Dell-style appended EFI partition CHS geometry
 
 ## Changes
 
-- F5 can expand a four-view partition-offset ISO before its adjacent EFI partition with one verified GRUB2 MBR template. The writer validates the catalog, absolute addresses, BIOS image ownership, block list and reserved area. It preserves boot code and checks the relocated EFI partition and trailer byte for byte before replacement.
-- Export Image Structure reports the SHA-256 of the first 432 bytes of the MBR and more boot-layout details. Refusals distinguish an unknown bootstrap from unexpected reserved data.
-- WIM progress shutdown services synchronous Windows messages while waiting for the worker thread. This addresses a possible hang during cleanup.
-- The installer remains one combined x86/x64 ZIP with native Update and optional pinned wimlib. DiscUtils is a separate experiment.
+- Fix the reported `appended ESP expansion requires recognized MBR CHS geometry` refusal. Infer consistent nonstandard CHS geometry from all four original CHS/LBA endpoints and refuse ambiguous relocation encodings.
+- Preserve the prior working GRUB2, ISO, WIM and Update paths. Keep the MBR bootstrap, BIOS boot image, EFI partition and trailing bytes protected; update only verified geometry and boot references.
+- Improve the read-only system-area report when the GRUB2 template is recognized.
 
-## Compatibility
+## Verification and compatibility
 
-Generated GRUB2 media passed optical and disk boots with SeaBIOS and OVMF after each of two expansions. The tested MBR prefix SHA-256 is fd0ea3596eddaf552456c8ee823e108c4bc16d1effbab9654626c3ed3cf62476. This identifies the code template only. Actual Dell T560 media, other GRUB templates and Secure Boot remain unverified. Test on a copy, reopen it and verify extracted files before deployment. Unknown layouts remain protected. ESD/SWM remain read-only.
+Exact reported Dell T560 CHS endpoints use 178 heads and 32 sectors, including cylinder-1023 saturation. Regression tests cover relocation across that boundary, repeated growth and corrupt geometry. Independent generated GRUB2 media cover both optical and disk boots in SeaBIOS and OVMF after two expansions. Actual Dell T560 media and Secure Boot remain unverified. Use a copy of production firmware media and separately validate its boot and payload integrity.
 
-## Installation and publication
+## Installation
 
-Open ISO-WCX-v0.21.9.zip directly in Total Commander or use Update on installations that accept unsigned releases. Verify the ZIP against SHA256SUMS.txt. This release is unsigned. Earlier releases remain unchanged.
+Open ISO-WCX-v0.21.10.zip in Total Commander or use Update on installations that accept unsigned releases. A single ZIP contains x86 and x64. Verify SHA256SUMS.txt. Earlier releases remain unchanged.

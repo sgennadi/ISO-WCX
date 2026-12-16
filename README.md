@@ -1,6 +1,6 @@
 # ISO-WCX
 
-**ISO-WCX v0.21.9 — GRUB2 hybrid ISO growth and WIM progress fixes (candidate)** — a native Total Commander WCX
+**ISO-WCX v0.21.10 — Dell-style appended EFI partition CHS geometry (candidate)** — a native Total Commander WCX
 plugin for optical ISO/UDF, WIM/ESD/SWM and virtual HDD images.
 Core browsing/extraction and packaging are verified in Windows x86/x64 and
 Linux CI. **Advanced readers and write modes explicitly marked experimental
@@ -10,7 +10,7 @@ remain limited; this is not full NTFS/ext4/UDF compatibility.**
 
 1. Open the [latest Stable release](https://github.com/sgennadi/ISO-WCX/releases/latest).
 2. Download the combined ZIP from the published release and open it in Total Commander.
-   The intended v0.21.9 package is **ISO-WCX-v0.21.9.zip**; a source branch or CI
+   The intended v0.21.10 package is **ISO-WCX-v0.21.10.zip**; a source branch or CI
    candidate is not a published release.
 3. Let `pluginst.inf` install both WCX architectures and their optional pinned wimlib DLLs.
 4. Restart Total Commander and open a supported image with Ctrl+PgDn.
