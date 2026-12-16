@@ -124,3 +124,8 @@ write access, ADS access or automatic parent lookup is added. CI tests
 NTFS GPT Unicode file names plus independently authored FAT16/FAT32
 layouts, including a fragmented file and nested paths. Physical source
 hashes must remain unchanged; this is not yet production TC integration.
+
+The first ABI v2 run passed NTFS on both architectures, but FAT root listing
+failed. The upstream FAT DirectoryExists implementation recognizes its root
+as an empty string, not a backslash. Normalize to the empty guest path and
+retain the same independent FAT assertions; log the exact status on failure.

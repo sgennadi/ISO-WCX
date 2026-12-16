@@ -86,7 +86,7 @@ uint32_t units(const std::wstring& s) { return static_cast<uint32_t>(s.size()); 
 std::vector<std::wstring> names(const FsApi& api,uint64_t id,const std::wstring& path,uint32_t dirs) {
     uint32_t n=0;
     auto status=api.list(id,u16(path),units(path),dirs,nullptr,0,&n);
-    if(n==0) { require(status==DU_OK,"empty dir"); return {}; }
+    if(n==0) { if(status!=DU_OK) throw std::runtime_error("list query status="+std::to_string(status)); return {}; }
     require(status==DU_BUFFER_SMALL && n<1024*1024,"list size");
     std::vector<uint16_t> buffer(n,0xffff);
     uint32_t actual=0;

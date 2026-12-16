@@ -13,7 +13,7 @@ internal static unsafe partial class Exports
 
     private static string? GuestPath(ushort* path, uint chars, bool rootAllowed)
     {
-        if (chars == 0) return rootAllowed ? @"\" : null;
+        if (chars == 0) return rootAllowed ? string.Empty : null;
         if (path == null || chars > 32767) return null;
         string name = new((char*)path, 0, (int)chars);
         if (name.IndexOfAny(['\0', ':', '/', '*', '?']) >= 0 ||
