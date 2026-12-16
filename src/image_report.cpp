@@ -339,7 +339,7 @@ OpticalProbeInfo probe_optical(Report& report,
     bool gpt_signature=false;
     std::uint64_t offset16_mbr_end=0;
     std::vector<BootPartitionProbe> partitions;
-    bool mbr_bootstrap_nonzero=false;
+    bool mbr_bootstrap_nonzero=false,recognized_grub2=false;
     if(nonzero && read_at(input,size,0,block)) {
         report.append("HYBRID SYSTEM AREA (read-only signature/geometry probe)");
         const bool mbr=block[510]==0x55 && block[511]==0xaa;
@@ -352,8 +352,9 @@ OpticalProbeInfo probe_optical(Report& report,
             const auto digest=boot_profile::sha256(
                 std::span<const std::uint8_t>(block.data(),boot_profile::grub2_mbr_code_bytes));
             report.append_kv("MBR bootstrap prefix 0..431 SHA256",boot_profile::hex(digest));
+            recognized_grub2=digest==boot_profile::grub2_ubuntu_212;
             report.append_kv("GRUB2 MBR code profile",
-                digest==boot_profile::grub2_ubuntu_212?
+                recognized_grub2?
                     "recognized template (not write authorization)":"unrecognized");
             report.append_kv("MBR GRUB2 candidate sector pointer",
                 std::to_string(std::uint64_t(le32(block.data()+432)) |
@@ -614,8 +615,9 @@ OpticalProbeInfo probe_optical(Report& report,
                 geometry?"Dell-style absolute PVD/Joliet ends (candidate only)":
                          "present; different volume geometry");
             report.append_kv("Appended EFI relocation system-area preflight",
-                mbr_bootstrap_nonzero || nonzero_after_mbr?
-                    "unknown system-area content requires additional proof":
+                checked!=32768u || nonzero_after_mbr || (mbr_bootstrap_nonzero && !recognized_grub2)?
+                    "unknown or incomplete system-area content requires additional proof":
+                    recognized_grub2?"recognized GRUB2 template and zero reserved area; boot references still require validation":
                     "zero bootstrap and reserved area (not write authorization)");
         }
     }

@@ -204,7 +204,7 @@ def main(editor: str, xorriso: str, appended: bool = False) -> None:
     print("PASS: real SeaBIOS + OVMF optical boot before and after bounded F5")
 
 
-def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
+def grub_mbr_reproduction(editor: str, xorriso: str, dell_chs: bool = False) -> None:
     """Known executable GRUB2 MBR: independent original/edited boots.
 
     The independently installed template must match the pinned profile.
@@ -216,6 +216,10 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
         (source/"data").mkdir(parents=True)
         marker = b"WCX_GRUB_DISK_BOOT\n"
         (source/"data/rr-file.txt").write_bytes(marker)
+        if dell_chs:
+            # More than one 178*32-sector cylinder before the ESP, so the
+            # recorded CHS fields determine the nonstandard head count.
+            (source/"data/padding.bin").write_bytes(b"P"*(4*1024*1024))
         make_boot_images(source, root, True)
         template = pathlib.Path("/usr/lib/grub/i386-pc/boot_hybrid.img")
         code = template.read_bytes()
@@ -237,6 +241,18 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
                 "-o", image, source)
         raw = image.read_bytes()
         original = dell_report_geometry(raw)
+        if dell_chs:
+            image_bytes = bytearray(original)
+            for slot in range(446,510,16):
+                if image_bytes[slot+4] not in (0xcd,0xef):
+                    continue
+                start,count = struct.unpack_from("<II",image_bytes,slot+8)
+                for offset,lba in ((1,start),(5,start+count-1)):
+                    cylinder,rem=divmod(min(lba,1024*178*32-1),178*32)
+                    head,sector=divmod(rem,32)
+                    image_bytes[slot+offset:slot+offset+3]=bytes(
+                        (head,(sector+1)|((cylinder>>2)&0xc0),cylinder&255))
+            original=bytes(image_bytes)
         assert original[:440] == raw[:440], "Geometry normalization changed bootstrap"
         image.write_bytes(original)
         catalog = struct.unpack_from("<I", original, 17*B+71)[0]*B
@@ -284,6 +300,14 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
             assert image.read_bytes() == altered, label
             no_workspace_leak(root)
             print("PASS GRUB2 refusal", label, failure.stderr[-500:], flush=True)
+        if dell_chs:
+            altered = bytearray(original)
+            slot=next(s for s in range(446,510,16) if altered[s+4]==0xef)
+            altered[slot+2] ^= 1
+            image.write_bytes(altered)
+            execute(editor,image,"add","data/large.bin",incoming,expect_success=False)
+            assert image.read_bytes()==altered
+            no_workspace_leak(root)
         image.write_bytes(original)
         esp_slot = next(446+16*i for i in range(4) if original[446+16*i+4]==0xef)
         boundary = struct.unpack_from("<I", original, esp_slot+8)[0]*512
@@ -303,6 +327,16 @@ def grub_mbr_reproduction(editor: str, xorriso: str) -> None:
             assert grown[bios_lba*B:bios_lba*B+boot_bytes] == current[bios_lba*B:bios_lba*B+boot_bytes]
             assert grown[boundary+shift:] == current[boundary:]
             assert struct.unpack_from("<I", grown, esp_slot+8)[0]*512 == boundary+shift
+            if dell_chs:
+                for slot in range(446,510,16):
+                    if grown[slot+4] not in (0xcd,0xef):
+                        continue
+                    first,count=struct.unpack_from("<II",grown,slot+8)
+                    for offset,lba in ((1,first),(5,first+count-1)):
+                        cylinder,rem=divmod(min(lba,1024*178*32-1),178*32)
+                        head,sector=divmod(rem,32)
+                        assert grown[slot+offset:slot+offset+3]==bytes(
+                            (head,(sector+1)|((cylinder>>2)&0xc0),cylinder&255))
             partition_image(grown,partition)
             for view in (image,partition):
                 assert extract(xorriso,view,"data/large.bin",root)==payload
@@ -324,3 +358,4 @@ if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
     main(sys.argv[1], sys.argv[2], appended=True)
     grub_mbr_reproduction(sys.argv[1], sys.argv[2])
+    grub_mbr_reproduction(sys.argv[1], sys.argv[2], dell_chs=True)
