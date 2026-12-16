@@ -212,7 +212,7 @@ void verifyEdits(const Api& disk,const FsApi& api,du_edit_copy_fn fn,
 }
 struct ProgressState {
     uint32_t phase=0, cancelPhase=0;
-    uint64_t done=0,total=0;
+    uint64_t done=0,total=0,cancelAfter=0;
     bool valid=true;
 };
 int32_t __cdecl onProgress(uint32_t phase,uint64_t done,uint64_t total,intptr_t context) {
@@ -225,7 +225,7 @@ int32_t __cdecl onProgress(uint32_t phase,uint64_t done,uint64_t total,intptr_t 
         return 1;
     }
     state.phase=phase; state.done=done; state.total=total;
-    return phase==state.cancelPhase && done>0 ? 1 : 0;
+    return phase==state.cancelPhase && done>state.cancelAfter ? 1 : 0;
 }
 int32_t streamEdit(du_edit_copy_file_fn fn,const fs::path& source,const fs::path& dest,
     uint32_t kind,const std::wstring& guest,const fs::path& payload,ProgressState& state,uint32_t partition=0) {
@@ -277,6 +277,68 @@ void verifyStreaming(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,
 }
 // 64-bit offset regression; the per-chunk identity prevents repeated-block
 // patterns from hiding a 32-bit wrap. Byte-for-byte readback stays bounded.
+uint64_t allocatedBytes(const fs::path& path) {
+    DWORD high=0;
+    SetLastError(NO_ERROR);
+    DWORD low=GetCompressedFileSizeW(path.c_str(),&high);
+    require(low!=INVALID_FILE_SIZE || GetLastError()==NO_ERROR,"physical allocation query");
+    return (static_cast<uint64_t>(high)<<32)|low;
+}
+void verifySparseClone(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,const fs::path& root) {
+    auto base=root/L"ntfs-gpt.vhdx",source=root/L"sparse-clone-source.vhdx",
+         output=root/L"sparse-clone-result.vhdx",payload=root/L"sparse-clone-payload.bin";
+    require(fs::copy_file(base,source),"sparse fixture copy");
+    const uint64_t start=fs::file_size(source);
+    const uint64_t tail=128*MiB;
+    // Dense zero tail with isolated nonzero sentinels, including an unaligned
+    // final marker. No VHDX metadata is changed in this generated fixture.
+    std::vector<char> block(MiB,0);
+    {
+        std::ofstream out(source,std::ios::binary|std::ios::app);
+        for(uint64_t pos=0;pos<tail;pos+=MiB) {
+            block[17]=pos==16*MiB?char(0x61):0;
+            block[MiB-1]=pos==tail-MiB?char(0x73):0;
+            out.write(block.data(),block.size());
+        }
+        require(static_cast<bool>(out),"sparse fixture tail write");
+    }
+    { std::ofstream out(payload,std::ios::binary); out<<"sparse cloned"; require(bool(out),"sparse payload"); }
+    std::wstring target=L"Reports\\KEEP.TXT";
+    ProgressState cancelled; cancelled.cancelPhase=1; cancelled.cancelAfter=start+32*MiB;
+    require(streamEdit(fn,source,output,1,target,payload,cancelled)==DU_CANCELLED &&
+        cancelled.valid && cancelled.done>cancelled.cancelAfter && !fs::exists(output),"sparse clone cancel");
+    ProgressState done;
+    auto status=streamEdit(fn,source,output,1,target,payload,done);
+    if(status!=DU_OK) throw std::runtime_error("sparse clone status="+std::to_string(status));
+    require(done.valid && done.phase==3,"sparse progress");
+    verifyEditedFile(disk,api,output,1,target,"sparse cloned");
+    require(fs::file_size(output)>=start+tail,"sparse tail length");
+    std::ifstream before(source,std::ios::binary),after(output,std::ios::binary),reference(base,std::ios::binary);
+    std::vector<char> actual(MiB),original(MiB);
+    for(uint64_t pos=0;pos<start;pos+=MiB) {
+        auto n=static_cast<std::streamsize>((std::min)(MiB,start-pos));
+        require(bool(before.read(original.data(),n)) && bool(reference.read(actual.data(),n)) &&
+            std::equal(original.begin(),original.begin()+n,actual.begin()),"sparse source prefix changed");
+    }
+    after.seekg(static_cast<std::streamoff>(start));
+    for(uint64_t pos=0;pos<tail;pos+=MiB) {
+        block[17]=pos==16*MiB?char(0x61):0;
+        block[MiB-1]=pos==tail-MiB?char(0x73):0;
+        require(bool(before.read(original.data(),block.size())) && original==block,"sparse source tail changed");
+        require(bool(after.read(actual.data(),block.size())) && actual==block,"sparse output tail mismatch");
+    }
+    require(before.peek()==std::char_traits<char>::eof(),"sparse source size changed");
+    before.close(); after.close(); reference.close();
+    const auto allocated=allocatedBytes(output);
+    require((GetFileAttributesW(output.c_str())&FILE_ATTRIBUTE_SPARSE_FILE)!=0 &&
+        allocated+96*MiB<fs::file_size(output),"sparse clone allocation saving");
+    std::cout<<"PASS sparse clone logical_bytes="<<fs::file_size(output)<<" allocated_bytes="<<allocated
+        <<" preserved zero tail and cancellation\n";
+    fs::remove(source); fs::remove(output); fs::remove(payload);
+    for(const auto& item:fs::directory_iterator(root))
+        require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"sparse temporary leak");
+}
+
 void largePattern(std::vector<uint8_t>& data,uint64_t pos) {
     const uint64_t chunk=pos/MiB;
     std::fill(data.begin(),data.end(),static_cast<uint8_t>((chunk*19+7)%251));
@@ -442,6 +504,7 @@ int wmain(int argc,wchar_t** argv) {
         auto editFile=symbol<du_edit_copy_file_fn>(dll,"du_edit_copy_file");
         verifyStreaming(api,fileApi,editFile,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyStreaming(api,fileApi,editFile,root,root/L"fat32.vhdx",2,"FAT32");
+        verifySparseClone(api,fileApi,editFile,root);
         verifyLargeNtfs(api,fileApi,editFile,root);
         auto batch=symbol<du_edit_batch_fn>(dll,"du_edit_batch");
         verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");

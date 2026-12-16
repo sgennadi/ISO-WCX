@@ -207,3 +207,19 @@ The first large-file run failed on both architectures at 30,408,704 bytes.
 The fixture now explicitly formats the largest GPT partition and asserts
 that it exceeds 5 GiB, rather than assuming the first GPT entry is data.
 The native host selects the partition containing the unique fixture marker.
+
+The corrected large-file run passed both native DLL architectures,
+including exact 4,294,967,333-byte readback and unchanged source hashes:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49884445174.
+
+## Sparse physical cloning (ABI unchanged)
+
+On Windows the new, empty staged file is marked sparse through FSCTL_SET_SPARSE.
+The clone reads all physical bytes in 1 MiB chunks and writes only chunks
+containing nonzero bytes; logical file length and progress are unchanged.
+If sparse marking fails, use the original dense copy. The guest writer,
+verification, no-overwrite publication and cancellation remain unchanged.
+CI checks a generated VHDX with a 128 MiB zero tail and two nonzero markers,
+complete tail readback, source preservation, actual host allocation savings,
+and cancellation within the zero range. This does not yet implement ReFS
+block cloning, allocated-range queries or production WCX integration.

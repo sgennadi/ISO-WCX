@@ -100,6 +100,44 @@ internal static unsafe partial class Exports
         if (input.ReadByte() != -1) throw new IOException("Input length changed");
     }
 
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    private const uint FsctlSetSparse = 0x000900C4;
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern int DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        uint control, nint input, uint inputSize, nint output, uint outputSize,
+        out uint returned, nint overlapped);
+
+    private static void CloneImage(FileStream input, FileStream output, Progress progress)
+    {
+        // Only a freshly created, empty destination may use skipped zero ranges.
+        if (output.Length != 0) throw new IOException("Clone destination not empty");
+        if (!OperatingSystem.IsWindows() ||
+            DeviceIoControl(output.SafeFileHandle, FsctlSetSparse, 0, 0, 0, 0, out _, 0) == 0) {
+            Transfer(input, output, progress, 1);
+            return;
+        }
+        input.Position = 0;
+        long total = input.Length, done = 0;
+        byte[] buffer = new byte[ChunkSize];
+        progress.Report(1, 0, total);
+        // Extending a new sparse file creates logical zero-filled holes, including a zero tail.
+        output.SetLength(total);
+        output.Position = 0;
+        while (done < total) {
+            int n = (int)Math.Min(buffer.Length, total - done);
+            var block = buffer.AsSpan(0, n);
+            input.ReadExactly(block);
+            if (block.IndexOfAnyExcept((byte)0) >= 0)
+                output.Write(block);
+            else
+                output.Seek(n, SeekOrigin.Current);
+            done += n;
+            progress.Report(1, done, total);
+        }
+        if (input.ReadByte() != -1 || output.Position != total || output.Length != total)
+            throw new IOException("Clone length mismatch");
+    }
+
     private static int ApplyEdit(DiscFileSystem fs, string path, uint op, Stream payload,
         Progress progress)
     {
@@ -211,7 +249,7 @@ internal static unsafe partial class Exports
             temp = Path.Combine(folder, ".du-edit-" + Guid.NewGuid().ToString("N") + ".tmp");
             using (var staged = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
                 ownsTemp = true;
-                Transfer(original, staged, progress.At(uint.MaxValue), 1);
+                CloneImage(original, staged, progress.At(uint.MaxValue));
                 staged.Flush(true);
                 staged.Position = 0;
                 using (var layer = new VImage(staged, Ownership.None))
