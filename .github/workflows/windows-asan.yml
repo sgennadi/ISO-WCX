@@ -23,7 +23,7 @@ jobs:
       matrix:
         arch: [Win32, x64]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Configure MSVC AddressSanitizer for C and C++
         shell: pwsh
         run: |
