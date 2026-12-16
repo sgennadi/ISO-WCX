@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'qa/discutils/**'
+      - 'qa/discutils-dll/**'
       - 'tests/test_discutils_interop.py'
       - '.github/workflows/discutils-experiment.yml'
   workflow_dispatch:
@@ -75,6 +76,40 @@ jobs:
           Get-Item ./probe-aot/DiscUtilsProbe.exe | Select-Object Name,Length
           & ./probe-aot/DiscUtilsProbe.exe selftest ./aot-fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish native shared DLL
+        run: dotnet publish qa/discutils-dll/DiscUtilsNative.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o discutils-native
+      - name: Compile C++ ABI host
+        shell: pwsh
+        run: |
+          $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
+          cmake -S qa/discutils-dll -B build-native-host -A $arch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-native-host --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native DLL bytes and unchanged physical fixtures
+        shell: pwsh
+        run: |
+          $dll = Get-Item ./discutils-native/DiscUtilsNative.dll
+          $dll | Select-Object Name,Length
+          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -in '.vhdx','.avhdx' }
+          $before = @{}
+          foreach ($f in $fixtures) { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
+          & ./build-native-host/Release/discutils_native_host.exe $dll.FullName ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in $fixtures) {
+            if ((Get-FileHash $f.FullName).Hash -ne $before[$f.FullName]) { throw "Source changed: $($f.Name)" }
+          }
+          Write-Host "PASS physical SHA256 unchanged"
+      - name: Store experimental native DLL and ABI
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-native-dll-${{ matrix.rid }}
+          if-no-files-found: error
+          path: |
+            discutils-native/DiscUtilsNative.dll
+            qa/discutils-dll/discutils_native.h
+            qa/discutils-dll/packages.lock.json
 
   independent:
     name: QEMU + ISO-WCX + DiscUtils independent readback

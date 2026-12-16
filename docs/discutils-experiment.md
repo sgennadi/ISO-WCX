@@ -91,3 +91,20 @@ The Linux test now also compares the entire 5 GiB VHDX against the Python
 reference in 1 MiB chunks. After the QEMU hash check it changes just the
 last byte of the disposable decoded RAW copy. The native comparison must
 report offset 5368709119 and leave the VHDX hash unchanged.
+
+
+## Native AOT shared DLL ABI experiment
+
+The Windows Native AOT matrix additionally builds DiscUtilsNative.dll and
+loads its C ABI from a native MSVC executable of the matching bitness.
+The test checks fixed/dynamic 512-byte and 4096-byte sector VHDX images,
+full logical byte comparisons, Unicode paths, stale handles, malformed
+images, explicit parent refusal and physical SHA-256 before and after.
+The DLL opens read-only file streams and does not follow parent locators.
+It is experimental, not the production WCX plugin or a write engine.
+
+Native AOT shared libraries are self-contained but cannot be unloaded:
+https://learn.microsoft.com/dotnet/core/deploying/native-aot/libraries
+A future TC integration must keep the DLL loaded until host process exit
+or use a separate worker process. No in-place DLL update while loaded.
+The artifact is test-only; success requires both native host jobs to pass.

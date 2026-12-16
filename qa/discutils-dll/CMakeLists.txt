@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(discutils_native_host LANGUAGES CXX)
+add_executable(discutils_native_host host.cpp)
+target_compile_features(discutils_native_host PRIVATE cxx_std_17)
+target_compile_options(discutils_native_host PRIVATE /W4 /utf-8)
