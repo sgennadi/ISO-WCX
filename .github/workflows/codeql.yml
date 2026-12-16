@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@v4
         with:
           languages: cpp
           build-mode: manual
@@ -23,4 +23,4 @@ jobs:
         run: cmake -S . -B build-codeql -G "Visual Studio 18 2026" -A x64 -DISO_WCX_CXX_STANDARD=20 -DBUILD_TESTING=OFF
       - name: Build
         run: cmake --build build-codeql --config Release --parallel 2
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@v4
