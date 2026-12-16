@@ -32,7 +32,7 @@ internal static unsafe partial class Exports
     }
 
     [UnmanagedCallersOnly(EntryPoint = "du_abi_version", CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static uint AbiVersion() => 2;
+    public static uint AbiVersion() => 3;
 
     [UnmanagedCallersOnly(EntryPoint = "du_open_read", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Open(ushort* path, uint chars, ulong* handle)

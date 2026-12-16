@@ -141,3 +141,18 @@ descriptor VMDK. Explicit layers prohibit differencing VHD/VDI and the
 VMDK stream constructor rejects external extents and parent chains.
 The native host now compares all generated logical bytes and exercises
 NTFS MBR on VHD as well. No writing or production dispatch is enabled.
+
+All six DiscUtils jobs passed additional VHD/VDI/VMDK raw byte readback and
+NTFS MBR in https://github.com/sgennadi/ISO-WCX/actions/runs/49851783597.
+
+## ABI v3 experimental out-of-place writes
+
+The new du_edit_copy export makes a full sibling temporary copy of a
+standalone VHDX then applies one filesystem operation, reopens and verifies
+the result, and publishes a new destination using a no-overwrite rename.
+The original is never opened for writing. No automatic parent resolution,
+in-place commit, recursive delete or ADS path is accepted. File payloads
+are bounded to 16 MiB for this ABI proof; no streaming, batch editing,
+power-loss guarantee, arbitrary filesystem integrity verification or TC
+production writer integration is claimed. CI exercises NTFS/FAT16/FAT32
+replace/add/mkdir/delete/rmdir, refusal and cleanup with unchanged originals.

@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-// ABI v2: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
+// ABI v3: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
 // Read returns zero only if every requested byte was read. On failure discard buffer.
 // IDs are opaque, never pointers. Close each successful open exactly once.
 // Native AOT DLL MUST remain loaded until process exit (no FreeLibrary).
@@ -21,3 +21,9 @@ typedef int32_t (__cdecl *du_fs_unmount_fn)(uint64_t);
 typedef int32_t (__cdecl *du_fs_list_fn)(uint64_t,const uint16_t*,uint32_t,uint32_t,uint16_t*,uint32_t,uint32_t*);
 typedef int32_t (__cdecl *du_fs_file_size_fn)(uint64_t,const uint16_t*,uint32_t,uint64_t*);
 typedef int32_t (__cdecl *du_fs_file_read_fn)(uint64_t,const uint16_t*,uint32_t,uint64_t,uint8_t*,uint32_t);
+
+// Experimental out-of-place VHDX edit. Output MUST not exist.
+// 1=add/replace file, 2=mkdir, 3=delete file, 4=delete empty directory.
+// Payload limit 16 MiB per operation; no ADS, recursive delete, external parents or in-place commit.
+typedef int32_t (__cdecl *du_edit_copy_fn)(const uint16_t*,uint32_t,const uint16_t*,uint32_t,
+    uint32_t,uint32_t,uint32_t,const uint16_t*,uint32_t,const uint8_t*,uint32_t);

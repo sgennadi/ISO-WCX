@@ -156,6 +156,60 @@ void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kin
     require(api.count(id,&count)==DU_UNKNOWN_HANDLE,"closed disk token");
     std::cout<<"PASS filesystem "<<(kind==1?(gpt?"NTFS GPT":"NTFS MBR"):fat)<<" listing, extraction, bounds, cleanup\n";
 }
+int32_t edit(du_edit_copy_fn fn,const fs::path& source,const fs::path& dest,
+    uint32_t kind,uint32_t operation,const std::wstring& guest,const std::string& payload={},uint32_t part=0) {
+    auto s=fs::absolute(source).wstring(),d=fs::absolute(dest).wstring();
+    return fn(u16(s),units(s),u16(d),units(d),part,kind,operation,
+        u16(guest),units(guest),reinterpret_cast<const uint8_t*>(payload.data()),static_cast<uint32_t>(payload.size()));
+}
+void verifyEditedFile(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,
+    const std::wstring& guest,const std::string& expected,bool absent=false) {
+    uint64_t id=0;
+    require(disk.openPath(path,&id)==DU_OK && api.mount(id,0,kind)==DU_OK,"reopen edited copy");
+    if(absent) {
+        uint64_t n=123;
+        require(api.size(id,u16(guest),units(guest),&n)==DU_NOT_FOUND && n==0,"deleted file");
+    } else {
+        file(api,id,guest,expected);
+    }
+    require(disk.close(id)==DU_OK,"close edited copy");
+}
+void verifyEdits(const Api& disk,const FsApi& api,du_edit_copy_fn fn,
+    const fs::path& root,const fs::path& source,uint32_t kind,const std::string& mode) {
+    auto a=root/L"edit-a.vhdx",b=root/L"edit-b.vhdx",c=root/L"edit-c.vhdx",
+         d=root/L"edit-d.vhdx",e=root/L"edit-e.vhdx",z=root/L"edit-rejected.vhdx";
+    std::wstring existing=kind==1?L"Reports\\KEEP.TXT":L"README.TXT";
+    std::wstring added=L"NewDir\\NewFile.txt";
+    std::string replacement="replace via native ABI";
+    std::string payload(1024*1024+37,'\0');
+    for(size_t i=0;i<payload.size();++i) payload[i]=static_cast<char>((i*19+7)%251);
+    require(edit(fn,source,z,kind,3,L"DOES-NOT-EXIST.TXT")==DU_NOT_FOUND && !fs::exists(z),"failed delete rollback");
+    require(edit(fn,source,z,kind,1,L"test.txt","test",20)==DU_RANGE && !fs::exists(z),"bad partition rollback");
+    require(edit(fn,source,z,3-kind,1,L"test.txt","test")==DU_UNSUPPORTED && !fs::exists(z),"wrong FS rollback");
+    require(edit(fn,source,z,kind,1,L"..\\bad.txt","test")==DU_INVALID && !fs::exists(z),"bad path rollback");
+    require(edit(fn,source,source,kind,1,existing,replacement)==DU_INVALID,"in-place refusal");
+    require(edit(fn,source,a,kind,1,existing,replacement)==DU_OK,"replace copy");
+    verifyEditedFile(disk,api,a,kind,existing,replacement);
+    require(edit(fn,source,a,kind,1,existing,"must not overwrite")==DU_INVALID,"existing destination refusal");
+    verifyEditedFile(disk,api,a,kind,existing,replacement);
+    require(edit(fn,a,b,kind,2,L"NewDir")==DU_OK,"mkdir copy");
+    require(edit(fn,b,c,kind,1,added,payload)==DU_OK,"add copy");
+    verifyEditedFile(disk,api,c,kind,added,payload);
+    require(edit(fn,c,z,kind,4,L"NewDir")==DU_UNSUPPORTED && !fs::exists(z),"nonempty directory refusal");
+    require(edit(fn,c,d,kind,3,added)==DU_OK,"delete file copy");
+    verifyEditedFile(disk,api,d,kind,added,"",true);
+    require(edit(fn,d,e,kind,4,L"NewDir")==DU_OK,"rmdir copy");
+    verifyEditedFile(disk,api,e,kind,existing,replacement);
+    uint64_t id=0;
+    require(disk.openPath(e,&id)==DU_OK && api.mount(id,0,kind)==DU_OK,"final reopen");
+    auto dirs=names(api,id,L"",1);
+    require(std::find(dirs.begin(),dirs.end(),L"NewDir")==dirs.end(),"deleted dir");
+    require(disk.close(id)==DU_OK,"final close");
+    for(auto path:{a,b,c,d,e}) fs::remove(path);
+    for(const auto& item:fs::directory_iterator(root))
+        require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"temporary output leaked");
+    std::cout<<"PASS transactional "<<mode<<" add/replace/mkdir/delete/rmdir, reopen, refusal and cleanup\n";
+}
 int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==3,"usage: HOST DLL FIXTURES");
@@ -163,7 +217,7 @@ int wmain(int argc,wchar_t** argv) {
         require(dll!=nullptr,"LoadLibraryExW");
         Api api{symbol<du_abi_version_fn>(dll,"du_abi_version"),symbol<du_open_read_fn>(dll,"du_open_read"),
             symbol<du_geometry_fn>(dll,"du_geometry"),symbol<du_read_fn>(dll,"du_read"),symbol<du_close_fn>(dll,"du_close")};
-        require(api.version()==2,"ABI version");
+        require(api.version()==3,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=argv[2];
         FsApi fileApi{symbol<du_partition_count_fn>(dll,"du_partition_count"),
@@ -174,6 +228,10 @@ int wmain(int argc,wchar_t** argv) {
         verifyFs(api,fileApi,root/L"ntfs-mbr.vhd",1,"",false);
         verifyFs(api,fileApi,root/L"fat16.vhdx",2,"fat16");
         verifyFs(api,fileApi,root/L"fat32.vhdx",2,"fat32");
+        auto editCopy=symbol<du_edit_copy_fn>(dll,"du_edit_copy");
+        verifyEdits(api,fileApi,editCopy,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
+        verifyEdits(api,fileApi,editCopy,root,root/L"fat16.vhdx",2,"FAT16");
+        verifyEdits(api,fileApi,editCopy,root,root/L"fat32.vhdx",2,"FAT32");
         for(auto mode:{L"fixed",L"dynamic"}) {
             auto stem=std::wstring(L"vhdx-")+mode;
             verify(api,root/(stem+L".vhdx"),root/(stem+L".raw"),512);
