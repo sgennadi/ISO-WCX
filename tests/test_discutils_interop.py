@@ -7,6 +7,7 @@ import json
 import pathlib
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,112 @@ def verify_large_vhdx(qemu, managed, native_reader, root):
     raw.unlink()
 
 
+def overlay_generated_avhdx(path, logical):
+    """Apply one known 64 MiB fixture in memory. Never follow a parent locator."""
+    from test_native_vhdx import (GUID_BAT, GUID_METADATA, GUID_PARAMS, GUID_PARENT,
+                                  GUID_SECTOR, GUID_SIZE, MIB, REGION_A, REGION_B, crc32c)
+
+    if len(logical) != 64 * MIB or not 4 * MIB <= path.stat().st_size <= 256 * MIB:
+        raise AssertionError("Unexpected AVHDX fixture size")
+    data = memoryview(path.read_bytes())
+
+    def span(buf, offset, size):
+        if offset < 0 or size <= 0 or offset + size > len(buf):
+            raise AssertionError(f"AVHDX extent outside fixture: {offset}, {size}")
+        return buf[offset:offset + size]
+
+    def entries(buf, start, count, layout):
+        result = {}
+        if count > (len(buf) - start) // 32:
+            raise AssertionError("AVHDX directory overflow")
+        for i in range(count):
+            pos = start + i * 32
+            key = bytes(buf[pos:pos + 16])
+            if key in result:
+                raise AssertionError("Duplicate AVHDX directory item")
+            result[key] = struct.unpack_from(layout, buf, pos + 16)
+        return result
+
+    table = bytearray(span(data, REGION_A, 65536))
+    if (data[:8] != b"vhdxfile" or table[:4] != b"regi" or
+            table != span(data, REGION_B, 65536)):
+        raise AssertionError("Inconsistent AVHDX region tables")
+    checksum, count = struct.unpack_from("<II", table, 4)
+    table[4:8] = bytes(4)
+    if checksum != crc32c(table):
+        raise AssertionError("AVHDX region table checksum mismatch")
+    regions = entries(table, 16, count, "<QI")
+    bat = span(data, *regions[GUID_BAT])
+    metadata = span(data, *regions[GUID_METADATA])
+    items = entries(metadata[:65536], 32, struct.unpack_from("<H", metadata, 10)[0], "<II")
+    if metadata[:8] != b"metadata" or GUID_PARENT not in items:
+        raise AssertionError("Missing AVHDX parent metadata")
+    block, flags = struct.unpack("<II", span(metadata, *items[GUID_PARAMS]))
+    sector, = struct.unpack("<I", span(metadata, *items[GUID_SECTOR]))
+    size, = struct.unpack("<Q", span(metadata, *items[GUID_SIZE]))
+    if (not flags & 2 or size != len(logical) or sector != 512 or
+            not MIB <= block <= 256 * MIB or block & (block - 1)):
+        raise AssertionError("Unexpected AVHDX geometry")
+
+    # At 512 bytes per sector one 1 MiB bitmap covers 4 GiB. These
+    # generated disks occupy a single chunk, including its padded BAT.
+    ratio = (8 * MIB * sector) // block
+
+    def entry(index):
+        value, = struct.unpack_from("<Q", bat, 8 * index)
+        return value & 7, (value >> 20) * MIB
+
+    copied = 0
+    for index, start in enumerate(range(0, size, block)):
+        state, offset = entry(index)
+        if state == 0:  # Inherit the entire block.
+            continue
+        length = min(block, size - start)
+        payload = span(data, offset, length)
+        if state == 6:
+            logical[start:start + length] = payload
+            copied += length // sector
+            continue
+        bitmap_state, bitmap_offset = entry(ratio)
+        if state != 7 or bitmap_state != 6:
+            raise AssertionError(f"Unexpected AVHDX BAT states {state}, {bitmap_state}")
+        bitmap = span(data, bitmap_offset, MIB)
+        for pos in range(0, length, sector):
+            bit = (start + pos) // sector
+            if bitmap[bit // 8] & (1 << (bit % 8)):
+                logical[start + pos:start + pos + sector] = payload[pos:pos + sector]
+                copied += 1
+    return copied
+
+
+def verify_avhdx_chain(qemu, fixtures, root):
+    base, child, leaf = (fixtures / name for name in ("base.vhdx", "child.avhdx", "leaf.avhdx"))
+    hashes = {path: sha(path) for path in (base, child, leaf)}
+    raw = root / "chain-base.raw"
+    decode(qemu, "vhdx", base, raw)
+    mib = 1024 ** 2
+    if raw.stat().st_size != 64 * mib:
+        raise AssertionError("Unexpected QEMU base capacity")
+    actual = bytearray(raw.read_bytes())
+    expected = actual.copy()
+    for layer, changes in (
+        (child, [(509, 1027, 0x51), (17 * mib, 512, 0xbe)]),
+        (leaf, [(1024, 512, 0x73), (len(actual) - 513, 513, 0x19)]),
+    ):
+        for offset, length, value in changes:
+            expected[offset:offset + length] = bytes([value]) * length
+        copied = overlay_generated_avhdx(layer, actual)
+        if actual != expected:
+            first = next(i for i, (a, b) in enumerate(zip(actual, expected)) if a != b)
+            raise AssertionError(f"{layer.name} independent overlay mismatch at {first}")
+        print(f"PASS independent {layer.name} full {len(actual)} bytes, "
+              f"{copied} sectors supplied by layer, sha256={hashlib.sha256(actual).hexdigest()}",
+              flush=True)
+    if any(sha(path) != digest for path, digest in hashes.items()):
+        raise AssertionError("Independent chain verification changed a fixture")
+    print("PASS independent AVHDX base, child and leaf hashes unchanged", flush=True)
+
+
 def verify_advanced_vhdx(native_reader, fixtures, root):
     mib = 1024 ** 2
     raw = root / "4kn-reference.raw"
@@ -258,6 +365,7 @@ def main(qemu, probe, fat, editor, fixtures, native_reader):
 
         verify_ntfs(qemu, fixtures, root)
         verify_advanced_vhdx(native_reader, fixtures, root)
+        verify_avhdx_chain(qemu, fixtures, root)
         verify_large_vhdx(qemu, managed, native_reader, root)
 
 if __name__ == "__main__":
