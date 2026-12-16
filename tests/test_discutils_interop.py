@@ -224,6 +224,7 @@ def overlay_generated_avhdx(path, logical):
         return value & 7, (value >> 20) * MIB
 
     copied = 0
+    bitmap_offset = None
     for index, start in enumerate(range(0, size, block)):
         state, offset = entry(index)
         if state == 0:  # Inherit the entire block.
@@ -243,10 +244,55 @@ def overlay_generated_avhdx(path, logical):
             if bitmap[bit // 8] & (1 << (bit % 8)):
                 logical[start + pos:start + pos + sector] = payload[pos:pos + sector]
                 copied += 1
-    return copied
+    return copied, bitmap_offset
 
 
-def verify_avhdx_chain(qemu, fixtures, root):
+def check_avhdx_inheritance(managed, layer, root, bitmap_offset, offset, parent, expected, copied):
+    """Drop a single sector from a disposable copy and verify the exact fallback."""
+    if bitmap_offset is None or offset % 512:
+        raise AssertionError("Expected bitmap-backed, sector-aligned fixture edit")
+    sector = offset // 512
+    mask = 1 << (sector % 8)
+    inherited = parent[offset:offset + 512]
+    if inherited == expected[offset:offset + 512]:
+        raise AssertionError("Fixture does not distinguish inherited and written sectors")
+
+    # Keep the disposable sibling beside the generated parents for relative
+    # locators. The test-only managed check command opens .vhdx read-only.
+    with tempfile.NamedTemporaryFile(dir=layer.parent, suffix=".vhdx") as stream:
+        altered = pathlib.Path(stream.name)
+        with layer.open("rb") as source:
+            shutil.copyfileobj(source, stream)
+        position = bitmap_offset + sector // 8
+        stream.seek(position)
+        value = stream.read(1)[0]
+        if not value & mask:
+            raise AssertionError(f"Expected allocated sector {sector} in {layer.name}")
+        stream.seek(position)
+        stream.write(bytes([value & ~mask]))
+        stream.flush()
+
+        digest = sha(altered)
+        count, _ = overlay_generated_avhdx(altered, parent)
+        if count != copied - 1 or parent[offset:offset + 512] != inherited:
+            raise AssertionError(f"{layer.name} failed to inherit sector {sector}")
+        # Compare every other byte against the intact logical disk.
+        view = memoryview(parent)
+        ref = memoryview(expected)
+        end = offset + 512
+        if view[:offset] != ref[:offset] or view[end:] != ref[end:]:
+            raise AssertionError(f"{layer.name} changed bytes outside sector {sector}")
+        with tempfile.NamedTemporaryFile(dir=root, suffix=".raw") as raw:
+            raw.write(view)
+            raw.flush()
+            run(*managed, "check", altered, raw.name)
+        if sha(altered) != digest:
+            raise AssertionError("Readback changed the modified AVHDX copy")
+    print(f"PASS {layer.name} cleared bitmap sector {sector} at byte {offset}, "
+          "DiscUtils and Python agree on inherited bytes and all other sectors", flush=True)
+
+
+def verify_avhdx_chain(qemu, managed, fixtures, root):
     base, child, leaf = (fixtures / name for name in ("base.vhdx", "child.avhdx", "leaf.avhdx"))
     hashes = {path: sha(path) for path in (base, child, leaf)}
     raw = root / "chain-base.raw"
@@ -256,19 +302,21 @@ def verify_avhdx_chain(qemu, fixtures, root):
         raise AssertionError("Unexpected QEMU base capacity")
     actual = bytearray(raw.read_bytes())
     expected = actual.copy()
-    for layer, changes in (
-        (child, [(509, 1027, 0x51), (17 * mib, 512, 0xbe)]),
-        (leaf, [(1024, 512, 0x73), (len(actual) - 513, 513, 0x19)]),
+    for layer, probe, changes in (
+        (child, 17 * mib, [(509, 1027, 0x51), (17 * mib, 512, 0xbe)]),
+        (leaf, 1024, [(1024, 512, 0x73), (len(actual) - 513, 513, 0x19)]),
     ):
         for offset, length, value in changes:
             expected[offset:offset + length] = bytes([value]) * length
-        copied = overlay_generated_avhdx(layer, actual)
+        parent = actual.copy()
+        copied, bitmap_offset = overlay_generated_avhdx(layer, actual)
         if actual != expected:
             first = next(i for i, (a, b) in enumerate(zip(actual, expected)) if a != b)
             raise AssertionError(f"{layer.name} independent overlay mismatch at {first}")
         print(f"PASS independent {layer.name} full {len(actual)} bytes, "
               f"{copied} sectors supplied by layer, sha256={hashlib.sha256(actual).hexdigest()}",
               flush=True)
+        check_avhdx_inheritance(managed, layer, root, bitmap_offset, probe, parent, expected, copied)
     if any(sha(path) != digest for path, digest in hashes.items()):
         raise AssertionError("Independent chain verification changed a fixture")
     print("PASS independent AVHDX base, child and leaf hashes unchanged", flush=True)
@@ -365,7 +413,7 @@ def main(qemu, probe, fat, editor, fixtures, native_reader):
 
         verify_ntfs(qemu, fixtures, root)
         verify_advanced_vhdx(native_reader, fixtures, root)
-        verify_avhdx_chain(qemu, fixtures, root)
+        verify_avhdx_chain(qemu, managed, fixtures, root)
         verify_large_vhdx(qemu, managed, native_reader, root)
 
 if __name__ == "__main__":
