@@ -157,6 +157,8 @@ internal static partial class Program
     private static void NtfsRoundTrip(string image, bool gpt)
     {
         const string dir = "Reports";
+        const string survivor = @"Reports\KEEP.TXT";
+        const string audit = survivor + ":Audit";
         const string file = @"Reports\Unicode-שלום-данные.bin";
         byte[] payload = new byte[MiB + 333];
         new Random(931).NextBytes(payload);
@@ -197,11 +199,11 @@ internal static partial class Program
                     Hash(input) == Convert.ToHexString(SHA256.HashData(replacement)),
                     "NTFS replacement readback mismatch");
             fs.DeleteFile(file);
-            using (var marker = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Create, FileAccess.Write))
-                marker.Write("old"u8);
-            using (var ads = fs.OpenFile(@"Reports\KEEP.TXT:Audit", FileMode.Create, FileAccess.Write))
+            using (var marker = fs.OpenFile(survivor, FileMode.Create, FileAccess.Write))
+                marker.Write(payload.AsSpan(0, 256));
+            using (var ads = fs.OpenFile(audit, FileMode.Create, FileAccess.Write))
                 ads.Write("iso-wcx-stream"u8);
-            using var keep = fs.OpenFile(@"Reports\KEEP.TXT", FileMode.Truncate, FileAccess.Write);
+            using var keep = fs.OpenFile(survivor, FileMode.Truncate, FileAccess.Write);
             keep.Write(replacement);
         }
         using (var disk = Open(image, FileAccess.Read))
@@ -209,15 +211,20 @@ internal static partial class Program
         using (var fs = new NtfsFileSystem(volume))
         {
             Require(!fs.FileExists(file), "NTFS deletion not persistent");
-            Require(fs.GetAlternateDataStreams(@"Reports\KEEP.TXT").Contains("Audit"),
+            Require(fs.GetAlternateDataStreams(survivor).Contains("Audit"),
                 "NTFS named stream disappeared");
-            using (var ads = fs.OpenFile(@"Reports\KEEP.TXT:Audit", FileMode.Open, FileAccess.Read))
+            using (var ads = fs.OpenFile(audit, FileMode.Open, FileAccess.Read))
                 Require(Hash(ads) == Convert.ToHexString(SHA256.HashData("iso-wcx-stream"u8)),
                     "NTFS named stream changed after default stream replacement");
-            using var input = fs.OpenFile, FileMode.Open, FileAccess.Read);
-            Require(Hash(input) == Convert.ToHexString(SHA256.HashData(replacement)), "NTFS surviving file mismatch");
+            // Reopen the unnamed stream after reading Audit. Check truncation and
+            // exact bytes independently of the named stream's hash.
+            using var input = fs.OpenFile(survivor, FileMode.Open, FileAccess.Read);
+            Require(input.Length == replacement.Length, "NTFS default stream length mismatch");
+            byte[] actual = new byte[replacement.Length];
+            input.ReadExactly(actual);
+            Require(actual.AsSpan().SequenceEqual(replacement), "NTFS surviving file mismatch");
         }
-        Console.WriteLine($"PASS NTFS {(gpt ? "GPT" : "MBR")} {Path.GetFileName(image)} Unicode create/replace/delete/reopen");
+        Console.WriteLine($"PASS NTFS {(gpt ? "GPT" : "MBR")} {Path.GetFileName(image)} Unicode create/replace/delete/reopen, default stream and Audit bytes preserved");
     }
 
     private static void SelfTest(string root)
