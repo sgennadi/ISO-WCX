@@ -13,22 +13,33 @@
 #include <string>
 
 int main(int argc,char** argv) {
-    if(argc==4 && std::string(argv[1])=="--compare-4kn") {
+    if(argc==4 && (std::string(argv[1])=="--compare-4kn" ||
+                   std::string(argv[1])=="--compare-5gib")) {
+        const bool large=std::string(argv[1])=="--compare-5gib";
+        constexpr std::uint64_t mib=1024u*1024u;
+        const auto capacity=large ? 5120*mib : 128*mib;
         try {
             iso_wcx::VirtualDiskReader disk{std::filesystem::path(argv[2])};
             std::ifstream reference(argv[3],std::ios::binary);
             if(!reference || disk.format()!=iso_wcx::VirtualDiskFormat::vhdx ||
-               disk.logical_sector_size()!=4096 || disk.size()!=128u*1024u*1024u)
-                throw std::runtime_error("unexpected 4Kn fixture geometry or reference");
+               disk.logical_sector_size()!=(large ? 512u : 4096u) || disk.size()!=capacity)
+                throw std::runtime_error("unexpected VHDX fixture geometry or reference");
             std::vector<std::uint8_t> expected(1024u*1024u);
             for(std::uint64_t pos=0; pos<disk.size(); pos+=expected.size()) {
                 if(!reference.read(reinterpret_cast<char*>(expected.data()),
-                                   static_cast<std::streamsize>(expected.size())) ||
-                   disk.read(pos,expected.size())!=expected)
-                    throw std::runtime_error("4Kn mismatch in chunk starting at "+std::to_string(pos));
+                                   static_cast<std::streamsize>(expected.size())))
+                    throw std::runtime_error("short VHDX reference");
+                const auto actual=disk.read(pos,expected.size());
+                if(actual.size()!=expected.size())
+                    throw std::runtime_error("short native VHDX read");
+                const auto diff=std::mismatch(expected.begin(),expected.end(),actual.begin());
+                if(diff.first!=expected.end()) {
+                    const auto offset=pos+static_cast<std::uint64_t>(diff.first-expected.begin());
+                    throw std::runtime_error("byte mismatch at "+std::to_string(offset));
+                }
             }
             if(reference.peek()!=std::char_traits<char>::eof() || reference.bad())
-                throw std::runtime_error("unexpected 4Kn reference tail");
+                throw std::runtime_error("unexpected VHDX reference tail");
             return 0;
         } catch(const std::exception& error) {
             std::cerr<<"VHDX compare: "<<error.what()<<"\n";

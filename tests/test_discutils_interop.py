@@ -94,6 +94,29 @@ def verify_ntfs(qemu, fixtures, root):
         decoded.unlink()
 
 
+def compare_large_native(native_reader, image, raw, decoded, capacity):
+    # Both references have already passed the whole-image hash check.
+    # Corrupt only the disposable QEMU output, leaving the source intact.
+    before = sha(image)
+    run(native_reader, "--compare-5gib", image, raw)
+    with decoded.open("r+b") as stream:
+        stream.seek(capacity - 1)
+        last = stream.read(1)
+        if last != b"\x77":
+            raise AssertionError("Unexpected last byte in decoded VHDX")
+        stream.seek(capacity - 1)
+        stream.write(b"\x76")
+    result = subprocess.run([native_reader, "--compare-5gib", image, decoded],
+                            capture_output=True, timeout=180)
+    diagnostic = f"VHDX compare: byte mismatch at {capacity - 1}".encode()
+    if result.returncode != 1 or result.stderr.strip() != diagnostic:
+        raise AssertionError(f"Wrong final-byte comparison result: {result!r}")
+    if sha(image) != before:
+        raise AssertionError("Native comparison modified the 5-GiB VHDX")
+    print(f"PASS native full {capacity} bytes, final-byte mismatch at {capacity - 1}, "
+          "source unchanged", flush=True)
+
+
 def verify_large_vhdx(qemu, managed, native_reader, root):
     """Cross the 32-bit byte-offset boundary without allocating a dense disk."""
     gib = 1024 ** 3
@@ -135,6 +158,7 @@ def verify_large_vhdx(qemu, managed, native_reader, root):
     expected = sha(raw)
     if decoded.stat().st_size != capacity or sha(decoded) != expected:
         raise AssertionError("Large VHDX independent whole-disk SHA256 mismatch")
+    compare_large_native(native_reader, image, raw, decoded, capacity)
     print(f"PASS 5-GiB dynamic VHDX: DiscUtils write, native read, QEMU "
           f"complete logical SHA256={expected}; physical={image.stat().st_size}",
           flush=True)

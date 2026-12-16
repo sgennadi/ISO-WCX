@@ -67,7 +67,7 @@ yet a greater-than-4-GiB filesystem file or native dynamic VHDX write test.
 All six jobs including the large regression passed in
 https://github.com/sgennadi/ISO-WCX/actions/runs/49511791215
 
-## Next independent checks
+## Independent checks on generated images
 
 - Generate fixed and dynamic 128 MiB VHDX disks with 4096-byte logical sectors.
   Reopen and edit across sector and block boundaries. Compare every logical
@@ -79,5 +79,15 @@ https://github.com/sgennadi/ISO-WCX/actions/runs/49511791215
 - Preserve a named NTFS data stream across default-stream truncation in both
   GPT and MBR fixtures. Check it independently with ntfscat.
 
-These cases require their own CI results. No automatic parent discovery is
-added to WCX. Only the generated fixtures use the library chain resolver.
+All six jobs passed on PR head c85a592e in
+https://github.com/sgennadi/ISO-WCX/actions/runs/49696024941.
+The native reader compared both 128 MiB images byte for byte. The 5 GiB
+test in that run used native spot checks and a complete QEMU logical hash.
+Only generated fixtures use the library chain resolver.
+
+## Extended native comparison
+
+The Linux test now also compares the entire 5 GiB VHDX against the Python
+reference in 1 MiB chunks. After the QEMU hash check it changes just the
+last byte of the disposable decoded RAW copy. The native comparison must
+report offset 5368709119 and leave the VHDX hash unchanged.
