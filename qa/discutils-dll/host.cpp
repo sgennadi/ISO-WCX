@@ -228,9 +228,9 @@ int32_t __cdecl onProgress(uint32_t phase,uint64_t done,uint64_t total,intptr_t 
     return phase==state.cancelPhase && done>0 ? 1 : 0;
 }
 int32_t streamEdit(du_edit_copy_file_fn fn,const fs::path& source,const fs::path& dest,
-    uint32_t kind,const std::wstring& guest,const fs::path& payload,ProgressState& state) {
+    uint32_t kind,const std::wstring& guest,const fs::path& payload,ProgressState& state,uint32_t partition=0) {
     auto s=fs::absolute(source).wstring(),d=fs::absolute(dest).wstring(),p=fs::absolute(payload).wstring();
-    return fn(u16(s),units(s),u16(d),units(d),0,kind,u16(guest),units(guest),
+    return fn(u16(s),units(s),u16(d),units(d),partition,kind,u16(guest),units(guest),
         u16(p),units(p),onProgress,reinterpret_cast<intptr_t>(&state));
 }
 void verifyStreaming(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,
@@ -287,6 +287,19 @@ void verifyLargeNtfs(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,co
     auto source=root/L"ntfs-large.vhdx",output=root/L"large-result.vhdx",payload=root/L"large-payload.bin";
     require(fs::space(root).available>=10ull*1024*MiB,"large NTFS fixture needs 10 GiB free");
     std::wstring target=L"OVER4G.BIN";
+    uint64_t probe=0,marker=0;
+    uint32_t count=0,partition=UINT32_MAX;
+    require(disk.openPath(source,&probe)==DU_OK && api.count(probe,&count)==DU_OK,"large fixture partition count");
+    for(uint32_t i=0;i<count;++i) {
+        if(api.mount(probe,i,1)!=DU_OK) continue;
+        if(api.size(probe,u16(L"KEEP.TXT"),units(L"KEEP.TXT"),&marker)==DU_OK && marker==8) {
+            require(partition==UINT32_MAX,"ambiguous large NTFS fixture");
+            partition=i;
+        }
+        require(api.unmount(probe)==DU_OK,"large fixture unmount");
+    }
+    require(partition!=UINT32_MAX && disk.close(probe)==DU_OK,"large NTFS partition selection");
+    std::cout<<"Large NTFS selected partition "<<partition<<" of "<<count<<"\n";
     std::vector<uint8_t> expected(MiB),actual(MiB);
     {
         std::ofstream out(payload,std::ios::binary);
@@ -300,13 +313,13 @@ void verifyLargeNtfs(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,co
     require(fs::file_size(payload)==bytes,"large payload exact size");
     const auto start=std::chrono::steady_clock::now();
     ProgressState finished;
-    auto result=streamEdit(fn,source,output,1,target,payload,finished);
+    auto result=streamEdit(fn,source,output,1,target,payload,finished,partition);
     if(result!=DU_OK) throw std::runtime_error("large NTFS edit status="+std::to_string(result)+
         " phase="+std::to_string(finished.phase)+" offset="+std::to_string(finished.done));
     require(finished.valid && finished.phase==3 && finished.done==bytes && finished.total==bytes,
         "large NTFS 64-bit progress");
     uint64_t id=0,n=0;
-    require(disk.openPath(output,&id)==DU_OK && api.mount(id,0,1)==DU_OK,"large NTFS reopen");
+    require(disk.openPath(output,&id)==DU_OK && api.mount(id,partition,1)==DU_OK,"large NTFS reopen");
     require(api.size(id,u16(target),units(target),&n)==DU_OK && n==bytes,"large NTFS file size");
     file(api,id,L"KEEP.TXT","original");
     for(uint64_t pos=0;pos<bytes;pos+=MiB) {
@@ -319,7 +332,7 @@ void verifyLargeNtfs(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,co
     require(api.read(id,u16(target),units(target),bytes,nullptr,0)==DU_OK,"large NTFS EOF");
     require(api.read(id,u16(target),units(target),bytes,actual.data(),1)==DU_RANGE,"large NTFS bounds");
     require(disk.close(id)==DU_OK,"large NTFS close");
-    require(disk.openPath(source,&id)==DU_OK && api.mount(id,0,1)==DU_OK,"large NTFS original reopen");
+    require(disk.openPath(source,&id)==DU_OK && api.mount(id,partition,1)==DU_OK,"large NTFS original reopen");
     require(api.size(id,u16(target),units(target),&n)==DU_NOT_FOUND,"large NTFS original unchanged");
     file(api,id,L"KEEP.TXT","original");
     require(disk.close(id)==DU_OK,"large NTFS original close");

@@ -202,3 +202,8 @@ the complete payload before publication; the C++ host reopens and compares
 every byte, checks EOF and the original file, and reports elapsed wall time.
 Both architectures must run the test without a skipped low-space fallback.
 The original fixture is included in the workflow's physical SHA-256 check.
+
+The first large-file run failed on both architectures at 30,408,704 bytes.
+The fixture now explicitly formats the largest GPT partition and asserts
+that it exceeds 5 GiB, rather than assuming the first GPT entry is data.
+The native host selects the partition containing the unique fixture marker.

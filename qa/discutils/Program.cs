@@ -271,7 +271,10 @@ internal static partial class Program
         Create(image, "dynamic", 6L * 1024 * 1024 * 1024, disk =>
         {
             var table = GuidPartitionTable.Initialize(disk, WellKnownPartitionType.WindowsNtfs);
-            var part = table.Partitions[0];
+            // Larger GPT disks can receive a separate Microsoft reserved partition.
+            var part = table.Partitions.OrderByDescending(x => x.SectorCount).First();
+            Require(part.SectorCount * 512L > 5L * 1024 * 1024 * 1024, "NTFS fixture partition too small");
+            Console.WriteLine($"Large NTFS partition: {part.SectorCount} sectors, {table.Partitions.Count} partitions");
             using var volume = part.Open();
             using var fs = NtfsFileSystem.Format(volume, "WCXLARGE",
                 disk.Geometry ?? disk.BiosGeometry, part.FirstSector, part.SectorCount);
