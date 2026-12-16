@@ -1,6 +1,6 @@
-# ISO-WCX v0.21.8 Core and guarded ISO/WIM/UDF Preview notes
+# ISO-WCX v0.21.9 Core and guarded ISO/WIM/UDF Preview notes
 
-The v0.21.8 candidate extends physical partition-offset ISO growth to a strictly validated adjacent hidden EFI partition. The complete moved ESP and trailer are verified byte-for-byte, and the artificial 256 MiB growth limit is removed. Other validated F5, F7, Delete and relocation profiles remain available. Direct verified Update introduced in v0.21.6 remains available on supported layouts. Exact Dell T560 media, USB/HDD boot and Secure Boot are not certified. ESD/SWM remain read-only. Earlier notes describe historical versions.
+The v0.21.9 candidate adds one verified GRUB2 executable MBR layout to the supported appended-ESP growth path. The structure report includes the SHA-256 of the first 432 bytes. A matching prefix alone cannot authorize a write. WIM progress shutdown now handles synchronous Windows messages during the worker join. Earlier ISO, WIM and Update features are retained. Actual Dell T560 media and Secure Boot remain unverified. ESD/SWM remain read-only. Earlier notes describe historical versions.
 
 Modern Total Commander WCX plugin with a Stable installation channel and explicitly restricted ISO/WIM/UDF editing. The repository does not authorize redistribution of the legacy ISO.WCX 1.7.6 sources; see PROVENANCE.md. Built with CMake and Visual Studio 2026, MSVC C++26 draft (Windows Win32/x64).
 
