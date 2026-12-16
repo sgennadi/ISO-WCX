@@ -73,6 +73,89 @@ void verify(const Api& api, const fs::path& image,const fs::path& raw,uint32_t e
     std::cout<<"PASS "<<cap<<" logical bytes, sector="<<sector<<" ms="
              <<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count()<<'\n';
 }
+struct FsApi {
+    du_partition_count_fn count;
+    du_fs_mount_fn mount;
+    du_fs_unmount_fn unmount;
+    du_fs_list_fn list;
+    du_fs_file_size_fn size;
+    du_fs_file_read_fn read;
+};
+const uint16_t* u16(const std::wstring& s) { return reinterpret_cast<const uint16_t*>(s.data()); }
+uint32_t units(const std::wstring& s) { return static_cast<uint32_t>(s.size()); }
+std::vector<std::wstring> names(const FsApi& api,uint64_t id,const std::wstring& path,uint32_t dirs) {
+    uint32_t n=0;
+    auto status=api.list(id,u16(path),units(path),dirs,nullptr,0,&n);
+    if(n==0) { require(status==DU_OK,"empty dir"); return {}; }
+    require(status==DU_BUFFER_SMALL && n<1024*1024,"list size");
+    std::vector<uint16_t> buffer(n,0xffff);
+    uint32_t actual=0;
+    require(api.list(id,u16(path),units(path),dirs,buffer.data(),n-1,&actual)==DU_BUFFER_SMALL
+        && actual==n && buffer.front()==0xffff,"list no partial output");
+    require(api.list(id,u16(path),units(path),dirs,buffer.data(),n,&actual)==DU_OK && n==actual,"list");
+    std::vector<std::wstring> out;
+    for(size_t i=0;i<buffer.size();) {
+        auto end=std::find(buffer.begin()+i,buffer.end(),0);
+        require(end!=buffer.end() && end!=buffer.begin()+i,"list terminator");
+        out.emplace_back(buffer.begin()+i,end);
+        i=static_cast<size_t>(end-buffer.begin())+1;
+    }
+    return out;
+}
+void contains(const std::vector<std::wstring>& ns,const std::wstring& name) {
+    require(std::find(ns.begin(),ns.end(),name)!=ns.end(),"expected listing entry");
+}
+void file(const FsApi& api,uint64_t id,const std::wstring& path,const std::string& expected) {
+    uint64_t bytes=0;
+    require(api.size(id,u16(path),units(path),&bytes)==DU_OK && bytes==expected.size(),"file size");
+    std::vector<uint8_t> buffer(expected.size());
+    require(api.read(id,u16(path),units(path),0,buffer.data(),static_cast<uint32_t>(buffer.size()))==DU_OK,"file read");
+    require(std::string(buffer.begin(),buffer.end())==expected,"file content");
+    require(api.read(id,u16(path),units(path),bytes,buffer.data(),1)==DU_RANGE,"file bounds");
+    require(api.read(id,u16(path),units(path),UINT64_MAX,buffer.data(),1)==DU_RANGE,"file overflow");
+    require(api.read(id,u16(path),units(path),bytes,nullptr,0)==DU_OK,"file EOF");
+    if(bytes>4) {
+        require(api.read(id,u16(path),units(path),1,buffer.data(),3)==DU_OK,"partial read");
+        require(std::string(buffer.begin(),buffer.begin()+3)==expected.substr(1,3),"partial bytes");
+    }
+}
+void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,const std::string& fat) {
+    uint64_t id=0;
+    require(disk.openPath(path,&id)==DU_OK,"FS disk open");
+    uint32_t count=0;
+    require(api.count(id,&count)==DU_OK && count==1,"partition count");
+    require(api.mount(id,count,kind)==DU_RANGE,"bad partition refusal");
+    require(api.mount(id,0,3-kind)==DU_UNSUPPORTED,"wrong filesystem refusal");
+    require(api.mount(id,0,kind)==DU_OK,"select filesystem");
+    require(api.mount(id,0,kind)==DU_BUSY,"duplicate select");
+    if(kind==1) {
+        contains(names(api,id,L"",1),L"Reports");
+        auto entries=names(api,id,L"Reports",0);
+        contains(entries,L"KEEP.TXT");
+        contains(entries,L"\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt");
+        file(api,id,L"Reports\\KEEP.TXT",u8"Independent NTFS edit: \u05e9\u05dc\u05d5\u05dd \u0434\u0430\u043d\u043d\u044b\u0435");
+        file(api,id,L"Reports\\\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt","native DLL Unicode");
+    } else {
+        contains(names(api,id,L"",1),L"TESTDIR");
+        auto entries=names(api,id,L"",0);
+        contains(entries,L"README.TXT");
+        contains(entries,L"Long Filename.txt");
+        std::string content;
+        for(int j=0;j<48;++j) content+="Hello from "+fat+"!\n";
+        file(api,id,L"README.TXT",content);
+        file(api,id,L"Long Filename.txt","VFAT-"+fat);
+        file(api,id,L"TESTDIR\\NESTED.TXT","nested-"+fat);
+    }
+    uint64_t bytes=9;
+    std::wstring missing=L"not-present.txt", traversal=L"..\\KEEP.TXT";
+    require(api.size(id,u16(missing),units(missing),&bytes)==DU_NOT_FOUND && bytes==0,"missing file");
+    require(api.size(id,u16(traversal),units(traversal),&bytes)==DU_INVALID,"guest traversal");
+    require(api.unmount(id)==DU_OK && api.unmount(id)==DU_NOT_FOUND,"unmount");
+    require(api.mount(id,0,kind)==DU_OK,"reselect");
+    require(disk.close(id)==DU_OK,"close selected filesystem");
+    require(api.count(id,&count)==DU_UNKNOWN_HANDLE,"closed disk token");
+    std::cout<<"PASS filesystem "<<(kind==1?"NTFS GPT":fat)<<" listing, extraction, bounds, cleanup\n";
+}
 int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==3,"usage: HOST DLL FIXTURES");
@@ -80,9 +163,16 @@ int wmain(int argc,wchar_t** argv) {
         require(dll!=nullptr,"LoadLibraryExW");
         Api api{symbol<du_abi_version_fn>(dll,"du_abi_version"),symbol<du_open_read_fn>(dll,"du_open_read"),
             symbol<du_geometry_fn>(dll,"du_geometry"),symbol<du_read_fn>(dll,"du_read"),symbol<du_close_fn>(dll,"du_close")};
-        require(api.version()==1,"ABI version");
+        require(api.version()==2,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=argv[2];
+        FsApi fileApi{symbol<du_partition_count_fn>(dll,"du_partition_count"),
+            symbol<du_fs_mount_fn>(dll,"du_fs_mount"),symbol<du_fs_unmount_fn>(dll,"du_fs_unmount"),
+            symbol<du_fs_list_fn>(dll,"du_fs_list"),symbol<du_fs_file_size_fn>(dll,"du_fs_file_size"),
+            symbol<du_fs_file_read_fn>(dll,"du_fs_file_read")};
+        verifyFs(api,fileApi,root/L"ntfs-gpt.vhdx",1,"");
+        verifyFs(api,fileApi,root/L"fat16.vhdx",2,"fat16");
+        verifyFs(api,fileApi,root/L"fat32.vhdx",2,"fat32");
         for(auto mode:{L"fixed",L"dynamic"}) {
             auto stem=std::wstring(L"vhdx-")+mode;
             verify(api,root/(stem+L".vhdx"),root/(stem+L".raw"),512);

@@ -5,7 +5,7 @@ using DiscUtils.Streams;
 using VImage = DiscUtils.Vhdx.DiskImageFile;
 using VDisk = DiscUtils.Vhdx.Disk;
 
-internal static unsafe class Exports
+internal static unsafe partial class Exports
 {
     private const int Ok = 0, Invalid = 1, Io = 2, Unsupported = 3, UnknownHandle = 4, Range = 5;
     private const int MaxRead = 16 * 1024 * 1024;
@@ -15,15 +15,23 @@ internal static unsafe class Exports
     private sealed class Entry(FileStream file, VImage image, VDisk disk) : IDisposable
     {
         internal VDisk Disk { get; } = disk;
+        internal Stream? Volume;
+        internal DiscUtils.DiscFileSystem? Fs;
+        internal void Unmount()
+        {
+            var fs = Fs; var volume = Volume;
+            Fs = null; Volume = null;
+            try { fs?.Dispose(); } finally { volume?.Dispose(); }
+        }
         public void Dispose()
         {
-            try { Disk.Dispose(); }
-            finally { try { image.Dispose(); } finally { file.Dispose(); } }
+            try { Unmount(); }
+            finally { try { Disk.Dispose(); } finally { try { image.Dispose(); } finally { file.Dispose(); } } }
         }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "du_abi_version", CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static uint AbiVersion() => 1;
+    public static uint AbiVersion() => 2;
 
     [UnmanagedCallersOnly(EntryPoint = "du_open_read", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Open(ushort* path, uint chars, ulong* handle)

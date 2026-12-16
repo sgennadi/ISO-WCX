@@ -77,6 +77,15 @@ jobs:
           & ./probe-aot/DiscUtilsProbe.exe selftest ./aot-fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Generate independent FAT16/FAT32 VHDX fixtures
+        shell: pwsh
+        run: |
+          python qa/discutils-dll/make_fat_fixtures.py ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in @('fat16','fat32')) {
+            & ./probe-aot/DiscUtilsProbe.exe create "./aot-fixtures/$kind.raw" "./aot-fixtures/$kind.vhdx" dynamic
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Publish native shared DLL
         run: dotnet publish qa/discutils-dll/DiscUtilsNative.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o discutils-native
       - name: Compile C++ ABI host

@@ -108,3 +108,19 @@ https://learn.microsoft.com/dotnet/core/deploying/native-aot/libraries
 A future TC integration must keep the DLL loaded until host process exit
 or use a separate worker process. No in-place DLL update while loaded.
 The artifact is test-only; success requires both native host jobs to pass.
+
+
+## Native ABI v2: read-only filesystem access
+
+The v1 native Windows DLL jobs both passed in
+https://github.com/sgennadi/ISO-WCX/actions/runs/49785772314
+(x64 1,410,560 bytes; x86 1,212,416 bytes).
+
+ABI v2 adds explicit zero-based partition selection, NTFS/FAT detection,
+directory listing with caller-owned UTF-16 output, file length and bounded
+file extraction. Each disk session owns at most one guest filesystem and
+automatically releases it on close. No Windows volume mount, host device,
+write access, ADS access or automatic parent lookup is added. CI tests
+NTFS GPT Unicode file names plus independently authored FAT16/FAT32
+layouts, including a fragmented file and nested paths. Physical source
+hashes must remain unchanged; this is not yet production TC integration.

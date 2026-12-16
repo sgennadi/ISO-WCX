@@ -203,8 +203,12 @@ internal static partial class Program
                 marker.Write(payload.AsSpan(0, 256));
             using (var ads = fs.OpenFile(audit, FileMode.Create, FileAccess.Write))
                 ads.Write("iso-wcx-stream"u8);
-            using var keep = fs.OpenFile(survivor, FileMode.Truncate, FileAccess.Write);
-            keep.Write(replacement);
+            using (var keep = fs.OpenFile(survivor, FileMode.Truncate, FileAccess.Write))
+                keep.Write(replacement);
+            if (gpt) {
+                using var unicode = fs.OpenFile(@"Reports\שלום-данные.txt", FileMode.Create, FileAccess.Write);
+                unicode.Write("native DLL Unicode"u8);
+            }
         }
         using (var disk = Open(image, FileAccess.Read))
         using (var volume = disk.Partitions!.Partitions[0].Open())
