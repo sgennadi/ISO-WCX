@@ -129,3 +129,15 @@ The first ABI v2 run passed NTFS on both architectures, but FAT root listing
 failed. The upstream FAT DirectoryExists implementation recognizes its root
 as an empty string, not a backslash. Normalize to the empty guest path and
 retain the same independent FAT assertions; log the exact status on failure.
+
+The corrected ABI v2 x86/x64 jobs passed NTFS GPT, FAT16 and FAT32,
+full file extraction, cleanup and unchanged physical SHA256 in
+https://github.com/sgennadi/ISO-WCX/actions/runs/49851040299.
+
+## Additional disk formats via the same ABI
+
+Extend read-only open to fixed/dynamic VHD and VDI, plus binary embedded-
+descriptor VMDK. Explicit layers prohibit differencing VHD/VDI and the
+VMDK stream constructor rejects external extents and parent chains.
+The native host now compares all generated logical bytes and exercises
+NTFS MBR on VHD as well. No writing or production dispatch is enabled.

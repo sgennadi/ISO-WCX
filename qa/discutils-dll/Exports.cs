@@ -1,6 +1,7 @@
-// Experimental native C ABI. Read-only regular VHDX files; no automatic parent lookup.
+// Experimental native C ABI. Read-only single-file virtual disks; no automatic parent lookup.
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using DiscUtils;
 using DiscUtils.Streams;
 using VImage = DiscUtils.Vhdx.DiskImageFile;
 using VDisk = DiscUtils.Vhdx.Disk;
@@ -12,9 +13,9 @@ internal static unsafe partial class Exports
     private static readonly object Gate = new();
     private static readonly Dictionary<ulong, Entry> Sessions = new();
     private static ulong next;
-    private sealed class Entry(FileStream file, VImage image, VDisk disk) : IDisposable
+    private sealed class Entry(FileStream file, IDisposable? image, VirtualDisk disk) : IDisposable
     {
-        internal VDisk Disk { get; } = disk;
+        internal VirtualDisk Disk { get; } = disk;
         internal Stream? Volume;
         internal DiscUtils.DiscFileSystem? Fs;
         internal void Unmount()
@@ -26,7 +27,7 @@ internal static unsafe partial class Exports
         public void Dispose()
         {
             try { Unmount(); }
-            finally { try { Disk.Dispose(); } finally { try { image.Dispose(); } finally { file.Dispose(); } } }
+            finally { try { Disk.Dispose(); } finally { try { image?.Dispose(); } finally { file.Dispose(); } } }
         }
     }
 
@@ -40,8 +41,8 @@ internal static unsafe partial class Exports
         *handle = 0;
         if (path == null || chars == 0 || chars > 32767) return Invalid;
         FileStream? file = null;
-        VImage? image = null;
-        VDisk? disk = null;
+        IDisposable? image = null;
+        VirtualDisk? disk = null;
         try
         {
             string name = new((char*)path, 0, (int)chars);
@@ -49,13 +50,44 @@ internal static unsafe partial class Exports
             if (name.Contains('\0') || !Path.IsPathFullyQualified(name) ||
                 name.StartsWith(@"\\.\", StringComparison.Ordinal) ||
                 name.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-                name.AsSpan(2).Contains(':') ||
-                !Path.GetExtension(name).Equals(".vhdx", StringComparison.OrdinalIgnoreCase))
+                name.AsSpan(2).Contains(':'))
                 return Invalid;
+            string extension = Path.GetExtension(name).ToLowerInvariant();
+            if (extension is not (".vhdx" or ".vhd" or ".vdi" or ".vmdk")) return Invalid;
             file = new FileStream(name, FileMode.Open, FileAccess.Read, FileShare.Read);
-            image = new VImage(file, Ownership.None);
-            if (image.NeedsParent) return Unsupported;
-            disk = new VDisk(new[] { image }, Ownership.None);
+            switch (extension)
+            {
+                case ".vhdx":
+                    var vhdx = new VImage(file, Ownership.None);
+                    image = vhdx;
+                    if (vhdx.NeedsParent) return Unsupported;
+                    disk = new VDisk(new[] { vhdx }, Ownership.None);
+                    break;
+                case ".vhd":
+                    var vhd = new DiscUtils.Vhd.DiskImageFile(file, Ownership.None);
+                    image = vhd;
+                    if (vhd.NeedsParent) return Unsupported;
+                    disk = new DiscUtils.Vhd.Disk(new[] { vhd }, Ownership.None);
+                    break;
+                case ".vdi":
+                    var vdi = new DiscUtils.Vdi.DiskImageFile(file, Ownership.None);
+                    image = vdi;
+                    if (vdi.NeedsParent) return Unsupported;
+                    disk = new DiscUtils.Vdi.Disk(vdi);
+                    image = null; // the VDI disk owns this layer
+                    break;
+                case ".vmdk":
+                    // Only a binary embedded-descriptor stream, never a text
+                    // descriptor that can name external extents.
+                    Span<byte> magic = stackalloc byte[4];
+                    file.ReadExactly(magic);
+                    if (!magic.SequenceEqual("KDMV"u8)) return Unsupported;
+                    file.Position = 0;
+                    try { disk = new DiscUtils.Vmdk.Disk(file, Ownership.None); }
+                    catch (ArgumentException) { return Unsupported; }
+                    break;
+            }
+            if (disk == null) return Unsupported;
             if (disk.Content.Length <= 0 || (disk.BlockSize != 512 && disk.BlockSize != 4096))
                 return Unsupported;
             lock (Gate)

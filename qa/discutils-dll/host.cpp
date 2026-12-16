@@ -119,7 +119,7 @@ void file(const FsApi& api,uint64_t id,const std::wstring& path,const std::strin
         require(std::string(buffer.begin(),buffer.begin()+3)==expected.substr(1,3),"partial bytes");
     }
 }
-void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,const std::string& fat) {
+void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,const std::string& fat,bool gpt=true) {
     uint64_t id=0;
     require(disk.openPath(path,&id)==DU_OK,"FS disk open");
     uint32_t count=0;
@@ -132,9 +132,9 @@ void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kin
         contains(names(api,id,L"",1),L"Reports");
         auto entries=names(api,id,L"Reports",0);
         contains(entries,L"KEEP.TXT");
-        contains(entries,L"\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt");
+        if(gpt) contains(entries,L"\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt");
         file(api,id,L"Reports\\KEEP.TXT",u8"Independent NTFS edit: \u05e9\u05dc\u05d5\u05dd \u0434\u0430\u043d\u043d\u044b\u0435");
-        file(api,id,L"Reports\\\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt","native DLL Unicode");
+        if(gpt) file(api,id,L"Reports\\\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt","native DLL Unicode");
     } else {
         contains(names(api,id,L"",1),L"TESTDIR");
         auto entries=names(api,id,L"",0);
@@ -154,7 +154,7 @@ void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kin
     require(api.mount(id,0,kind)==DU_OK,"reselect");
     require(disk.close(id)==DU_OK,"close selected filesystem");
     require(api.count(id,&count)==DU_UNKNOWN_HANDLE,"closed disk token");
-    std::cout<<"PASS filesystem "<<(kind==1?"NTFS GPT":fat)<<" listing, extraction, bounds, cleanup\n";
+    std::cout<<"PASS filesystem "<<(kind==1?(gpt?"NTFS GPT":"NTFS MBR"):fat)<<" listing, extraction, bounds, cleanup\n";
 }
 int wmain(int argc,wchar_t** argv) {
     try {
@@ -171,6 +171,7 @@ int wmain(int argc,wchar_t** argv) {
             symbol<du_fs_list_fn>(dll,"du_fs_list"),symbol<du_fs_file_size_fn>(dll,"du_fs_file_size"),
             symbol<du_fs_file_read_fn>(dll,"du_fs_file_read")};
         verifyFs(api,fileApi,root/L"ntfs-gpt.vhdx",1,"");
+        verifyFs(api,fileApi,root/L"ntfs-mbr.vhd",1,"",false);
         verifyFs(api,fileApi,root/L"fat16.vhdx",2,"fat16");
         verifyFs(api,fileApi,root/L"fat32.vhdx",2,"fat32");
         for(auto mode:{L"fixed",L"dynamic"}) {
@@ -178,6 +179,19 @@ int wmain(int argc,wchar_t** argv) {
             verify(api,root/(stem+L".vhdx"),root/(stem+L".raw"),512);
             verify(api,root/(std::wstring(L"4kn-")+mode+L".vhdx"),{},4096);
         }
+        for(auto ext:{L"vhd",L"vdi",L"vmdk"}) {
+            for(auto mode:{L"fixed",L"dynamic"}) {
+                if(std::wstring(ext)==L"vmdk" && std::wstring(mode)==L"fixed") continue;
+                auto stem=std::wstring(ext)+L"-"+mode;
+                verify(api,root/(stem+L"."+ext),root/(stem+L".raw"),512);
+            }
+        }
+        std::cout<<"PASS VHD/VDI fixed and dynamic, VMDK monolithic sparse logical bytes\n";
+        auto descriptor=root/L"external.vmdk";
+        { std::ofstream out(descriptor); out<<"# Disk DescriptorFile\nRW 1024 FLAT \"missing-flat.vmdk\" 0\n"; }
+        uint64_t descriptorId=42;
+        require(api.openPath(descriptor,&descriptorId)==DU_UNSUPPORTED && descriptorId==0,"external VMDK refusal");
+        fs::remove(descriptor);
         auto unicode=root/L"\u0414\u0438\u0441\u043a-\u05d1\u05d3\u05d9\u05e7\u05d4.vhdx";
         fs::copy_file(root/L"vhdx-dynamic.vhdx",unicode);
         verify(api,unicode,root/L"vhdx-dynamic.raw",512);

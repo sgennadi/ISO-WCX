@@ -101,7 +101,7 @@ jobs:
         run: |
           $dll = Get-Item ./discutils-native/DiscUtilsNative.dll
           $dll | Select-Object Name,Length
-          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -in '.vhdx','.avhdx' }
+          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -in '.vhdx','.avhdx','.vhd','.vdi','.vmdk' }
           $before = @{}
           foreach ($f in $fixtures) { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
           & ./build-native-host/Release/discutils_native_host.exe $dll.FullName ./aot-fixtures
