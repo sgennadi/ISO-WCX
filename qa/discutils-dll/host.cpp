@@ -210,6 +210,71 @@ void verifyEdits(const Api& disk,const FsApi& api,du_edit_copy_fn fn,
         require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"temporary output leaked");
     std::cout<<"PASS transactional "<<mode<<" add/replace/mkdir/delete/rmdir, reopen, refusal and cleanup\n";
 }
+struct ProgressState {
+    uint32_t phase=0, cancelPhase=0;
+    uint64_t done=0,total=0;
+    bool valid=true;
+};
+int32_t __cdecl onProgress(uint32_t phase,uint64_t done,uint64_t total,intptr_t context) {
+    auto& state=*reinterpret_cast<ProgressState*>(context);
+    if(phase<1 || phase>3 || done>total ||
+        (phase==state.phase && (done<state.done || total!=state.total)) ||
+        (phase!=state.phase && (phase!=state.phase+1 || done!=0 ||
+            (state.phase!=0 && state.done!=state.total)))) {
+        state.valid=false;
+        return 1;
+    }
+    state.phase=phase; state.done=done; state.total=total;
+    return phase==state.cancelPhase && done>0 ? 1 : 0;
+}
+int32_t streamEdit(du_edit_copy_file_fn fn,const fs::path& source,const fs::path& dest,
+    uint32_t kind,const std::wstring& guest,const fs::path& payload,ProgressState& state) {
+    auto s=fs::absolute(source).wstring(),d=fs::absolute(dest).wstring(),p=fs::absolute(payload).wstring();
+    return fn(u16(s),units(s),u16(d),units(d),0,kind,u16(guest),units(guest),
+        u16(p),units(p),onProgress,reinterpret_cast<intptr_t>(&state));
+}
+void verifyStreaming(const Api& disk,const FsApi& api,du_edit_copy_file_fn fn,
+    const fs::path& root,const fs::path& source,uint32_t kind,const std::string& label) {
+    constexpr uint64_t bytes=24*MiB+37;
+    auto payload=root/L"payload-\u0414\u0430\u043d\u043d\u044b\u0435.bin";
+    auto output=root/L"stream-result.vhdx";
+    std::wstring target=L"BIGFILE.BIN";
+    std::vector<uint8_t> expected(MiB),actual(MiB);
+    for(size_t i=0;i<expected.size();++i) expected[i]=static_cast<uint8_t>((i*19+7)%251);
+    {
+        std::ofstream out(payload,std::ios::binary);
+        for(uint64_t pos=0;pos<bytes;pos+=MiB) {
+            auto count=static_cast<std::streamsize>((std::min)(MiB,bytes-pos));
+            out.write(reinterpret_cast<const char*>(expected.data()),count);
+        }
+        require(static_cast<bool>(out),"payload creation");
+    }
+    for(uint32_t phase:{1u,2u,3u}) {
+        ProgressState cancelled; cancelled.cancelPhase=phase;
+        require(streamEdit(fn,source,output,kind,target,payload,cancelled)==DU_CANCELLED &&
+            cancelled.valid && cancelled.phase==phase && !fs::exists(output),"stream cancel rollback");
+        for(const auto& item:fs::directory_iterator(root))
+            require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"stream cancellation temp leak");
+    }
+    ProgressState finished;
+    require(streamEdit(fn,source,output,kind,target,payload,finished)==DU_OK &&
+        finished.valid && finished.phase==3 && finished.done==bytes && finished.total==bytes,"stream edit");
+    uint64_t id=0,n=0;
+    require(disk.openPath(output,&id)==DU_OK && api.mount(id,0,kind)==DU_OK,"stream result reopen");
+    require(api.size(id,u16(target),units(target),&n)==DU_OK && n==bytes,"stream result size");
+    for(uint64_t pos=0;pos<bytes;pos+=MiB) {
+        auto count=static_cast<uint32_t>((std::min)(MiB,bytes-pos));
+        require(api.read(id,u16(target),units(target),pos,actual.data(),count)==DU_OK,"stream result read");
+        require(std::equal(actual.begin(),actual.begin()+count,expected.begin()),"stream result bytes");
+    }
+    require(disk.close(id)==DU_OK,"stream result close");
+    uint64_t original=0;
+    require(disk.openPath(source,&original)==DU_OK && api.mount(original,0,kind)==DU_OK,"original reopen");
+    require(api.size(original,u16(target),units(target),&n)==DU_NOT_FOUND,"stream original unchanged");
+    require(disk.close(original)==DU_OK,"original close");
+    fs::remove(output); fs::remove(payload);
+    std::cout<<"PASS streaming "<<label<<" "<<bytes<<" bytes, all three progress phases, cancellation and exact readback\n";
+}
 int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==3,"usage: HOST DLL FIXTURES");
@@ -217,7 +282,7 @@ int wmain(int argc,wchar_t** argv) {
         require(dll!=nullptr,"LoadLibraryExW");
         Api api{symbol<du_abi_version_fn>(dll,"du_abi_version"),symbol<du_open_read_fn>(dll,"du_open_read"),
             symbol<du_geometry_fn>(dll,"du_geometry"),symbol<du_read_fn>(dll,"du_read"),symbol<du_close_fn>(dll,"du_close")};
-        require(api.version()==3,"ABI version");
+        require(api.version()==4,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=argv[2];
         FsApi fileApi{symbol<du_partition_count_fn>(dll,"du_partition_count"),
@@ -232,6 +297,9 @@ int wmain(int argc,wchar_t** argv) {
         verifyEdits(api,fileApi,editCopy,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyEdits(api,fileApi,editCopy,root,root/L"fat16.vhdx",2,"FAT16");
         verifyEdits(api,fileApi,editCopy,root,root/L"fat32.vhdx",2,"FAT32");
+        auto editFile=symbol<du_edit_copy_file_fn>(dll,"du_edit_copy_file");
+        verifyStreaming(api,fileApi,editFile,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
+        verifyStreaming(api,fileApi,editFile,root,root/L"fat32.vhdx",2,"FAT32");
         for(auto mode:{L"fixed",L"dynamic"}) {
             auto stem=std::wstring(L"vhdx-")+mode;
             verify(api,root/(stem+L".vhdx"),root/(stem+L".raw"),512);

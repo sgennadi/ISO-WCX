@@ -156,3 +156,19 @@ are bounded to 16 MiB for this ABI proof; no streaming, batch editing,
 power-loss guarantee, arbitrary filesystem integrity verification or TC
 production writer integration is claimed. CI exercises NTFS/FAT16/FAT32
 replace/add/mkdir/delete/rmdir, refusal and cleanup with unchanged originals.
+
+ABI v3 passed all six DiscUtils jobs:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49853058023.
+
+## ABI v4 streaming file input and cancellation
+
+du_edit_copy_file accepts a host file path rather than a caller-sized
+memory buffer. It retains a read-only sharing lock on payload and image,
+streams bounded 1 MiB chunks, uses 64-bit counters, and verifies every
+output byte before publishing a new destination. The optional synchronous
+C callback reports physical copy, guest write and verification progress;
+returning nonzero rolls back the temporary output in any phase.
+Native x86/x64 host tests 24 MiB + 37 bytes on NTFS and FAT32, with
+cancellation in each phase. The original in-memory API retains its 16 MiB
+limit. Real >4 GiB guest-file tests, multi-operation batch, sparse cloning,
+crash recovery and production TC integration remain separate tasks.
