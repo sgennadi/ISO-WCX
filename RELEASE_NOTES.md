@@ -13,4 +13,4 @@ Generated GRUB2 media passed optical and disk boots with SeaBIOS and OVMF after 
 
 ## Installation and publication
 
-After publication obtain ISO-WCX-v0.21.9.zip from https://github.com/sgennadi/ISO-WCX/releases/latest. Verify SHA256SUMS.txt and publisher signature where applicable. SHA-256 alone verifies integrity, not publisher identity. Earlier releases remain immutable. This candidate does not authorize publication.
+Open ISO-WCX-v0.21.9.zip directly in Total Commander or use Update on installations that accept unsigned releases. Verify the ZIP against SHA256SUMS.txt. This release is unsigned. Earlier releases remain unchanged.

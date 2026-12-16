@@ -11,10 +11,10 @@ on:
       - 'tools/verify-unsigned-v0213.py'
       - 'tools/verify-stable-v0219.py'
       - 'tools/verify-v0219-release-jobs.py'
-      - 'tools/verify-v0218-release-authorization.py'
-      - '.github/release-authorizations/v0.21.8.txt'
+      - 'tools/verify-v0219-release-authorization.py'
+      - '.github/release-authorizations/v0.21.9.txt'
       - '.github/workflows/publish-unsigned-v0213.yml'
-      - '.github/workflows/publish-unsigned-v0218.yml'
+      - '.github/workflows/publish-unsigned-v0219.yml'
       - '.github/workflows/stable-release.yml'
       - '.github/workflows/qa-live-update.yml'
       - '.github/workflows/qa-update-package-preflight.yml'
@@ -32,10 +32,10 @@ on:
       - 'tools/verify-unsigned-v0213.py'
       - 'tools/verify-stable-v0219.py'
       - 'tools/verify-v0219-release-jobs.py'
-      - 'tools/verify-v0218-release-authorization.py'
-      - '.github/release-authorizations/v0.21.8.txt'
+      - 'tools/verify-v0219-release-authorization.py'
+      - '.github/release-authorizations/v0.21.9.txt'
       - '.github/workflows/publish-unsigned-v0213.yml'
-      - '.github/workflows/publish-unsigned-v0218.yml'
+      - '.github/workflows/publish-unsigned-v0219.yml'
       - '.github/workflows/stable-release.yml'
       - '.github/workflows/qa-live-update.yml'
       - '.github/workflows/qa-update-package-preflight.yml'
@@ -102,7 +102,7 @@ jobs:
           python3 tests/test_release_candidate.py
           python3 tools/verify-stable-v0219.py --selftest
           python3 tools/verify-v0219-release-jobs.py --selftest
-          python3 tools/verify-v0218-release-authorization.py --selftest
+          python3 tools/verify-v0219-release-authorization.py --selftest
       - name: Run offline diagnostic analyzer tests
         run: python3 tests/test_telemetry_analysis.py
       - name: Analyze sanitized GitHub Issues for confirmed regressions
