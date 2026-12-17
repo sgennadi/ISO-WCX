@@ -436,6 +436,41 @@ int32_t invokeBatch(du_edit_batch_fn fn,const fs::path& source,const fs::path& d
     return fn(u16(s),units(s),u16(d),units(d),0,kind,ops.data(),static_cast<uint32_t>(ops.size()),
         batchProgress,reinterpret_cast<intptr_t>(&state),&failed);
 }
+struct ReplaceCollisionState {
+    BatchState progress;
+    fs::path backup;
+    bool injected=false;
+};
+
+int32_t __cdecl replaceCollisionProgress(uint32_t phase,uint32_t index,uint32_t count,
+    uint64_t done,uint64_t total,intptr_t context) {
+    auto& s=*reinterpret_cast<ReplaceCollisionState*>(context);
+    if(batchProgress(phase,index,count,done,total,reinterpret_cast<intptr_t>(&s.progress))) return 1;
+    if(phase==3 && !s.injected) {
+        HANDLE h=CreateFileW(s.backup.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h==INVALID_HANDLE_VALUE) return 1;
+        constexpr char marker[]="late-collision";
+        DWORD written=0;
+        s.injected=WriteFile(h,marker,sizeof(marker)-1,&written,nullptr) &&
+            written==sizeof(marker)-1;
+        CloseHandle(h);
+        if(!s.injected) return 1;
+    }
+    return 0;
+}
+bool equalPhysical(const fs::path& lhs,const fs::path& rhs) {
+    const auto size=fs::file_size(lhs);
+    if(size!=fs::file_size(rhs)) return false;
+    std::ifstream a(lhs,std::ios::binary),b(rhs,std::ios::binary);
+    std::vector<char> x(MiB),y(MiB);
+    for(uint64_t pos=0;pos<size;pos+=MiB) {
+        auto n=static_cast<std::streamsize>((std::min)(MiB,size-pos));
+        if(!a.read(x.data(),n)||!b.read(y.data(),n)||!std::equal(x.begin(),x.begin()+n,y.begin()))
+            return false;
+    }
+    return true;
+}
 void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,const fs::path& root) {
     auto base=fs::absolute(root/L"ntfs-gpt.vhdx"),src=fs::absolute(root/L"replace-input.vhdx"),
         stage=fs::absolute(root/L"replace-stage.vhdx"),backup=fs::absolute(root/L"replace-backup.vhdx"),
@@ -457,6 +492,40 @@ void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,co
         batchProgress,reinterpret_cast<intptr_t>(&cancelled));
     require(stopped.status==DU_CANCELLED && !fs::exists(stage) && !fs::exists(backup) &&
         fs::exists(src),"replace cancellation rollback");
+    require(equalPhysical(base,src),"cancelled original physical equality");
+    auto alias=root/L"replace-link.vhdx";
+    require(CreateHardLinkW(alias.c_str(),src.c_str(),nullptr)!=FALSE,"create source hardlink");
+    auto linked=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    require(linked.status!=DU_OK && !fs::exists(stage) && !fs::exists(backup),"hardlink source refusal");
+    require(fs::remove(alias),"delete source hardlink");
+    auto ads=src.wstring()+L":fixture";
+    {
+        HANDLE stream=CreateFileW(ads.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        require(stream!=INVALID_HANDLE_VALUE,"create named stream");
+        DWORD written=0;
+        BOOL ok=WriteFile(stream,"X",1,&written,nullptr);
+        CloseHandle(stream);
+        require(ok && written==1,"write named stream");
+    }
+    auto streamed=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    require(streamed.status!=DU_OK && !fs::exists(stage) && !fs::exists(backup),"named stream source refusal");
+    require(DeleteFileW(ads.c_str())!=FALSE,"remove named stream");
+    ReplaceCollisionState collision{};
+    collision.backup=backup;
+    auto conflicted=bridge::replace_batch(loaded,src,stage,backup,0,1,ops,
+        replaceCollisionProgress,reinterpret_cast<intptr_t>(&collision));
+    require(collision.injected && collision.progress.valid &&
+        conflicted.status!=DU_OK && !conflicted.published && conflicted.staged_retained &&
+        !conflicted.backup_retained && equalPhysical(base,src),"late backup conflict recovery");
+    {
+        std::ifstream existing(backup,std::ios::binary);
+        std::string marker;
+        existing>>marker;
+        require(marker=="late-collision","late collision file not overwritten");
+    }
+    verifyEditedFile(disk,api,stage,1,L"Reports\\KEEP.TXT","published bytes");
+    require(fs::remove(stage) && fs::remove(backup),"cleanup conflict recovery files");
+    std::cout<<"PASS hardlink, named stream, late backup collision and intact staged image\n";
     auto completed=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
     if(completed.status!=DU_OK) throw std::runtime_error("replace status="+
         std::to_string(completed.status)+" backup="+std::to_string(completed.backup_retained)+
@@ -464,16 +533,7 @@ void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,co
     require(completed.published && completed.backup_retained && !completed.staged_retained &&
         fs::exists(src) && fs::exists(backup) && !fs::exists(stage),"replace state");
     verifyEditedFile(disk,api,src,1,L"Reports\\KEEP.TXT","published bytes");
-    require(fs::file_size(base)==fs::file_size(backup),"replace backup size");
-    {
-        std::ifstream a(base,std::ios::binary),b(backup,std::ios::binary);
-        std::vector<char> x(MiB),y(MiB);
-        for(uint64_t pos=0;pos<fs::file_size(base);pos+=MiB) {
-            auto n=static_cast<std::streamsize>((std::min)(MiB,fs::file_size(base)-pos));
-            require(bool(a.read(x.data(),n)) && bool(b.read(y.data(),n)) &&
-                std::equal(x.begin(),x.begin()+n,y.begin()),"replace full backup equality");
-        }
-    }
+    require(equalPhysical(base,backup),"replace full backup equality");
     fs::remove(src); fs::remove(backup); fs::remove(payload);
     std::cout<<"PASS recoverable replacement, full backup equality, lock/collision/cancel refusal\n";
 }

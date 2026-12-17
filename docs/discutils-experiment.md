@@ -261,3 +261,8 @@ not a crash-atomic swap; a crash between renames can require manual restore.
 Trusted local directory, simple host attributes, no production dispatch,
 no owner/group/SACL or full host metadata preservation claim. CI checks
 backup byte equality, lock and collision refusal, and cancellation.
+
+Additional regression cases inject a competing backup name during guest
+verification (after preflight), check exact original bytes and the verified
+stage on refusal, and reject source hardlinks and NTFS named streams.
+These tests do not simulate a power cut between renames.
