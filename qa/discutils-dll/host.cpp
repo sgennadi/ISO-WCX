@@ -436,6 +436,47 @@ int32_t invokeBatch(du_edit_batch_fn fn,const fs::path& source,const fs::path& d
     return fn(u16(s),units(s),u16(d),units(d),0,kind,ops.data(),static_cast<uint32_t>(ops.size()),
         batchProgress,reinterpret_cast<intptr_t>(&state),&failed);
 }
+void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,const fs::path& root) {
+    auto base=fs::absolute(root/L"ntfs-gpt.vhdx"),src=fs::absolute(root/L"replace-input.vhdx"),
+        stage=fs::absolute(root/L"replace-stage.vhdx"),backup=fs::absolute(root/L"replace-backup.vhdx"),
+        payload=fs::absolute(root/L"replace-payload.bin");
+    require(fs::copy_file(base,src),"replace fixture copy");
+    { std::ofstream out(payload,std::ios::binary); out<<"published bytes"; require(bool(out),"replace payload"); }
+    std::vector<bridge::Operation> ops{{1,L"Reports\\KEEP.TXT",payload}};
+    { std::ofstream collision(backup,std::ios::binary); collision<<"sentinel"; }
+    auto rejected=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    require(rejected.status==DU_INVALID && !fs::exists(stage),"replace backup collision refusal");
+    fs::remove(backup);
+    HANDLE reader=CreateFileW(src.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    require(reader!=INVALID_HANDLE_VALUE,"replace external reader");
+    auto locked=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    CloseHandle(reader);
+    require(locked.status!=DU_OK && !fs::exists(stage) && !fs::exists(backup),"replace locked source refusal");
+    BatchState cancelled; cancelled.cancelPhase=3; cancelled.cancelIndex=0;
+    auto stopped=bridge::replace_batch(loaded,src,stage,backup,0,1,ops,
+        batchProgress,reinterpret_cast<intptr_t>(&cancelled));
+    require(stopped.status==DU_CANCELLED && !fs::exists(stage) && !fs::exists(backup) &&
+        fs::exists(src),"replace cancellation rollback");
+    auto completed=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    if(completed.status!=DU_OK) throw std::runtime_error("replace status="+
+        std::to_string(completed.status)+" backup="+std::to_string(completed.backup_retained)+
+        " stage="+std::to_string(completed.staged_retained));
+    require(completed.published && completed.backup_retained && !completed.staged_retained &&
+        fs::exists(src) && fs::exists(backup) && !fs::exists(stage),"replace state");
+    verifyEditedFile(disk,api,src,1,L"Reports\\KEEP.TXT","published bytes");
+    require(fs::file_size(base)==fs::file_size(backup),"replace backup size");
+    {
+        std::ifstream a(base,std::ios::binary),b(backup,std::ios::binary);
+        std::vector<char> x(MiB),y(MiB);
+        for(uint64_t pos=0;pos<fs::file_size(base);pos+=MiB) {
+            auto n=static_cast<std::streamsize>((std::min)(MiB,fs::file_size(base)-pos));
+            require(bool(a.read(x.data(),n)) && bool(b.read(y.data(),n)) &&
+                std::equal(x.begin(),x.begin()+n,y.begin()),"replace full backup equality");
+        }
+    }
+    fs::remove(src); fs::remove(backup); fs::remove(payload);
+    std::cout<<"PASS recoverable replacement, full backup equality, lock/collision/cancel refusal\n";
+}
 void verifyBatch(const Api& disk,const FsApi& api,du_edit_batch_fn fn,const fs::path& root,
     const fs::path& source,uint32_t kind,const std::string& label) {
     static_assert(sizeof(du_batch_operation)==16+2*sizeof(void*));
@@ -489,7 +530,7 @@ int wmain(int argc,wchar_t** argv) {
         Api api{loaded->version,loaded->open,loaded->geometry,loaded->read,loaded->close};
         require(api.version()==5,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
-        fs::path root=argv[2];
+        fs::path root=fs::canonical(argv[2]);
         FsApi fileApi{loaded->count,loaded->mount,loaded->unmount,loaded->list,loaded->size,loaded->file_read};
         {
             uint64_t stale=0;
@@ -531,6 +572,7 @@ int wmain(int argc,wchar_t** argv) {
         verifySparseClone(api,fileApi,editFile,root);
         verifyLargeNtfs(api,fileApi,editFile,root);
         auto batch=loaded->edit_batch;
+        verifyReplace(*loaded,api,fileApi,root);
         verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyBatch(api,fileApi,batch,root,root/L"fat16.vhdx",2,"FAT16");
         verifyBatch(api,fileApi,batch,root,root/L"fat32.vhdx",2,"FAT32");

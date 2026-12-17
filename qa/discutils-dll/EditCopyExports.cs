@@ -240,8 +240,11 @@ internal static unsafe partial class Exports
             string? folder = Path.GetDirectoryName(output);
             if (folder == null || !Directory.Exists(folder)) return Invalid;
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            // Deny competing writers for the entire transaction.
-            using var original = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read);
+            // Deny competing writers. Share deletion only to permit an outer Win32
+            // bridge guard with DELETE access (that guard itself denies other renames).
+            // Out-of-place calls still read the original open file handle.
+            using var original = new FileStream(input, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
             using (var image = new VImage(original, Ownership.None)) {
                 if (image.NeedsParent) return Unsupported;
             }

@@ -242,3 +242,22 @@ update manifest is enabled yet; signed package validation and safe original
 replacement must precede WCX write routing.
 The root CMake option ISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE defaults OFF;
 when enabled it compiles the bridge into iso_disc without changing dispatch.
+
+The C++ bridge passed all six CI jobs:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49977445720.
+
+## Recoverable publication prototype
+
+The bridge can hold a read/delete-access handle to the original with only
+read sharing, preventing competing writes and renames throughout staging.
+The DLL allows delete sharing on its read-only source handle to coexist
+with that guard. After successful verified batch editing, both file handles
+must be ordinary single-link files with no named streams; DACL is copied.
+Handle-based no-overwrite rename moves the original to an explicit sibling
+backup, then the verified stage to the original name. The backup is retained.
+On a publication conflict the original is restored only if its name is
+vacant; otherwise both recovery paths are retained and reported. This is
+not a crash-atomic swap; a crash between renames can require manual restore.
+Trusted local directory, simple host attributes, no production dispatch,
+no owner/group/SACL or full host metadata preservation claim. CI checks
+backup byte equality, lock and collision refusal, and cancellation.

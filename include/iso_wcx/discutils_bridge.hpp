@@ -59,5 +59,21 @@ int32_t edit_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& destination,uint32_t partition,uint32_t filesystem,
     const std::vector<Operation>& operations,du_batch_progress_fn callback,
     intptr_t context,uint32_t& failed_index);
+
+// Experimental recoverable publication. All paths must be distinct siblings
+// in a trusted local directory; backup and stage must not exist.
+// On success backup is retained; on publication failure the result reports
+// which recovery files remain. No path is ever overwritten by a rename.
+struct ReplaceResult {
+    int32_t status=DU_IO;
+    uint32_t failed_index=UINT32_MAX;
+    bool staged_retained=false;
+    bool backup_retained=false;
+    bool published=false;
+};
+ReplaceResult replace_batch(const Api& api,const std::filesystem::path& source,
+    const std::filesystem::path& stage,const std::filesystem::path& backup,
+    uint32_t partition,uint32_t filesystem,const std::vector<Operation>& operations,
+    du_batch_progress_fn callback=nullptr,intptr_t context=0);
 }
 #endif

@@ -2,8 +2,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <aclapi.h>
 #include <mutex>
 #include <type_traits>
+#include <cstddef>
+#include <cstring>
 
 namespace iso_wcx::discutils {
 namespace fs=std::filesystem;
@@ -118,5 +121,115 @@ int32_t edit_batch(const Api& api,const fs::path& source,const fs::path& destina
     return api.edit_batch(u16(src),units(src),u16(dst),units(dst),partition,filesystem,
         batch.data(),static_cast<uint32_t>(batch.size()),callback,context,&failed_index);
 }
+namespace {
+class FileGuard {
+public:
+    HANDLE handle=INVALID_HANDLE_VALUE;
+    FileGuard(const fs::path& path,DWORD access) noexcept {
+        handle=CreateFileW(path.c_str(),access,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    }
+    ~FileGuard(){ if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    FileGuard(const FileGuard&)=delete;
+    FileGuard& operator=(const FileGuard&)=delete;
+    bool plain() const noexcept {
+        if(handle==INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(handle,&info) || info.nNumberOfLinks!=1) return false;
+        constexpr DWORD allowed=FILE_ATTRIBUTE_NORMAL|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_SPARSE_FILE;
+        if(info.dwFileAttributes & ~allowed) return false;
+        alignas(FILE_STREAM_INFO) BYTE streams[4096]{};
+        if(!GetFileInformationByHandleEx(handle,FileStreamInfo,streams,sizeof(streams))) return false;
+        auto p=reinterpret_cast<const FILE_STREAM_INFO*>(streams);
+        constexpr wchar_t default_stream[]=L"::$DATA";
+        return p->NextEntryOffset==0 &&
+            p->StreamNameLength==sizeof(default_stream)-sizeof(wchar_t) &&
+            std::memcmp(p->StreamName,default_stream,p->StreamNameLength)==0;
+    }
+};
+bool same_name(const fs::path& a,const fs::path& b) {
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
+}
+bool simple_vhdx(const fs::path& path) {
+    auto root=path.root_name().native();
+    const auto& name=path.native();
+    return path.is_absolute() && root.size()==2 && root[1]==L':' &&
+        valid_path(name) && name.find(L':',2)==std::wstring::npos &&
+        path==path.lexically_normal() && same_name(path.extension(),L".vhdx") &&
+        GetDriveTypeW(path.root_path().c_str())==DRIVE_FIXED;
+}
+bool absent(const fs::path& path) noexcept {
+    return GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES &&
+        GetLastError()==ERROR_FILE_NOT_FOUND;
+}
+bool copy_dacl(HANDLE original,HANDLE stage) noexcept {
+    PSECURITY_DESCRIPTOR sd=nullptr;
+    PACL dacl=nullptr;
+    if(GetSecurityInfo(original,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,
+           nullptr,nullptr,&dacl,nullptr,&sd)!=ERROR_SUCCESS) return false;
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision=0;
+    BOOL present=FALSE, defaulted=FALSE;
+    PACL checked=nullptr;
+    bool ok=GetSecurityDescriptorControl(sd,&control,&revision) &&
+        GetSecurityDescriptorDacl(sd,&present,&checked,&defaulted) && present;
+    if(ok) {
+        const SECURITY_INFORMATION flags=DACL_SECURITY_INFORMATION |
+            ((control&SE_DACL_PROTECTED)?PROTECTED_DACL_SECURITY_INFORMATION:UNPROTECTED_DACL_SECURITY_INFORMATION);
+        ok=SetSecurityInfo(stage,SE_FILE_OBJECT,flags,nullptr,nullptr,dacl,nullptr)==ERROR_SUCCESS;
+    }
+    LocalFree(sd);
+    return ok;
+}
+struct Rename {
+    std::vector<BYTE> bytes;
+    explicit Rename(const fs::path& destination) {
+        auto name=destination.native();
+        const auto count=name.size()*sizeof(wchar_t);
+        bytes.resize(offsetof(FILE_RENAME_INFO,FileName)+count+sizeof(wchar_t));
+        auto p=reinterpret_cast<FILE_RENAME_INFO*>(bytes.data());
+        p->ReplaceIfExists=FALSE;
+        p->RootDirectory=nullptr;
+        p->FileNameLength=static_cast<DWORD>(count);
+        std::memcpy(p->FileName,name.data(),count);
+    }
+    bool apply(HANDLE file) noexcept {
+        return SetFileInformationByHandle(file,FileRenameInfo,bytes.data(),
+            static_cast<DWORD>(bytes.size()))!=FALSE;
+    }
+};
+}
+ReplaceResult replace_batch(const Api& api,const fs::path& source,const fs::path& stage,
+    const fs::path& backup,uint32_t partition,uint32_t filesystem,
+    const std::vector<Operation>& operations,du_batch_progress_fn callback,intptr_t context) {
+    ReplaceResult result;
+    if(!simple_vhdx(source)||!simple_vhdx(stage)||!simple_vhdx(backup)||
+        !same_name(source.parent_path(),stage.parent_path())||
+        !same_name(source.parent_path(),backup.parent_path())||
+        same_name(source,stage)||same_name(source,backup)||same_name(stage,backup)||
+        !absent(stage)||!absent(backup)) { result.status=DU_INVALID; return result; }
+    FileGuard original(source,GENERIC_READ|DELETE);
+    if(!original.plain()) return result;
+    // Allocate both rename requests before staging. No throwing operations
+    // after the original name has moved.
+    Rename to_backup(backup),to_source(source);
+    result.status=edit_batch(api,source,stage,partition,filesystem,operations,callback,context,result.failed_index);
+    if(result.status!=DU_OK) return result;
+    result.staged_retained=true;
+    result.status=DU_IO;
+    FileGuard edited(stage,GENERIC_READ|DELETE|WRITE_DAC);
+    if(!edited.plain()||!copy_dacl(original.handle,edited.handle)) return result;
+    if(!to_backup.apply(original.handle)) return result;
+    result.backup_retained=true;
+    if(!to_source.apply(edited.handle)) {
+        if(to_source.apply(original.handle)) result.backup_retained=false;
+        return result;
+    }
+    result.staged_retained=false;
+    result.published=true;
+    result.status=DU_OK;
+    return result;
+}
+
 }
 #endif
