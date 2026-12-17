@@ -18,6 +18,34 @@ internal static unsafe partial class Exports
         delegate* unmanaged[Cdecl]<uint, uint, uint, ulong, ulong, nint, int> cb, nint context,
         uint* failedIndex)
     {
+        try {
+            return EditBatchCore(source, sourceChars, destination, destinationChars, partition, kind,
+                operations, count, cb, context, failedIndex, null);
+        } catch (Exception) { return Io; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "du_edit_batch_checked", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static int EditBatchChecked(ushort* source, uint sourceChars, ushort* destination, uint destinationChars,
+        ulong capacity, uint sector, PartitionRange* ranges, uint rangeCount, uint selected, uint kind,
+        BatchOperation* operations, uint count,
+        delegate* unmanaged[Cdecl]<uint, uint, uint, ulong, ulong, nint, int> cb, nint context, uint* failedIndex)
+    {
+        if (failedIndex == null) return Invalid;
+        *failedIndex = uint.MaxValue;
+        if (ranges == null || rangeCount == 0 || rangeCount > 4096 || selected >= rangeCount ||
+            capacity == 0 || (sector != 512 && sector != 4096)) return Invalid;
+        try {
+            var proof = new PartitionProof(capacity, sector, new ReadOnlySpan<PartitionRange>(ranges, (int)rangeCount).ToArray(), selected);
+            return EditBatchCore(source, sourceChars, destination, destinationChars, 0, kind,
+                operations, count, cb, context, failedIndex, proof);
+        } catch (Exception) { return Io; }
+    }
+
+    private static int EditBatchCore(ushort* source, uint sourceChars, ushort* destination, uint destinationChars,
+        uint partition, uint kind, BatchOperation* operations, uint count,
+        delegate* unmanaged[Cdecl]<uint, uint, uint, ulong, ulong, nint, int> cb, nint context,
+        uint* failedIndex, PartitionProof? proof)
+    {
         if (failedIndex == null) return Invalid;
         *failedIndex = uint.MaxValue;
         // A bounded number of open payload files, not a bound on total payload bytes.
@@ -45,7 +73,7 @@ internal static unsafe partial class Exports
             }
             *failedIndex = uint.MaxValue;
             return EditCore(source, sourceChars, destination, destinationChars, partition, kind,
-                edits, new Progress(cb, context, uint.MaxValue, count), failedIndex);
+                edits, new Progress(cb, context, uint.MaxValue, count), failedIndex, proof);
         } catch (Exception) { return Io; }
         finally {
             foreach (var edit in edits) {

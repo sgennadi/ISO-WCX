@@ -71,6 +71,7 @@ std::optional<Api> load(const fs::path& directory) {
     DU_BIND(edit_copy,du_edit_copy_fn,"du_edit_copy");
     DU_BIND(edit_file,du_edit_copy_file_fn,"du_edit_copy_file");
     DU_BIND(edit_batch,du_edit_batch_fn,"du_edit_batch");
+    DU_BIND(edit_batch_checked,du_edit_batch_checked_fn,"du_edit_batch_checked");
 #undef DU_BIND
     if(api.version()!=required_abi) return std::nullopt;
     loaded_path=path;
@@ -97,12 +98,14 @@ int32_t Session::close() noexcept {
 
 int32_t edit_batch(const Api& api,const fs::path& source,const fs::path& destination,
     uint32_t partition,uint32_t filesystem,const std::vector<Operation>& operations,
-    du_batch_progress_fn callback,intptr_t context,uint32_t& failed_index) {
+    du_batch_progress_fn callback,intptr_t context,uint32_t& failed_index,const PartitionProof* proof) {
     failed_index=UINT32_MAX;
     const auto src=source.wstring(),dst=destination.wstring();
     if(!api.edit_batch || !source.is_absolute() || !destination.is_absolute() ||
         !valid_path(src) || !valid_path(dst) || operations.empty() || operations.size()>1024)
         return DU_INVALID;
+    if(proof && (!api.edit_batch_checked || proof->ranges.empty() || proof->ranges.size()>4096 ||
+        partition>=proof->ranges.size())) return DU_INVALID;
     std::vector<std::wstring> payloads(operations.size());
     std::vector<du_batch_operation> batch(operations.size());
     for(size_t i=0;i<operations.size();++i) {
@@ -119,6 +122,9 @@ int32_t edit_batch(const Api& api,const fs::path& source,const fs::path& destina
         batch[i]={op.code,units(op.guest_path),units(payload),0,u16(op.guest_path),
             payload.empty()?nullptr:u16(payload)};
     }
+    if(proof) return api.edit_batch_checked(u16(src),units(src),u16(dst),units(dst),
+        proof->capacity,proof->sector,proof->ranges.data(),static_cast<uint32_t>(proof->ranges.size()),
+        partition,filesystem,batch.data(),static_cast<uint32_t>(batch.size()),callback,context,&failed_index);
     return api.edit_batch(u16(src),units(src),u16(dst),units(dst),partition,filesystem,
         batch.data(),static_cast<uint32_t>(batch.size()),callback,context,&failed_index);
 }
@@ -202,7 +208,7 @@ struct Rename {
 }
 ReplaceResult replace_batch(const Api& api,const fs::path& source,const fs::path& stage,
     const fs::path& backup,uint32_t partition,uint32_t filesystem,
-    const std::vector<Operation>& operations,du_batch_progress_fn callback,intptr_t context) {
+    const std::vector<Operation>& operations,du_batch_progress_fn callback,intptr_t context,const PartitionProof* proof) {
     ReplaceResult result;
     if(!simple_vhdx(source)||!simple_vhdx(stage)||!simple_vhdx(backup)||
         !same_name(source.parent_path(),stage.parent_path())||
@@ -214,7 +220,7 @@ ReplaceResult replace_batch(const Api& api,const fs::path& source,const fs::path
     // Allocate both rename requests before staging. No throwing operations
     // after the original name has moved.
     Rename to_backup(backup),to_source(source);
-    result.status=edit_batch(api,source,stage,partition,filesystem,operations,callback,context,result.failed_index);
+    result.status=edit_batch(api,source,stage,partition,filesystem,operations,callback,context,result.failed_index,proof);
     if(result.status!=DU_OK) return result;
     result.staged_retained=true;
     result.status=DU_IO;

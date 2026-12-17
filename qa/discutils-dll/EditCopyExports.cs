@@ -227,7 +227,7 @@ internal static unsafe partial class Exports
     }
 
     private static int EditCore(ushort* source, uint sourceChars, ushort* destination, uint destinationChars,
-        uint partition, uint kind, IReadOnlyList<EditSpec> edits, Progress progress, uint* failedIndex)
+        uint partition, uint kind, IReadOnlyList<EditSpec> edits, Progress progress, uint* failedIndex, PartitionProof? proof = null)
     {
         string? temp = null;
         bool ownsTemp = false;
@@ -247,6 +247,10 @@ internal static unsafe partial class Exports
                 FileShare.Read | FileShare.Delete);
             using (var image = new VImage(original, Ownership.None)) {
                 if (image.NeedsParent) return Unsupported;
+                if (proof != null) {
+                    using var disk = new VDisk(new[] { image }, Ownership.None);
+                    if (!proof.Resolve(disk, out partition)) return Unsupported;
+                }
             }
             original.Position = 0;
             temp = Path.Combine(folder, ".du-edit-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -258,6 +262,7 @@ internal static unsafe partial class Exports
                 using (var layer = new VImage(staged, Ownership.None))
                 using (var disk = new VDisk(new[] { layer }, Ownership.None)) {
                     if (layer.NeedsParent) return Unsupported;
+                    if (proof != null && !proof.Resolve(disk, out partition)) return Unsupported;
                     var table = disk.Partitions;
                     if (table == null || partition >= table.Partitions.Count) return Range;
                     using var volume = table.Partitions[(int)partition].Open();
@@ -279,6 +284,7 @@ internal static unsafe partial class Exports
                 // Independent reopen of the updated disk and filesystem object.
                 using (var layer = new VImage(staged, Ownership.None))
                 using (var disk = new VDisk(new[] { layer }, Ownership.None)) {
+                    if (proof != null && !proof.Resolve(disk, out partition)) return Io;
                     var table = disk.Partitions;
                     if (table == null || partition >= table.Partitions.Count) return Io;
                     using var volume = table.Partitions[(int)partition].Open();

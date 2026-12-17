@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-// ABI v6: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
+// ABI v7: Windows UTF-16 path (explicit code-unit count), caller-owned buffers.
 // Read returns zero only if every requested byte was read. On failure discard buffer.
 // IDs are opaque, never pointers. Close each successful open exactly once.
 // Native AOT DLL MUST remain loaded until process exit (no FreeLibrary).
@@ -51,3 +51,16 @@ typedef struct du_batch_operation {
 typedef int32_t (__cdecl *du_batch_progress_fn)(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,intptr_t);
 typedef int32_t (__cdecl *du_edit_batch_fn)(const uint16_t*,uint32_t,const uint16_t*,uint32_t,
     uint32_t,uint32_t,const du_batch_operation*,uint32_t,du_batch_progress_fn,intptr_t,uint32_t*);
+
+// Checked batch: caller's complete independently parsed partition table.
+// selected is an index into ranges, not the DiscUtils partition order.
+// No clone is created until geometry matches on the locked source; it is
+// rechecked before filesystem mutation and after final reopen.
+typedef struct du_partition_range {
+    uint64_t offset;
+    uint64_t length;
+} du_partition_range;
+typedef int32_t (__cdecl *du_edit_batch_checked_fn)(
+    const uint16_t*,uint32_t,const uint16_t*,uint32_t,
+    uint64_t,uint32_t,const du_partition_range*,uint32_t,uint32_t,uint32_t,
+    const du_batch_operation*,uint32_t,du_batch_progress_fn,intptr_t,uint32_t*);

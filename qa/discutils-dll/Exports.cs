@@ -32,7 +32,7 @@ internal static unsafe partial class Exports
     }
 
     [UnmanagedCallersOnly(EntryPoint = "du_abi_version", CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static uint AbiVersion() => 6;
+    public static uint AbiVersion() => 7;
 
     [UnmanagedCallersOnly(EntryPoint = "du_open_read", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Open(ushort* path, uint chars, ulong* handle)
@@ -128,6 +128,66 @@ internal static unsafe partial class Exports
         catch (Exception) { return Io; }
     }
 
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PartitionRange
+    {
+        public ulong Offset, Length;
+    }
+
+    private static bool TryPartitionRange(VirtualDisk disk,
+        DiscUtils.Partitions.PartitionInfo p, out PartitionRange range)
+    {
+        range = default;
+        if (p.FirstSector < 0 || p.SectorCount <= 0) return false;
+        ulong sector = (ulong)disk.BlockSize;
+        ulong capacity = (ulong)disk.Content.Length;
+        if (sector != 512 && sector != 4096) return false;
+        ulong start = checked((ulong)p.FirstSector * sector);
+        ulong bytes = checked((ulong)p.SectorCount * sector);
+        if (start > capacity || bytes > capacity - start) return false;
+        using var volume = p.Open();
+        if (volume.Length < 0 || (ulong)volume.Length != bytes) return false;
+        range = new PartitionRange { Offset = start, Length = bytes };
+        return true;
+    }
+
+    private sealed class PartitionProof(ulong capacity, uint sector, PartitionRange[] ranges, uint selected)
+    {
+        internal bool Resolve(VirtualDisk disk, out uint index)
+        {
+            index = uint.MaxValue;
+            if ((sector != 512 && sector != 4096) || capacity == 0 ||
+                capacity % sector != 0 || disk.BlockSize != sector ||
+                (ulong)disk.Content.Length != capacity || selected >= ranges.Length)
+                return false;
+            var table = disk.Partitions;
+            if (table == null) return false;
+            var partitions = table.Partitions;
+            if (partitions.Count != ranges.Length) return false;
+
+            // Reject invalid, duplicate and overlapping caller ranges before
+            // matching the entire set. Each DLL range must map exactly once.
+            var sorted = ranges.OrderBy(x => x.Offset).ToArray();
+            ulong end = 0;
+            foreach (var r in sorted) {
+                if (r.Offset < end || r.Offset % sector != 0 || r.Length == 0 ||
+                    r.Length % sector != 0 || r.Offset > capacity ||
+                    r.Length > capacity - r.Offset) return false;
+                end = r.Offset + r.Length;
+            }
+            var expected = new HashSet<(ulong, ulong)>(ranges.Select(r => (r.Offset, r.Length)));
+            var target = ranges[(int)selected];
+            for (int i = 0; i < partitions.Count; ++i) {
+                if (!TryPartitionRange(disk, partitions[i], out var actual) ||
+                    !expected.Remove((actual.Offset, actual.Length))) return false;
+                if (actual.Offset == target.Offset && actual.Length == target.Length)
+                    index = (uint)i;
+            }
+            return expected.Count == 0 && index != uint.MaxValue;
+        }
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "du_partition_geometry", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int PartitionGeometry(ulong handle, uint index, ulong* offset, ulong* length)
     {
@@ -143,20 +203,10 @@ internal static unsafe partial class Exports
                 if (table == null) return Unsupported;
                 var partitions = table.Partitions;
                 if (index >= partitions.Count) return Range;
-                var p = partitions[(int)index];
-                if (p.FirstSector < 0 || p.SectorCount <= 0) return Unsupported;
-                ulong sector = (ulong)entry.Disk.BlockSize;
-                ulong capacity = (ulong)entry.Disk.Content.Length;
-                if (sector != 512 && sector != 4096) return Unsupported;
-                ulong start = checked((ulong)p.FirstSector * sector);
-                ulong bytes = checked((ulong)p.SectorCount * sector);
-                if (start > capacity || bytes > capacity - start) return Range;
-                // Cross-check the partition stream's byte size, not just a
-                // sector count that might use another logical sector unit.
-                using var volume = p.Open();
-                if (volume.Length < 0 || (ulong)volume.Length != bytes) return Unsupported;
-                *offset = start;
-                *length = bytes;
+                if (!TryPartitionRange(entry.Disk, partitions[(int)index], out var range))
+                    return Unsupported;
+                *offset = range.Offset;
+                *length = range.Length;
                 return Ok;
             }
         }

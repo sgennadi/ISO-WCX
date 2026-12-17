@@ -280,3 +280,19 @@ DiscUtils ordering must not be assumed identical. Tests compare MBR/GPT
 fixture bytes with the reported ranges and exercise reordered/malformed sets.
 This is preparation only: production WCX dispatch remains disabled and the
 geometry proof still needs to be bound to the locked write transaction.
+
+ABI v6 passed all six jobs, including both native DLL architectures and
+one- and two-partition MBR/GPT fixtures: https://github.com/sgennadi/ISO-WCX/actions/runs/49984171057.
+
+## ABI v7 checked write transaction
+
+The new checked batch export copies the caller's complete expected byte
+ranges, capacity, sector size and selected index before starting. The
+managed writer binds the target by exact range under its original file
+handle, before cloning, on the staged disk before mutation, and again on
+independent reopen before verification. The legacy index-only exports are
+retained for experimental callers. The C++ recoverable publication helper
+accepts the same proof under its exclusive source guard. Tests exercise a
+reversed two-partition table, wrong unselected range, duplicate and capacity
+mismatch with no clone, and a checked original replacement. Production
+WCX dispatch, independent parser integration and packaging remain disabled.

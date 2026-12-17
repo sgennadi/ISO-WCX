@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace iso_wcx::discutils {
-inline constexpr uint32_t required_abi=6;
+inline constexpr uint32_t required_abi=7;
 
 // Copyable function table; the Windows loader pins its module for process lifetime.
 // No function pointer is published until every required export and ABI is validated.
@@ -27,6 +27,7 @@ struct Api {
     du_edit_copy_fn edit_copy{};
     du_edit_copy_file_fn edit_file{};
     du_edit_batch_fn edit_batch{};
+    du_edit_batch_checked_fn edit_batch_checked{};
 };
 
 // Caller supplies a trusted absolute installation directory, never the CWD.
@@ -54,12 +55,18 @@ struct Operation {
     std::filesystem::path payload;
 };
 
+struct PartitionProof {
+    uint64_t capacity{};
+    uint32_t sector{};
+    std::vector<du_partition_range> ranges;
+};
+
 // Adapter for future WCX F5/F7/Delete routing; output must be a new sibling
 // image. Deliberately does not replace the original or enable a TC capability.
 int32_t edit_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& destination,uint32_t partition,uint32_t filesystem,
     const std::vector<Operation>& operations,du_batch_progress_fn callback,
-    intptr_t context,uint32_t& failed_index);
+    intptr_t context,uint32_t& failed_index,const PartitionProof* proof=nullptr);
 
 // Experimental recoverable publication. All paths must be distinct siblings
 // in a trusted local directory; backup and stage must not exist.
@@ -75,6 +82,6 @@ struct ReplaceResult {
 ReplaceResult replace_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& stage,const std::filesystem::path& backup,
     uint32_t partition,uint32_t filesystem,const std::vector<Operation>& operations,
-    du_batch_progress_fn callback=nullptr,intptr_t context=0);
+    du_batch_progress_fn callback=nullptr,intptr_t context=0,const PartitionProof* proof=nullptr);
 }
 #endif

@@ -122,7 +122,7 @@ uint64_t fixtureLE(const uint8_t* p,unsigned n) {
     for(unsigned i=0;i<n;++i) v|=uint64_t(p[i])<<(8*i);
     return v;
 }
-void verifyPartitionGeometry(const bridge::Api& api,const Api& disk,const fs::path& path) {
+bridge::PartitionProof verifyPartitionGeometry(const bridge::Api& api,const Api& disk,const fs::path& path) {
     using bridge::PartitionRange;
     uint64_t id=0,capacity=0;
     uint32_t sector=0,count=0;
@@ -180,6 +180,9 @@ void verifyPartitionGeometry(const bridge::Api& api,const Api& disk,const fs::pa
     require(api.partition_geometry(id,0,&offset,&length)==DU_UNKNOWN_HANDLE && !offset && !length,
         "partition geometry stale");
     std::cout<<"PASS exact partition geometry, "<<count<<" entries, "<<sector<<"-byte sectors\n";
+    bridge::PartitionProof proof{capacity,sector,{}};
+    for(auto r:raw) proof.ranges.push_back({r.offset,r.length});
+    return proof;
 }
 void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,const std::string& fat,bool gpt=true) {
     uint64_t id=0;
@@ -543,6 +546,16 @@ void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,co
     require(fs::copy_file(base,src),"replace fixture copy");
     { std::ofstream out(payload,std::ios::binary); out<<"published bytes"; require(bool(out),"replace payload"); }
     std::vector<bridge::Operation> ops{{1,L"Reports\\KEEP.TXT",payload}};
+    const auto proof=verifyPartitionGeometry(loaded,disk,base);
+    auto invalidProof=proof;
+    invalidProof.ranges[0].length-=proof.sector;
+    BatchState mismatch;
+    auto rejectedProof=bridge::replace_batch(loaded,src,stage,backup,0,1,ops,
+        batchProgress,reinterpret_cast<intptr_t>(&mismatch),&invalidProof);
+    require(rejectedProof.status==DU_UNSUPPORTED && mismatch.phase==0 &&
+        !fs::exists(stage) && !fs::exists(backup) && equalPhysical(base,src),
+        "locked geometry mismatch refuses before clone");
+
     { std::ofstream collision(backup,std::ios::binary); collision<<"sentinel"; }
     auto rejected=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
     require(rejected.status==DU_INVALID && !fs::exists(stage),"replace backup collision refusal");
@@ -591,7 +604,7 @@ void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,co
     verifyEditedFile(disk,api,stage,1,L"Reports\\KEEP.TXT","published bytes");
     require(fs::remove(stage) && fs::remove(backup),"cleanup conflict recovery files");
     std::cout<<"PASS hardlink, named stream, late backup collision and intact staged image\n";
-    auto completed=bridge::replace_batch(loaded,src,stage,backup,0,1,ops);
+    auto completed=bridge::replace_batch(loaded,src,stage,backup,0,1,ops,nullptr,0,&proof);
     if(completed.status!=DU_OK) throw std::runtime_error("replace status="+
         std::to_string(completed.status)+" backup="+std::to_string(completed.backup_retained)+
         " stage="+std::to_string(completed.staged_retained));
@@ -601,6 +614,63 @@ void verifyReplace(const bridge::Api& loaded,const Api& disk,const FsApi& api,co
     require(equalPhysical(base,backup),"replace full backup equality");
     fs::remove(src); fs::remove(backup); fs::remove(payload);
     std::cout<<"PASS recoverable replacement, full backup equality, lock/collision/cancel refusal\n";
+}
+void verifyCheckedBatch(const bridge::Api& loaded,const Api& disk,const FsApi& api,const fs::path& root) {
+    auto src=root/L"ntfs-large.vhdx",dst=root/L"checked-result.vhdx";
+    auto payload=root/L"checked-payload.bin";
+    { std::ofstream out(payload,std::ios::binary); out<<"checked route"; require(bool(out),"checked payload"); }
+    auto proof=verifyPartitionGeometry(loaded,disk,src);
+    require(proof.ranges.size()==2,"checked multi partition fixture");
+    // Present table in reversed order, with the larger NTFS data partition
+    // as caller-selected index. Managed enumeration order is irrelevant.
+    std::reverse(proof.ranges.begin(),proof.ranges.end());
+    uint32_t selected=proof.ranges[0].length>proof.ranges[1].length?0u:1u;
+    std::vector<bridge::Operation> ops{{1,L"CHECKED.TXT",payload}};
+    uint32_t failed=0;
+    auto bad=proof;
+    bad.ranges[1-selected].length-=proof.sector;
+    BatchState rejected;
+    require(bridge::edit_batch(loaded,src,dst,selected,1,ops,batchProgress,
+        reinterpret_cast<intptr_t>(&rejected),failed,&bad)==DU_UNSUPPORTED &&
+        failed==UINT32_MAX && rejected.phase==0 && !fs::exists(dst),
+        "checked mismatched unselected partition refused before clone");
+    bad=proof;
+    bad.ranges[1-selected]=bad.ranges[selected];
+    require(bridge::edit_batch(loaded,src,dst,selected,1,ops,nullptr,0,failed,&bad)==DU_UNSUPPORTED &&
+        !fs::exists(dst),"checked duplicate partition refusal");
+    bad=proof;
+    bad.capacity+=proof.sector;
+    require(bridge::edit_batch(loaded,src,dst,selected,1,ops,nullptr,0,failed,&bad)==DU_UNSUPPORTED &&
+        !fs::exists(dst),"checked capacity mismatch refusal");
+    BatchState finished;
+    require(bridge::edit_batch(loaded,src,dst,selected,1,ops,batchProgress,
+        reinterpret_cast<intptr_t>(&finished),failed,&proof)==DU_OK &&
+        finished.valid && finished.clones==1 && finished.phase==3 && failed==UINT32_MAX,
+        "checked reversed partition table edit");
+    const auto verify=[&](const fs::path& path,bool exists) {
+        uint64_t id=0;
+        require(disk.openPath(path,&id)==DU_OK,"checked reopen");
+        uint32_t count=0,index=UINT32_MAX;
+        require(api.count(id,&count)==DU_OK,"checked reopen count");
+        for(uint32_t i=0;i<count;++i) {
+            uint64_t start=0,len=0;
+            require(loaded.partition_geometry(id,i,&start,&len)==DU_OK,"checked reopen geometry");
+            if(start==proof.ranges[selected].offset && len==proof.ranges[selected].length) index=i;
+        }
+        require(index!=UINT32_MAX && api.mount(id,index,1)==DU_OK,"checked target mount");
+        file(api,id,L"KEEP.TXT","original");
+        if(exists) file(api,id,L"CHECKED.TXT","checked route");
+        else {
+            uint64_t size=123;
+            require(api.size(id,u16(L"CHECKED.TXT"),units(L"CHECKED.TXT"),&size)==DU_NOT_FOUND,
+                "checked original unchanged");
+        }
+        require(disk.close(id)==DU_OK,"checked target close");
+    };
+    verify(dst,true);
+    verify(src,false);
+    fs::remove(dst);fs::remove(payload);
+    std::cout<<"PASS checked multi-partition edit, reordered geometry, wrong table/capacity refusal before clone\n";
 }
 void verifyBatch(const Api& disk,const FsApi& api,du_edit_batch_fn fn,const fs::path& root,
     const fs::path& source,uint32_t kind,const std::string& label) {
@@ -653,7 +723,7 @@ int wmain(int argc,wchar_t** argv) {
         auto repeated=bridge::load(dll.parent_path());
         require(repeated && repeated->open==loaded->open,"bridge repeat load");
         Api api{loaded->version,loaded->open,loaded->geometry,loaded->read,loaded->close};
-        require(api.version()==6,"ABI version");
+        require(api.version()==7,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=fs::canonical(argv[2]);
         FsApi fileApi{loaded->count,loaded->mount,loaded->unmount,loaded->list,loaded->size,loaded->file_read};
@@ -700,6 +770,7 @@ int wmain(int argc,wchar_t** argv) {
         verifyLargeNtfs(api,fileApi,editFile,root);
         auto batch=loaded->edit_batch;
         verifyReplace(*loaded,api,fileApi,root);
+        verifyCheckedBatch(*loaded,api,fileApi,root);
         verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyBatch(api,fileApi,batch,root,root/L"fat16.vhdx",2,"FAT16");
         verifyBatch(api,fileApi,batch,root,root/L"fat32.vhdx",2,"FAT32");
