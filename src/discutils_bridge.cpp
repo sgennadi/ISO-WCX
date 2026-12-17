@@ -62,6 +62,7 @@ std::optional<Api> load(const fs::path& directory) {
     DU_BIND(read,du_read_fn,"du_read");
     DU_BIND(close,du_close_fn,"du_close");
     DU_BIND(count,du_partition_count_fn,"du_partition_count");
+    DU_BIND(partition_geometry,du_partition_geometry_fn,"du_partition_geometry");
     DU_BIND(mount,du_fs_mount_fn,"du_fs_mount");
     DU_BIND(unmount,du_fs_unmount_fn,"du_fs_unmount");
     DU_BIND(list,du_fs_list_fn,"du_fs_list");

@@ -8,6 +8,8 @@ on:
       - 'src/discutils_bridge.cpp'
       - 'include/iso_wcx/discutils_bridge.hpp'
       - 'include/iso_wcx/discutils_native.h'
+      - 'include/iso_wcx/discutils_partition_route.hpp'
+      - 'tests/discutils_partition_route.cpp'
       - 'tests/test_discutils_interop.py'
       - '.github/workflows/discutils-experiment.yml'
   workflow_dispatch:
@@ -103,6 +105,11 @@ jobs:
           cmake -S qa/discutils-dll -B build-native-host -A $arch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-native-host --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify partition routing guard
+        shell: pwsh
+        run: |
+          & ./build-native-host/Release/discutils_partition_route_tests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify native DLL bytes and unchanged physical fixtures
         shell: pwsh

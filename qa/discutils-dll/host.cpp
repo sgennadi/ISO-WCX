@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "iso_wcx/discutils_bridge.hpp"
+#include "iso_wcx/discutils_partition_route.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -116,6 +117,70 @@ void file(const FsApi& api,uint64_t id,const std::wstring& path,const std::strin
         require(std::string(buffer.begin(),buffer.begin()+3)==expected.substr(1,3),"partial bytes");
     }
 }
+uint64_t fixtureLE(const uint8_t* p,unsigned n) {
+    uint64_t v=0;
+    for(unsigned i=0;i<n;++i) v|=uint64_t(p[i])<<(8*i);
+    return v;
+}
+void verifyPartitionGeometry(const bridge::Api& api,const Api& disk,const fs::path& path) {
+    using bridge::PartitionRange;
+    uint64_t id=0,capacity=0;
+    uint32_t sector=0,count=0;
+    require(disk.openPath(path,&id)==DU_OK,"geometry fixture open");
+    require(disk.geometry(id,&capacity,&sector)==DU_OK && (sector==512 || sector==4096),"geometry disk");
+    auto read=[&](uint64_t pos,uint32_t len) {
+        std::vector<uint8_t> bytes(len);
+        require(disk.read(id,pos,bytes.data(),len)==DU_OK,"geometry fixture read");
+        return bytes;
+    };
+    // Independent, fixture-only MBR/GPT interpretation. The raw bytes
+    // are read through the block ABI, not the DiscUtils partition API.
+    auto mbr=read(0,sector);
+    require(mbr[510]==0x55 && mbr[511]==0xaa,"geometry MBR signature");
+    std::vector<PartitionRange> raw,managed;
+    if(mbr[450]==0xee) {
+        auto gpt=read(sector,sector);
+        require(std::equal(gpt.begin(),gpt.begin()+8,"EFI PART"),"geometry GPT signature");
+        auto lba=fixtureLE(gpt.data()+72,8),entries=fixtureLE(gpt.data()+80,4),
+            size=fixtureLE(gpt.data()+84,4);
+        require(entries>0 && entries<=4096 && size>=128 && size<=1024 &&
+            lba<capacity/sector && entries*size<=capacity-lba*sector,"geometry GPT bounds");
+        auto bytes=read(lba*sector,static_cast<uint32_t>(entries*size));
+        for(uint64_t i=0;i<entries;++i) {
+            auto p=bytes.data()+i*size;
+            if(std::all_of(p,p+16,[](uint8_t c){return c==0;})) continue;
+            auto first=fixtureLE(p+32,8),last=fixtureLE(p+40,8);
+            require(first<=last && last<capacity/sector,"geometry GPT entry");
+            raw.push_back({first*sector,(last-first+1)*sector});
+        }
+    } else {
+        for(unsigned i=0;i<4;++i) {
+            auto p=mbr.data()+446+16*i;
+            if(p[4]==0) continue;
+            require(p[4]!=0x05 && p[4]!=0x0f && p[4]!=0x85,"fixture not extended MBR");
+            raw.push_back({fixtureLE(p+8,4)*sector,fixtureLE(p+12,4)*sector});
+        }
+    }
+    require(api.count(id,&count)==DU_OK && count==raw.size() && count>0,"partition geometry count");
+    for(uint32_t i=0;i<count;++i) {
+        PartitionRange r{};
+        require(api.partition_geometry(id,i,&r.offset,&r.length)==DU_OK,"partition geometry ABI");
+        managed.push_back(r);
+    }
+    std::sort(raw.begin(),raw.end(),[](auto a,auto b){return a.offset<b.offset;});
+    for(size_t i=0;i<raw.size();++i) {
+        auto index=bridge::match_partition(raw,managed,i,capacity,sector);
+        require(index.has_value() && managed[*index]==raw[i],"exact partition geometry correspondence");
+    }
+    uint64_t offset=1,length=1;
+    require(api.partition_geometry(id,count,&offset,&length)==DU_RANGE && !offset && !length,
+        "partition geometry bad index");
+    require(api.partition_geometry(id,0,nullptr,&length)==DU_INVALID,"partition geometry null");
+    require(disk.close(id)==DU_OK,"partition geometry close");
+    require(api.partition_geometry(id,0,&offset,&length)==DU_UNKNOWN_HANDLE && !offset && !length,
+        "partition geometry stale");
+    std::cout<<"PASS exact partition geometry, "<<count<<" entries, "<<sector<<"-byte sectors\n";
+}
 void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kind,const std::string& fat,bool gpt=true) {
     uint64_t id=0;
     require(disk.openPath(path,&id)==DU_OK,"FS disk open");
@@ -130,7 +195,7 @@ void verifyFs(const Api& disk,const FsApi& api,const fs::path& path,uint32_t kin
         auto entries=names(api,id,L"Reports",0);
         contains(entries,L"KEEP.TXT");
         if(gpt) contains(entries,L"\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt");
-        file(api,id,L"Reports\\KEEP.TXT",u8"Independent NTFS edit: \u05e9\u05dc\u05d5\u05dd \u0434\u0430\u043d\u043d\u044b\u0435");
+        file(api,id,L"Reports\\KEEP.TXT","Independent NTFS edit: \u05e9\u05dc\u05d5\u05dd \u0434\u0430\u043d\u043d\u044b\u0435");
         if(gpt) file(api,id,L"Reports\\\u05e9\u05dc\u05d5\u05dd-\u0434\u0430\u043d\u043d\u044b\u0435.txt","native DLL Unicode");
     } else {
         contains(names(api,id,L"",1),L"TESTDIR");
@@ -588,7 +653,7 @@ int wmain(int argc,wchar_t** argv) {
         auto repeated=bridge::load(dll.parent_path());
         require(repeated && repeated->open==loaded->open,"bridge repeat load");
         Api api{loaded->version,loaded->open,loaded->geometry,loaded->read,loaded->close};
-        require(api.version()==5,"ABI version");
+        require(api.version()==6,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=fs::canonical(argv[2]);
         FsApi fileApi{loaded->count,loaded->mount,loaded->unmount,loaded->list,loaded->size,loaded->file_read};
@@ -618,6 +683,8 @@ int wmain(int argc,wchar_t** argv) {
             fs::remove(dst); fs::remove(payload);
             std::cout<<"PASS bridge load, repeat load, RAII cleanup, typed batch and refusal\n";
         }
+        for(auto fixture:{L"ntfs-gpt.vhdx",L"ntfs-mbr.vhd",L"fat16.vhdx",L"fat32.vhdx",L"ntfs-large.vhdx"})
+            verifyPartitionGeometry(*loaded,api,root/fixture);
         verifyFs(api,fileApi,root/L"ntfs-gpt.vhdx",1,"");
         verifyFs(api,fileApi,root/L"ntfs-mbr.vhd",1,"",false);
         verifyFs(api,fileApi,root/L"fat16.vhdx",2,"fat16");

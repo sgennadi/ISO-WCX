@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace iso_wcx::discutils {
-inline constexpr uint32_t required_abi=5;
+inline constexpr uint32_t required_abi=6;
 
 // Copyable function table; the Windows loader pins its module for process lifetime.
 // No function pointer is published until every required export and ABI is validated.
@@ -18,6 +18,7 @@ struct Api {
     du_read_fn read{};
     du_close_fn close{};
     du_partition_count_fn count{};
+    du_partition_geometry_fn partition_geometry{};
     du_fs_mount_fn mount{};
     du_fs_unmount_fn unmount{};
     du_fs_list_fn list{};

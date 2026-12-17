@@ -32,7 +32,7 @@ internal static unsafe partial class Exports
     }
 
     [UnmanagedCallersOnly(EntryPoint = "du_abi_version", CallConvs = new[] { typeof(CallConvCdecl) })]
-    public static uint AbiVersion() => 5;
+    public static uint AbiVersion() => 6;
 
     [UnmanagedCallersOnly(EntryPoint = "du_open_read", CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Open(ushort* path, uint chars, ulong* handle)
@@ -125,6 +125,42 @@ internal static unsafe partial class Exports
                 return Ok;
             }
         }
+        catch (Exception) { return Io; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "du_partition_geometry", CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static int PartitionGeometry(ulong handle, uint index, ulong* offset, ulong* length)
+    {
+        if (offset != null) *offset = 0;
+        if (length != null) *length = 0;
+        if (offset == null || length == null || offset == length) return Invalid;
+        try
+        {
+            lock (Gate)
+            {
+                if (!Sessions.TryGetValue(handle, out var entry)) return UnknownHandle;
+                var table = entry.Disk.Partitions;
+                if (table == null) return Unsupported;
+                var partitions = table.Partitions;
+                if (index >= partitions.Count) return Range;
+                var p = partitions[(int)index];
+                if (p.FirstSector < 0 || p.SectorCount <= 0) return Unsupported;
+                ulong sector = (ulong)entry.Disk.BlockSize;
+                ulong capacity = (ulong)entry.Disk.Content.Length;
+                if (sector != 512 && sector != 4096) return Unsupported;
+                ulong start = checked((ulong)p.FirstSector * sector);
+                ulong bytes = checked((ulong)p.SectorCount * sector);
+                if (start > capacity || bytes > capacity - start) return Range;
+                // Cross-check the partition stream's byte size, not just a
+                // sector count that might use another logical sector unit.
+                using var volume = p.Open();
+                if (volume.Length < 0 || (ulong)volume.Length != bytes) return Unsupported;
+                *offset = start;
+                *length = bytes;
+                return Ok;
+            }
+        }
+        catch (OverflowException) { return Range; }
         catch (Exception) { return Io; }
     }
 

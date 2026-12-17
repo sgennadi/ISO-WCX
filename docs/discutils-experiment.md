@@ -266,3 +266,17 @@ Additional regression cases inject a competing backup name during guest
 verification (after preflight), check exact original bytes and the verified
 stage on refusal, and reject source hardlinks and NTFS named streams.
 These tests do not simulate a power cut between renames.
+
+Both Windows architectures and all six jobs passed the recoverable
+publication regressions: https://github.com/sgennadi/ISO-WCX/actions/runs/49979657188.
+
+## ABI v6 partition geometry and routing guard
+
+The DLL exports exact partition byte ranges with a stream-size cross-check.
+The C++ loader requires ABI v6. A separate portable routing guard requires
+complete one-to-one interval correspondence, rejecting duplicates, overlaps,
+misalignment, overflow and mismatched counts. WCX sorts entries by LBA;
+DiscUtils ordering must not be assumed identical. Tests compare MBR/GPT
+fixture bytes with the reported ranges and exercise reordered/malformed sets.
+This is preparation only: production WCX dispatch remains disabled and the
+geometry proof still needs to be bound to the locked write transaction.
