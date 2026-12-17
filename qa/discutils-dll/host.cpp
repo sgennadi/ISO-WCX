@@ -1,5 +1,5 @@
 #include <windows.h>
-#include "discutils_native.h"
+#include "iso_wcx/discutils_bridge.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -10,13 +10,10 @@
 #include <chrono>
 
 namespace fs=std::filesystem;
+namespace bridge=iso_wcx::discutils;
 constexpr uint64_t MiB=1024*1024;
 void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
-template<class T> T symbol(HMODULE dll, const char* name) {
-    auto p=GetProcAddress(dll,name);
-    require(p!=nullptr,name);
-    return reinterpret_cast<T>(p);
-}
+
 struct Api {
     du_abi_version_fn version;
     du_open_read_fn open;
@@ -482,31 +479,58 @@ void verifyBatch(const Api& disk,const FsApi& api,du_edit_batch_fn fn,const fs::
 int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==3,"usage: HOST DLL FIXTURES");
-        auto dll=LoadLibraryExW(fs::absolute(argv[1]).c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-        require(dll!=nullptr,"LoadLibraryExW");
-        Api api{symbol<du_abi_version_fn>(dll,"du_abi_version"),symbol<du_open_read_fn>(dll,"du_open_read"),
-            symbol<du_geometry_fn>(dll,"du_geometry"),symbol<du_read_fn>(dll,"du_read"),symbol<du_close_fn>(dll,"du_close")};
+        const auto dll=fs::absolute(argv[1]);
+        require(!bridge::load(L"."),"relative DLL directory refusal");
+        require(!bridge::load(dll.parent_path()/L"nonexistent-directory"),"missing DLL refusal");
+        auto loaded=bridge::load(dll.parent_path());
+        require(loaded.has_value(),"bridge load/ABI");
+        auto repeated=bridge::load(dll.parent_path());
+        require(repeated && repeated->open==loaded->open,"bridge repeat load");
+        Api api{loaded->version,loaded->open,loaded->geometry,loaded->read,loaded->close};
         require(api.version()==5,"ABI version");
         std::cout<<"Native host architecture "<<sizeof(void*)*8<<"-bit\n";
         fs::path root=argv[2];
-        FsApi fileApi{symbol<du_partition_count_fn>(dll,"du_partition_count"),
-            symbol<du_fs_mount_fn>(dll,"du_fs_mount"),symbol<du_fs_unmount_fn>(dll,"du_fs_unmount"),
-            symbol<du_fs_list_fn>(dll,"du_fs_list"),symbol<du_fs_file_size_fn>(dll,"du_fs_file_size"),
-            symbol<du_fs_file_read_fn>(dll,"du_fs_file_read")};
+        FsApi fileApi{loaded->count,loaded->mount,loaded->unmount,loaded->list,loaded->size,loaded->file_read};
+        {
+            uint64_t stale=0;
+            {
+                bridge::Session session(*loaded);
+                require(session.open(fs::absolute(root/L"ntfs-gpt.vhdx"))==DU_OK,"bridge RAII open");
+                stale=session.id();
+                require(session.open(fs::absolute(root/L"ntfs-gpt.vhdx"))==DU_BUSY,"bridge duplicate open");
+                require(loaded->mount(stale,0,1)==DU_OK,"bridge RAII mount");
+            }
+            uint64_t capacity=0; uint32_t sector=0;
+            require(loaded->geometry(stale,&capacity,&sector)==DU_UNKNOWN_HANDLE,"bridge RAII close");
+            auto src=fs::absolute(root/L"ntfs-gpt.vhdx");
+            auto dst=fs::absolute(root/L"bridge-output.vhdx");
+            auto payload=fs::absolute(root/L"bridge-payload.bin");
+            { std::ofstream out(payload,std::ios::binary); out<<"bridge payload"; require(bool(out),"bridge payload"); }
+            std::vector<bridge::Operation> ops{
+                {2,L"BRIDGE",{}},{1,L"BRIDGE\\FILE.TXT",payload}};
+            uint32_t failed=0;
+            require(bridge::edit_batch(*loaded,src,dst,0,1,ops,nullptr,0,failed)==DU_OK &&
+                failed==UINT32_MAX,"bridge batch");
+            verifyEditedFile(api,fileApi,dst,1,L"BRIDGE\\FILE.TXT","bridge payload");
+            require(bridge::edit_batch(*loaded,src,dst,0,1,ops,nullptr,0,failed)==DU_INVALID,
+                "bridge no overwrite");
+            fs::remove(dst); fs::remove(payload);
+            std::cout<<"PASS bridge load, repeat load, RAII cleanup, typed batch and refusal\n";
+        }
         verifyFs(api,fileApi,root/L"ntfs-gpt.vhdx",1,"");
         verifyFs(api,fileApi,root/L"ntfs-mbr.vhd",1,"",false);
         verifyFs(api,fileApi,root/L"fat16.vhdx",2,"fat16");
         verifyFs(api,fileApi,root/L"fat32.vhdx",2,"fat32");
-        auto editCopy=symbol<du_edit_copy_fn>(dll,"du_edit_copy");
+        auto editCopy=loaded->edit_copy;
         verifyEdits(api,fileApi,editCopy,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyEdits(api,fileApi,editCopy,root,root/L"fat16.vhdx",2,"FAT16");
         verifyEdits(api,fileApi,editCopy,root,root/L"fat32.vhdx",2,"FAT32");
-        auto editFile=symbol<du_edit_copy_file_fn>(dll,"du_edit_copy_file");
+        auto editFile=loaded->edit_file;
         verifyStreaming(api,fileApi,editFile,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyStreaming(api,fileApi,editFile,root,root/L"fat32.vhdx",2,"FAT32");
         verifySparseClone(api,fileApi,editFile,root);
         verifyLargeNtfs(api,fileApi,editFile,root);
-        auto batch=symbol<du_edit_batch_fn>(dll,"du_edit_batch");
+        auto batch=loaded->edit_batch;
         verifyBatch(api,fileApi,batch,root,root/L"ntfs-gpt.vhdx",1,"NTFS");
         verifyBatch(api,fileApi,batch,root,root/L"fat16.vhdx",2,"FAT16");
         verifyBatch(api,fileApi,batch,root,root/L"fat32.vhdx",2,"FAT32");

@@ -5,6 +5,9 @@ on:
     paths:
       - 'qa/discutils/**'
       - 'qa/discutils-dll/**'
+      - 'src/discutils_bridge.cpp'
+      - 'include/iso_wcx/discutils_bridge.hpp'
+      - 'include/iso_wcx/discutils_native.h'
       - 'tests/test_discutils_interop.py'
       - '.github/workflows/discutils-experiment.yml'
   workflow_dispatch:
@@ -122,7 +125,7 @@ jobs:
           if-no-files-found: error
           path: |
             discutils-native/DiscUtilsNative.dll
-            qa/discutils-dll/discutils_native.h
+            include/iso_wcx/discutils_native.h
             qa/discutils-dll/packages.lock.json
 
   independent:

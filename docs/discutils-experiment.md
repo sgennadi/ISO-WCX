@@ -223,3 +223,22 @@ CI checks a generated VHDX with a 128 MiB zero tail and two nonzero markers,
 complete tail readback, source preservation, actual host allocation savings,
 and cancellation within the zero range. This does not yet implement ReFS
 block cloning, allocated-range queries or production WCX integration.
+
+Sparse physical cloning passed both native DLL jobs; test logical length
+153,092,096 bytes, allocated 14,680,064 bytes, unchanged source SHA256:
+https://github.com/sgennadi/ISO-WCX/actions/runs/49890397026.
+
+## WCX bridge preparation
+
+The reusable C++ adapter in src/discutils_bridge.cpp validates the complete
+ABI v5 export table and loads exclusively from a caller-supplied absolute
+installation directory with restricted dependency search. The module is
+pinned until process exit, never freed. An RAII disk session closes opaque
+handles; typed batch operations preserve UTF-16 storage for the synchronous
+call. Native host tests now exercise this same adapter on both architectures,
+including missing/relative directory refusal, repeated loading, RAII cleanup,
+and out-of-place transactional batch. No production dispatch, installer or
+update manifest is enabled yet; signed package validation and safe original
+replacement must precede WCX write routing.
+The root CMake option ISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE defaults OFF;
+when enabled it compiles the bridge into iso_disc without changing dispatch.
