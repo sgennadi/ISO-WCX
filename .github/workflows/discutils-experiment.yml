@@ -1,0 +1,182 @@
+name: DiscUtils independent interoperability experiment
+
+on:
+  pull_request:
+    paths:
+      - 'qa/discutils/**'
+      - 'qa/discutils-dll/**'
+      - 'src/discutils_bridge.cpp'
+      - 'include/iso_wcx/discutils_bridge.hpp'
+      - 'include/iso_wcx/discutils_native.h'
+      - 'include/iso_wcx/discutils_partition_route.hpp'
+      - 'tests/discutils_partition_route.cpp'
+      - 'src/discutils_wcx_plan.cpp'
+      - 'include/iso_wcx/discutils_wcx_plan.hpp'
+      - 'tests/discutils_wcx_plan.cpp'
+      - 'CMakeLists.txt'
+      - 'tests/test_discutils_interop.py'
+      - '.github/workflows/discutils-experiment.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: discutils-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  managed:
+    name: Managed DiscUtils .NET 10 (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, rid: linux-x64}
+          - {os: windows-2025, rid: win-x64}
+          - {os: windows-2025, rid: win-x86}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build exact test-only packages
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o probe-managed
+      - name: Run Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./probe-managed/DiscUtilsProbe.exe selftest ./discutils-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Linux fixtures
+        if: runner.os == 'Linux'
+        run: ./probe-managed/DiscUtilsProbe selftest ./discutils-fixtures
+      - name: Record lock file and binary sizes
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-dependencies-${{ matrix.rid }}
+          path: qa/discutils/packages.lock.json
+          if-no-files-found: warn
+
+  native-aot:
+    name: Native AOT experimental (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-x86]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish standalone Native AOT probe (not a WCX DLL)
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishAot=true -o probe-aot
+      - name: Execute Native AOT fixture suite
+        shell: pwsh
+        run: |
+          Get-Item ./probe-aot/DiscUtilsProbe.exe | Select-Object Name,Length
+          & ./probe-aot/DiscUtilsProbe.exe selftest ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate independent FAT16/FAT32 VHDX fixtures
+        shell: pwsh
+        run: |
+          python qa/discutils-dll/make_fat_fixtures.py ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in @('fat16','fat32')) {
+            & ./probe-aot/DiscUtilsProbe.exe create "./aot-fixtures/$kind.raw" "./aot-fixtures/$kind.vhdx" dynamic
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Generate 6 GiB dynamic NTFS VHDX fixture
+        shell: pwsh
+        run: |
+          & ./probe-aot/DiscUtilsProbe.exe large-ntfs-fixture ./aot-fixtures/ntfs-large.vhdx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish native shared DLL
+        run: dotnet publish qa/discutils-dll/DiscUtilsNative.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o discutils-native
+      - name: Compile C++ ABI host
+        shell: pwsh
+        run: |
+          $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
+          cmake -S qa/discutils-dll -B build-native-host -A $arch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-native-host --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify partition routing guard
+        shell: pwsh
+        run: |
+          & ./build-native-host/Release/discutils_partition_route_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native DLL bytes and unchanged physical fixtures
+        shell: pwsh
+        run: |
+          $dll = Get-Item ./discutils-native/DiscUtilsNative.dll
+          $dll | Select-Object Name,Length
+          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -in '.vhdx','.avhdx','.vhd','.vdi','.vmdk' }
+          $before = @{}
+          foreach ($f in $fixtures) { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
+          & ./build-native-host/Release/discutils_native_host.exe $dll.FullName ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in $fixtures) {
+            if ((Get-FileHash $f.FullName).Hash -ne $before[$f.FullName]) { throw "Source changed: $($f.Name)" }
+          }
+          Write-Host "PASS physical SHA256 unchanged"
+      - name: Store experimental native DLL and ABI
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-native-dll-${{ matrix.rid }}
+          if-no-files-found: error
+          path: |
+            discutils-native/DiscUtilsNative.dll
+            include/iso_wcx/discutils_native.h
+            qa/discutils-dll/packages.lock.json
+
+  independent:
+    name: QEMU + ISO-WCX + DiscUtils independent readback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install independent virtual disk and NTFS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils ntfs-3g fdisk
+          qemu-img --version
+          command -v ntfscat ntfsls sfdisk
+      - name: Compile native comparison CLI and test-only managed oracle
+        run: |
+          cmake -S . -B build-discutils -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture vhdx_read_fixture discutils_wcx_plan_tests --parallel 2
+          dotnet build qa/discutils/DiscUtilsProbe.csproj -c Release -o probe
+      - name: Generate and change all virtual disk layouts
+        run: dotnet probe/DiscUtilsProbe.dll selftest ./discutils-fixtures
+      - name: Independently verify virtual bytes, native FAT edits and timing
+        run: |
+          python3 tests/test_discutils_interop.py "$(command -v qemu-img)" \
+            ./probe/DiscUtilsProbe.dll ./build-discutils/virtual_fat_inspect \
+            ./build-discutils/archive_edit_fixture ./discutils-fixtures \
+            ./build-discutils/vhdx_read_fixture
+      - name: Validate read-only WCX batch planner
+        run: |
+          mkdir plan-fixtures
+          cp discutils-fixtures/ntfs-gpt.vhdx plan-fixtures/
+          python3 qa/discutils-dll/make_fat_fixtures.py plan-fixtures
+          for kind in fat16 fat32; do
+            dotnet probe/DiscUtilsProbe.dll create "plan-fixtures/$kind.raw" "plan-fixtures/$kind.vhdx" dynamic
+          done
+          sha256sum plan-fixtures/*.vhdx > plan-before.sha256
+          ./build-discutils/discutils_wcx_plan_tests plan-fixtures
+          sha256sum --check plan-before.sha256
