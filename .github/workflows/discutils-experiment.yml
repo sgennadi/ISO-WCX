@@ -10,6 +10,10 @@ on:
       - 'include/iso_wcx/discutils_native.h'
       - 'include/iso_wcx/discutils_partition_route.hpp'
       - 'tests/discutils_partition_route.cpp'
+      - 'src/discutils_wcx_plan.cpp'
+      - 'include/iso_wcx/discutils_wcx_plan.hpp'
+      - 'tests/discutils_wcx_plan.cpp'
+      - 'CMakeLists.txt'
       - 'tests/test_discutils_interop.py'
       - '.github/workflows/discutils-experiment.yml'
   workflow_dispatch:
@@ -155,7 +159,7 @@ jobs:
       - name: Compile native comparison CLI and test-only managed oracle
         run: |
           cmake -S . -B build-discutils -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture vhdx_read_fixture --parallel 2
+          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture vhdx_read_fixture discutils_wcx_plan_tests --parallel 2
           dotnet build qa/discutils/DiscUtilsProbe.csproj -c Release -o probe
       - name: Generate and change all virtual disk layouts
         run: dotnet probe/DiscUtilsProbe.dll selftest ./discutils-fixtures
@@ -165,3 +169,14 @@ jobs:
             ./probe/DiscUtilsProbe.dll ./build-discutils/virtual_fat_inspect \
             ./build-discutils/archive_edit_fixture ./discutils-fixtures \
             ./build-discutils/vhdx_read_fixture
+      - name: Validate read-only WCX batch planner
+        run: |
+          mkdir plan-fixtures
+          cp discutils-fixtures/ntfs-gpt.vhdx plan-fixtures/
+          python3 qa/discutils-dll/make_fat_fixtures.py plan-fixtures
+          for kind in fat16 fat32; do
+            dotnet probe/DiscUtilsProbe.dll create "plan-fixtures/$kind.raw" "plan-fixtures/$kind.vhdx" dynamic
+          done
+          sha256sum plan-fixtures/*.vhdx > plan-before.sha256
+          ./build-discutils/discutils_wcx_plan_tests plan-fixtures
+          sha256sum --check plan-before.sha256

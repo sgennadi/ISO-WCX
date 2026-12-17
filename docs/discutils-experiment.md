@@ -296,3 +296,15 @@ accepts the same proof under its exclusive source guard. Tests exercise a
 reversed two-partition table, wrong unselected range, duplicate and capacity
 mismatch with no clone, and a checked original replacement. Production
 WCX dispatch, independent parser integration and packaging remain disabled.
+
+
+## Native WCX plan (read-only)
+
+The standalone planner resolves partitionN using native panel order, carries
+the complete range proof, probes FAT/NTFS, and translates ordered add/replace,
+mkdir and file/empty-directory deletion to ABI operation codes. It rejects
+cross-partition batches, duplicate names, missing ancestors, roots, and
+reparse-marked entries. Initial requested names are limited to ASCII; native
+listing and the checked DLL transaction remain separate proofs. This is not a
+write authorization or production dispatch. CI checks independent FAT16,
+FAT32 and NTFS plans and original physical SHA256.
