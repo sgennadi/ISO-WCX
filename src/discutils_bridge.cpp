@@ -13,6 +13,7 @@
 #include "iso_wcx/vhdx_reader.hpp"
 #include <memory>
 #include <stdexcept>
+#include <random>
 #endif
 
 namespace iso_wcx::discutils {
@@ -246,7 +247,7 @@ namespace {
 StageResult stage_locked(const Api& api,const fs::path& source,
     const fs::path& destination,const std::vector<ArchiveChange>& changes,
     du_batch_progress_fn callback,intptr_t context,FileGuard& original,
-    DWORD stage_access,std::unique_ptr<FileGuard>& staged) {
+    DWORD stage_access,std::unique_ptr<FileGuard>& staged,bool infer_delete_type=false) {
     StageResult result;
     try {
         if(!simple_vhdx(source)||!simple_vhdx(destination)||
@@ -274,7 +275,7 @@ StageResult stage_locked(const Api& api,const fs::path& source,
             change.source=payload;
         }
         VirtualDiskReader source_disk(original.reader());
-        const auto plan=plan_vhdx_wcx_edit(source_disk,frozen);
+        const auto plan=plan_vhdx_wcx_edit(source_disk,frozen,infer_delete_type);
         PartitionProof proof;
         proof.capacity=plan.capacity; proof.sector=plan.sector;
         for(const auto& range:plan.ranges) proof.ranges.push_back({range.offset,range.length});
@@ -328,7 +329,7 @@ StageResult stage_wcx_batch(const Api& api,const fs::path& source,
 }
 ReplaceResult replace_wcx_batch(const Api& api,const fs::path& source,
     const fs::path& stage,const fs::path& backup,const std::vector<ArchiveChange>& changes,
-    du_batch_progress_fn callback,intptr_t context) {
+    du_batch_progress_fn callback,intptr_t context,bool infer_delete_type) {
     ReplaceResult result;
     try {
         if(!replacement_paths(source,stage,backup)) {
@@ -339,7 +340,7 @@ ReplaceResult replace_wcx_batch(const Api& api,const fs::path& source,
         Rename to_backup(backup),to_source(source);
         std::unique_ptr<FileGuard> staged;
         const auto prepared=stage_locked(api,source,stage,changes,callback,context,
-            original,GENERIC_READ|DELETE|WRITE_DAC,staged);
+            original,GENERIC_READ|DELETE|WRITE_DAC,staged,infer_delete_type);
         result.status=prepared.status;
         result.failed_index=prepared.failed_index;
         result.staged_retained=prepared.staged_retained;
@@ -359,6 +360,55 @@ ReplaceResult replace_wcx_batch(const Api& api,const fs::path& source,
         result.status=DU_OK;
         return result;
     } catch(const std::exception&) { result.status=DU_IO; return result; }
+}
+
+namespace {
+int32_t __cdecl wcx_progress(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t,intptr_t context) noexcept {
+    try {
+        const auto& progress=*reinterpret_cast<const EditProgress*>(context);
+        return progress && !progress()?1:0;
+    } catch(...) { return 1; }
+}
+std::wstring unique_suffix() {
+    std::random_device random;
+    constexpr wchar_t hex[]=L"0123456789abcdef";
+    std::wstring result;
+    result.reserve(32);
+    for(unsigned i=0;i<4;++i) {
+        auto value=static_cast<std::uint32_t>(random());
+        for(unsigned j=0;j<8;++j) {
+            result.push_back(hex[value&15u]);
+            value>>=4;
+        }
+    }
+    return result;
+}
+}
+void edit_vhdx_wcx_dispatch(const fs::path& installation_dir,const fs::path& image,
+    const std::vector<ArchiveChange>& changes,const EditProgress& progress) {
+    if(changes.empty()) return;
+    if(progress&&!progress()) throw EditCancelled();
+    const auto api=load(installation_dir);
+    if(!api) throw EditUnsupported("experimental DiscUtils DLL missing or ABI mismatch");
+    const auto source=fs::absolute(image).lexically_normal();
+    if(!simple_vhdx(source)) throw EditUnsupported("experimental DiscUtils requires local VHDX");
+    const auto stem=source.filename().wstring()+L".iso-wcx-"+unique_suffix();
+    const auto stage=source.parent_path()/(stem+L".stage.vhdx");
+    const auto backup=source.parent_path()/(stem+L".backup.vhdx");
+    // TC DeleteList omits directory types. Infer from the independently
+    // validated guest tree while the original is locked; never infer by
+    // filename suffix or accept a recursive nonempty-directory removal.
+    const auto result=replace_wcx_batch(*api,source,stage,backup,changes,
+        wcx_progress,reinterpret_cast<intptr_t>(&progress),true);
+    if(result.status==DU_OK&&result.published&&result.backup_retained) return;
+    if(result.backup_retained)
+        throw std::runtime_error("DiscUtils publication failed; original backup retained alongside image");
+    if(result.staged_retained)
+        throw std::runtime_error("DiscUtils publication/verification failed; stage retained alongside image");
+    if(result.status==DU_CANCELLED) throw EditCancelled();
+    if(result.status==DU_UNSUPPORTED||result.status==DU_INVALID)
+        throw EditUnsupported("DiscUtils rejected VHDX edit preflight or operation");
+    throw std::runtime_error("DiscUtils edit failed; source may be open or unsupported");
 }
 #endif
 ReplaceResult replace_batch(const Api& api,const fs::path& source,const fs::path& stage,

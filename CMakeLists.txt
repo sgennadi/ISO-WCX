@@ -387,6 +387,10 @@ endif()
 target_include_directories(iso_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 # Compile-only experimental bridge; no archive dispatch or release dependency.
 option(ISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE "Build the experimental Native AOT bridge" OFF)
+option(ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH "Enable test-only VHDX WCX dispatch" OFF)
+if(ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH AND (NOT ISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE OR NOT BUILD_TESTING))
+  message(FATAL_ERROR "DiscUtils WCX dispatch requires the experimental bridge and BUILD_TESTING")
+endif()
 if(ISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE)
   if(NOT WIN32)
     message(FATAL_ERROR "DiscUtils native bridge currently requires Windows")
@@ -636,6 +640,14 @@ if(WIN32)
               src/vendor/universal_diagnostics_embedded.cpp
               "${CMAKE_CURRENT_BINARY_DIR}/iso_wcx_version.rc")
   target_link_libraries(ISO-WCX PRIVATE iso_disc winhttp bcrypt advapi32 shell32 comdlg32 user32 gdi32)
+  if(ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH)
+    target_compile_definitions(ISO-WCX PRIVATE ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH=1)
+    if(BUILD_TESTING)
+      add_executable(discutils_wcx_dispatch_tests tests/discutils_wcx_dispatch.cpp)
+      target_link_libraries(discutils_wcx_dispatch_tests PRIVATE iso_disc)
+      add_dependencies(discutils_wcx_dispatch_tests ISO-WCX)
+    endif()
+  endif()
   target_compile_definitions(ISO-WCX PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
     ISO_WCX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     ISO_WCX_VERSION_MINOR=${PROJECT_VERSION_MINOR}

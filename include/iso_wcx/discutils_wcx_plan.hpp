@@ -26,9 +26,11 @@ struct WcxEditPlan {
 // complete geometry under its locked source before this plan may be executed.
 // No archive dispatch or production capability is enabled here.
 WcxEditPlan plan_vhdx_wcx_edit(const std::filesystem::path& image,
-                              const std::vector<ArchiveChange>& changes);
+                              const std::vector<ArchiveChange>& changes,
+                              bool infer_delete_type=false);
 WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
-                              const std::vector<ArchiveChange>& changes);
+                              const std::vector<ArchiveChange>& changes,
+                              bool infer_delete_type=false);
 // Independent native readback: complete partition geometry and selected tree,
 // plus exact bytes of each written default stream. Caller must lock payloads.
 // Returns false on a semantic mismatch; parser/IO errors can throw.

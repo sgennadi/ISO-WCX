@@ -103,12 +103,12 @@ private:
 };
 }
 WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
-                              const std::vector<ArchiveChange>& changes) {
+                              const std::vector<ArchiveChange>& changes,bool infer_delete_type) {
     VirtualDiskReader disk(image);
-    return plan_vhdx_wcx_edit(disk,changes);
+    return plan_vhdx_wcx_edit(disk,changes,infer_delete_type);
 }
 WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
-                              const std::vector<ArchiveChange>& changes) {
+                              const std::vector<ArchiveChange>& changes,bool infer_delete_type) {
     if(changes.empty() || changes.size()>1024) reject("invalid virtual edit batch size");
     std::vector<Target> targets;
     for(const auto& change:changes) {
@@ -145,18 +145,19 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
         }
         auto old=entries.find(key);
         if(old!=entries.end() && (old->second.path!=guest ||
-            old->second.directory!=change.directory || (old->second.attrs&0x400)))
+            (!(change.remove && infer_delete_type) && old->second.directory!=change.directory) || (old->second.attrs&0x400)))
             reject("guest target type, case or reparse mismatch");
         PlannedOperation op; op.guest_path=guest;
         if(change.remove) {
             if(!change.source.empty() || old==entries.end()) reject("invalid guest deletion");
-            if(change.directory) {
+            const bool directory=old->second.directory;
+            if(directory) {
                 const auto prefix=key+"/";
                 const auto child=entries.lower_bound(prefix);
                 if(child!=entries.end() && child->first.starts_with(prefix))
                     reject("guest directory is not empty");
             }
-            op.code=change.directory?4:3; entries.erase(old);
+            op.code=directory?4:3; entries.erase(old);
         } else if(change.directory) {
             if(old!=entries.end()) reject("guest directory already exists");
             if(!change.source.empty() &&

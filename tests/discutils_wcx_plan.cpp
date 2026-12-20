@@ -69,6 +69,15 @@ void verify_generated(const fs::path& root) {
             [](std::uint64_t,std::size_t count) { return std::vector<std::uint8_t>(count-1); });
     } catch(const std::exception&) { short_refused=true; }
     check(short_refused);
+    const auto fixture=root/"before.vhdx";
+    const std::vector<ArchiveChange> untyped={
+        {"partition1/Folder/NESTED.TXT",{},true,false},
+        {"partition1/Folder",{},true,false}};
+    refused([&]{plan_vhdx_wcx_edit(fixture,untyped);});
+    refused([&]{plan_vhdx_wcx_edit(fixture,{{"partition1/Folder",{},true,false}},true);});
+    const auto inferred=plan_vhdx_wcx_edit(fixture,untyped,true);
+    check(inferred.operations.size()==2&&inferred.operations[0].code==3&&inferred.operations[1].code==4);
+    std::cout<<"PASS locked tree delete-type inference and nonempty directory refusal\n";
     std::cout<<"PASS native VHDX verification and wrong same-size payload refusal\n";
 }
 int main(int argc,char** argv) {

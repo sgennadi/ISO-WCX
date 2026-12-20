@@ -100,7 +100,13 @@ struct ReplaceResult {
 ReplaceResult replace_wcx_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& stage,const std::filesystem::path& backup,
     const std::vector<ArchiveChange>& changes,
-    du_batch_progress_fn callback=nullptr,intptr_t context=0);
+    du_batch_progress_fn callback=nullptr,intptr_t context=0,
+    bool infer_delete_type=false);
+// Test-only WCX dispatch. Uses an explicit trusted absolute installation
+// directory, never PATH or the image directory. A sibling backup is retained.
+void edit_vhdx_wcx_dispatch(const std::filesystem::path& installation_dir,
+    const std::filesystem::path& source,const std::vector<ArchiveChange>& changes,
+    const EditProgress& progress={});
 ReplaceResult replace_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& stage,const std::filesystem::path& backup,
     uint32_t partition,uint32_t filesystem,const std::vector<Operation>& operations,

@@ -3,6 +3,9 @@
 #include "iso_wcx/disc.hpp"
 #include "iso_wcx/wim_open_indicator.hpp"
 #include "iso_wcx/archive_edit.hpp"
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+#include "iso_wcx/discutils_bridge.hpp"
+#endif
 #include "iso_wcx/wcx_updater.hpp"
 #include "iso_wcx/update_live_worker.hpp"
 #include "iso_wcx/tc_registration_repair.hpp"
@@ -401,6 +404,22 @@ void log_edit_failure(const std::wstring& archive,bool remove,const char* reason
         // Diagnostics must never change the WCX operation result.
     }
 }
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+std::filesystem::path discutils_install_dir() {
+    // Resolve the WCX module itself, not the host executable or current directory.
+    static int module_anchor=0;
+    HMODULE module=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&module_anchor),&module))
+        throw iso_wcx::EditUnsupported("cannot resolve WCX installation directory");
+    std::wstring path(32768,L'\0');
+    const auto count=GetModuleFileNameW(module,path.data(),static_cast<DWORD>(path.size()));
+    if(!count||count>=path.size()) throw iso_wcx::EditUnsupported("cannot resolve WCX module path");
+    path.resize(count);
+    return std::filesystem::path(path).parent_path();
+}
+#endif
 int do_edit(const std::wstring& archive,const std::wstring& subpath,const std::wstring& source,
             const std::vector<std::wstring>& names,bool remove,int flags) {
     unsigned image_index=0;
@@ -495,6 +514,10 @@ int do_edit(const std::wstring& archive,const std::wstring& subpath,const std::w
             }
             iso_wcx::edit_wim(image,changes,progress,status);
         }
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+        else if(ext==L".vhdx")
+            iso_wcx::discutils::edit_vhdx_wcx_dispatch(discutils_install_dir(),image,changes,progress);
+#endif
         else iso_wcx::edit_fat(image,changes,progress);
         return finish(0);
     }catch(const iso_wcx::EditCancelled&){return finish(E_EABORTED,"cancelled");}

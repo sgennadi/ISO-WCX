@@ -369,3 +369,31 @@ a production write authorization.
 The index-entry bounds check also requires room for a child pointer before
 subtracting its size. The FAT replacement test runs before the NTFS fixtures
 so its result remains visible if later NTFS verification fails.
+
+## Verified results and test-only WCX dispatch
+
+Commit 30bf8c1 passed all six DiscUtils CI jobs:
+https://github.com/sgennadi/ISO-WCX/actions/runs/50673182596.
+Both Windows Native AOT architectures passed FAT16/FAT32 and single- and
+multi-partition NTFS staging, recovery/backup collision, cancellation and
+unchanged original SHA256; the Linux independent planner passed.
+
+A separate opt-in CMake switch ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+(default OFF, requires the bridge) routes WCX PackFiles/DeleteFiles for
+VHDX to the validated DLL transaction. The DLL is resolved from the WCX
+module directory, not the current directory or the image directory. There
+is no fallback after a refusal. The path creates a unique sibling stage
+and retained backup. DeleteList's missing type is inferred only from the
+locked native tree. Nonempty directories require explicit, ordered
+child removals. F7 requires an empty source directory. CI now additionally
+loads the actual experimental WCX DLL and invokes its Unicode exports on
+FAT16 and NTFS. The test checks cancellation, source sharing violations,
+backups, independent readback and directory deletion. ANSI uses the same
+common dispatch but is not yet separately host-tested.
+
+This is not a production TC release. Open WCX virtual reader handles may
+block the DELETE-access guard; the test requires the source to remain
+unchanged in that case. Safe invalidation/refresh of open panel handles,
+Unicode guest edit names, recursive directory packing, full untouched
+metadata/stream preservation, native cancellation during readback,
+signed packaging and updater integration remain outstanding.

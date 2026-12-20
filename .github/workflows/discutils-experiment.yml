@@ -16,6 +16,8 @@ on:
       - 'include/iso_wcx/discutils_wcx_plan.hpp'
       - 'tests/discutils_wcx_plan.cpp'
       - 'tests/discutils_wcx_stage.cpp'
+      - 'tests/discutils_wcx_dispatch.cpp'
+      - 'src/wcx.cpp'
       - 'tests/test_discutils_wcx_verify.py'
       - 'CMakeLists.txt'
       - 'tests/test_discutils_interop.py'
@@ -137,9 +139,9 @@ jobs:
         shell: pwsh
         run: |
           $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
-          cmake -S . -B build-wcx-stage -A $arch -DISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE=ON
+          cmake -S . -B build-wcx-stage -A $arch -DISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE=ON -DISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-wcx-stage --config Release --target discutils_wcx_stage_tests --parallel 2
+          cmake --build build-wcx-stage --config Release --target discutils_wcx_stage_tests discutils_wcx_dispatch_tests --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify WCX planner and DLL staging with native readback
         shell: pwsh
@@ -153,6 +155,14 @@ jobs:
             if ((Get-FileHash $f.FullName).Hash -ne $before[$f.FullName]) { throw "Source changed: $($f.Name)" }
           }
           Write-Host "PASS integrated staging original SHA256 unchanged"
+      - name: Exercise actual experimental WCX exports
+        shell: pwsh
+        run: |
+          $out = './build-wcx-stage/Release'
+          Copy-Item ./discutils-native/DiscUtilsNative.dll "$out/DiscUtilsNative.dll"
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          & "$out/discutils_wcx_dispatch_tests.exe" "$out/ISO-WCX.$suffix" ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Store experimental native DLL and ABI
         uses: actions/upload-artifact@v7
         with:
