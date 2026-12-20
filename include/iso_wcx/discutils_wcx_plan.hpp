@@ -8,15 +8,26 @@ struct PlannedOperation {
     std::string guest_path; // UTF-8, relative slash-separated
     std::filesystem::path payload;
 };
+struct PlannedEntry {
+    std::string path;
+    std::uint64_t size{};
+    bool directory{};
+    friend bool operator==(const PlannedEntry&,const PlannedEntry&)=default;
+};
 struct WcxEditPlan {
     std::uint64_t capacity{};
     std::uint32_t sector{}, partition{}, filesystem{};
     std::vector<PartitionRange> ranges;
     std::vector<PlannedOperation> operations;
+    std::vector<PlannedEntry> expected_entries;
 };
 // Read-only preflight. The checked DLL batch must independently validate the
 // complete geometry under its locked source before this plan may be executed.
 // No archive dispatch or production capability is enabled here.
 WcxEditPlan plan_vhdx_wcx_edit(const std::filesystem::path& image,
                               const std::vector<ArchiveChange>& changes);
+// Independent native readback: complete partition geometry and selected tree,
+// plus exact bytes of each written default stream. Caller must lock payloads.
+// Returns false on a semantic mismatch; parser/IO errors can throw.
+bool verify_vhdx_wcx_stage(const std::filesystem::path& image,const WcxEditPlan& plan);
 }

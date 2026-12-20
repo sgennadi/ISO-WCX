@@ -317,3 +317,23 @@ data-only BPB profile only with a byte-identical backup at the partition end.
 All existing MFT, bounds, name, stream and index validations remain in place.
 Synthetic tests include the matching backup and five corruption/refusal cases;
 the real fixture remains in CI (not replaced by the synthetic test).
+
+
+## WCX-to-DLL staging integration prototype (ABI v7)
+
+The experimental root target now provides stage_wcx_batch. It holds the
+source and payload read guards before native planning, constructs the full
+independent partition proof, converts the ordered requested names to the
+checked DLL ABI and stages to a new sibling path. It never replaces the
+original. After the DLL reports success, the native reader separately
+verifies the complete selected namespace (exact names, types and lengths),
+full partition geometry and each written default stream byte-for-byte with
+bounded memory. A failed independent verification retains the stage but
+reports failure, not permission to publish. It does not yet compare all
+untouched streams or metadata, and ASCII-only requested guest names remain.
+The added Windows x86/x64 integration test covers FAT16, FAT32, single-partition
+NTFS and a 6 GiB multi-partition NTFS fixture; it checks source locks,
+cancellation, collision, add/replace/mkdir/delete/rmdir and wrong same-size
+payload rejection. CI compares original physical SHA256. Native readback does
+not yet have a separate cancellation callback. Production dispatch,
+automatic replacement, signed packaging and updater integration remain disabled.

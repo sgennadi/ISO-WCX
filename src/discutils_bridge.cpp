@@ -7,6 +7,10 @@
 #include <type_traits>
 #include <cstddef>
 #include <cstring>
+#ifdef ISO_WCX_DISCUTILS_STAGE
+#include "iso_wcx/discutils_wcx_plan.hpp"
+#include <memory>
+#endif
 
 namespace iso_wcx::discutils {
 namespace fs=std::filesystem;
@@ -139,6 +143,12 @@ public:
     ~FileGuard(){ if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
     FileGuard(const FileGuard&)=delete;
     FileGuard& operator=(const FileGuard&)=delete;
+    bool ordinary_payload() const noexcept {
+        if(handle==INVALID_HANDLE_VALUE || GetFileType(handle)!=FILE_TYPE_DISK) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        return GetFileInformationByHandle(handle,&info) &&
+            !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE));
+    }
     bool plain() const noexcept {
         if(handle==INVALID_HANDLE_VALUE) return false;
         BY_HANDLE_FILE_INFORMATION info{};
@@ -206,6 +216,67 @@ struct Rename {
     }
 };
 }
+#ifdef ISO_WCX_DISCUTILS_STAGE
+StageResult stage_wcx_batch(const Api& api,const fs::path& source,
+    const fs::path& destination,const std::vector<ArchiveChange>& changes,
+    du_batch_progress_fn callback,intptr_t context) {
+    StageResult result;
+    try {
+        if(!simple_vhdx(source)||!simple_vhdx(destination)||
+           !same_name(source.parent_path(),destination.parent_path())||
+           same_name(source,destination)||!absent(destination)||
+           changes.empty()||changes.size()>1024||!api.edit_batch_checked) {
+            result.status=DU_INVALID; return result;
+        }
+        // Read-only guard permits the C++ reader and DLL to open new read
+        // handles, but denies source writes and delete/rename until verification.
+        FileGuard original(source,GENERIC_READ);
+        if(!original.plain()) return result;
+        std::vector<std::unique_ptr<FileGuard>> payload_locks;
+        // Freeze each payload's size and contents across both readers. The
+        // DLL independently opens all payloads read-only before its clone.
+        auto frozen=changes;
+        for(auto& change:frozen) {
+            if(change.remove||change.directory) continue;
+            if(change.source.empty()) { result.status=DU_INVALID; return result; }
+            const auto payload=fs::absolute(change.source);
+            const auto name=payload.native();
+            if(!valid_path(name)||name.find(L':',2)!=std::wstring::npos) {
+                result.status=DU_INVALID; return result;
+            }
+            auto lock=std::make_unique<FileGuard>(payload,GENERIC_READ);
+            if(!lock->ordinary_payload()) return result;
+            payload_locks.push_back(std::move(lock));
+            change.source=payload;
+        }
+        const auto plan=plan_vhdx_wcx_edit(source,frozen);
+        PartitionProof proof;
+        proof.capacity=plan.capacity; proof.sector=plan.sector;
+        for(const auto& range:plan.ranges) proof.ranges.push_back({range.offset,range.length});
+        std::vector<Operation> operations;
+        for(const auto& op:plan.operations) {
+            // Planner currently accepts only ASCII requested guest names.
+            std::wstring path;
+            for(const auto c:op.guest_path) path.push_back(c=='/'?L'\\':static_cast<wchar_t>(c));
+            operations.push_back({op.code,std::move(path),op.payload});
+        }
+        result.status=edit_batch(api,source,destination,plan.partition,plan.filesystem,
+            operations,callback,context,result.failed_index,&proof);
+        if(result.status!=DU_OK) return result;
+        result.staged_retained=true;
+        result.status=DU_IO;
+        FileGuard staged(destination,GENERIC_READ);
+        if(!staged.plain()||!verify_vhdx_wcx_stage(destination,plan)) return result;
+        result.verified=true;
+        result.status=DU_OK;
+        return result;
+    } catch(const EditUnsupported&) {
+        // Never delete or replace either name on exception.
+        result.status=result.staged_retained?DU_IO:DU_UNSUPPORTED;
+        return result;
+    } catch(const std::exception&) { result.status=DU_IO; return result; }
+}
+#endif
 ReplaceResult replace_batch(const Api& api,const fs::path& source,const fs::path& stage,
     const fs::path& backup,uint32_t partition,uint32_t filesystem,
     const std::vector<Operation>& operations,du_batch_progress_fn callback,intptr_t context,const PartitionProof* proof) {

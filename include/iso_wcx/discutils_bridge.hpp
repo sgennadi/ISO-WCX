@@ -1,6 +1,7 @@
 #pragma once
 #ifdef _WIN32
 #include "iso_wcx/discutils_native.h"
+#include "iso_wcx/archive_edit.hpp"
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -67,6 +68,21 @@ int32_t edit_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& destination,uint32_t partition,uint32_t filesystem,
     const std::vector<Operation>& operations,du_batch_progress_fn callback,
     intptr_t context,uint32_t& failed_index,const PartitionProof* proof=nullptr);
+
+// Root CMake experimental bridge only. Lock original against writes/renames,
+// build an independent plan, perform ABI-v7 checked staging, then independently
+// verify the complete selected tree and edited default streams. Never publish
+// to the original name. A failed native readback leaves an unverified stage
+// for diagnosis; the caller must not consume it as a successful result.
+struct StageResult {
+    int32_t status=DU_IO;
+    uint32_t failed_index=UINT32_MAX;
+    bool staged_retained=false;
+    bool verified=false;
+};
+StageResult stage_wcx_batch(const Api& api,const std::filesystem::path& source,
+    const std::filesystem::path& destination,const std::vector<ArchiveChange>& changes,
+    du_batch_progress_fn callback=nullptr,intptr_t context=0);
 
 // Experimental recoverable publication. All paths must be distinct siblings
 // in a trusted local directory; backup and stage must not exist.

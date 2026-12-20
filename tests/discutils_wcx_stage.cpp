@@ -1,0 +1,113 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "iso_wcx/discutils_bridge.hpp"
+#include "iso_wcx/discutils_wcx_plan.hpp"
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace fs=std::filesystem;
+using namespace iso_wcx;
+using namespace iso_wcx::discutils;
+namespace {
+void require(bool ok,const char* message) {
+    if(!ok) throw std::runtime_error(message);
+}
+void write(const fs::path& path,const std::string& bytes) {
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    require(bool(out),"write fixture payload");
+}
+struct LockProbe {
+    fs::path source,payload;
+    bool attempted=false,blocked=false;
+};
+bool denies_write(const fs::path& path) {
+    const auto handle=CreateFileW(path.c_str(),GENERIC_WRITE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+    if(handle==INVALID_HANDLE_VALUE) return GetLastError()==ERROR_SHARING_VIOLATION;
+    CloseHandle(handle); return false;
+}
+int32_t __cdecl cancellation(uint32_t phase,uint32_t,uint32_t,uint64_t,uint64_t,intptr_t context) {
+    auto& probe=*reinterpret_cast<LockProbe*>(context);
+    if(phase==1) {
+        probe.attempted=true;
+        probe.blocked=denies_write(probe.source)&&denies_write(probe.payload);
+        return 1;
+    }
+    return 0;
+}
+void expect_success(const StageResult& result,const char* action) {
+    if(result.status!=DU_OK || !result.staged_retained || !result.verified ||
+       result.failed_index!=UINT32_MAX)
+        throw std::runtime_error(std::string(action)+" status="+std::to_string(result.status)+
+            " index="+std::to_string(result.failed_index)+
+            " stage="+std::to_string(result.staged_retained)+
+            " verified="+std::to_string(result.verified));
+}
+void exercise(const Api& api,const fs::path& root,const fs::path& source,
+              const std::string& prefix,const std::string& existing,uint32_t kind) {
+    std::cout<<"Stage fixture: "<<source.filename().string()<<std::endl;
+    const auto payload=root/L"wcx-stage-payload.bin",stage=root/L"wcx-stage-result.vhdx",
+        deleted=root/L"wcx-stage-deleted.vhdx",rejected=root/L"wcx-stage-rejected.vhdx";
+    const std::string content(128*1024+13,'X');
+    write(payload,content);
+    auto changes=std::vector<ArchiveChange>{
+        {prefix+"NEW_DIR",{},false,true},
+        {prefix+"NEW_DIR/NEW.TXT",payload},
+        {prefix+existing,payload}};
+    // Diagnose native parser errors before the wrapper converts them to DU_IO.
+    const auto plan=plan_vhdx_wcx_edit(source,changes);
+    require(plan.filesystem==kind,"unexpected planner filesystem");
+    if(source.filename()==L"ntfs-large.vhdx")
+        require(plan.partition==1&&plan.ranges.size()==2,"multi-partition plan");
+    require(!verify_vhdx_wcx_stage(source,plan),"original mistaken for result");
+    const auto invalid=stage_wcx_batch(api,source,rejected,{{prefix+"MISSING/FILE.BIN",payload}});
+    require(invalid.status==DU_UNSUPPORTED&&!invalid.staged_retained&&!fs::exists(rejected),
+        "invalid ancestor did not fail before clone");
+    LockProbe probe{source,payload};
+    const auto stopped=stage_wcx_batch(api,source,rejected,changes,cancellation,
+        reinterpret_cast<intptr_t>(&probe));
+    require(stopped.status==DU_CANCELLED&&probe.attempted&&probe.blocked&&
+        !stopped.staged_retained&&!fs::exists(rejected),"cancel/lock failure");
+    write(rejected,"DO NOT OVERWRITE");
+    const auto conflict=stage_wcx_batch(api,source,rejected,changes);
+    require(conflict.status==DU_INVALID&&!conflict.staged_retained&&
+        fs::file_size(rejected)==16,"destination collision");
+    fs::remove(rejected);
+    expect_success(stage_wcx_batch(api,source,stage,changes),"stage add/replace/mkdir");
+    require(verify_vhdx_wcx_stage(stage,plan),"native independent verification");
+    write(payload,std::string(content.size(),'Y'));
+    bool rejected_bytes=false;
+    try { rejected_bytes=!verify_vhdx_wcx_stage(stage,plan); }
+    catch(const std::exception&) { rejected_bytes=true; }
+    require(rejected_bytes,"same-size wrong content accepted");
+    write(payload,content);
+    const std::vector<ArchiveChange> removals={
+        {prefix+"NEW_DIR/NEW.TXT",{},true,false},
+        {prefix+"NEW_DIR",{},true,true}};
+    const auto removal_plan=plan_vhdx_wcx_edit(stage,removals);
+    expect_success(stage_wcx_batch(api,stage,deleted,removals),"stage delete/rmdir");
+    require(verify_vhdx_wcx_stage(deleted,removal_plan),"native delete readback");
+    require(verify_vhdx_wcx_stage(stage,plan),"intermediate source changed");
+    for(const auto& path:{payload,stage,deleted}) require(fs::remove(path),"fixture cleanup");
+    for(const auto& item:fs::directory_iterator(root))
+        require(item.path().filename().wstring().rfind(L".du-edit-",0)!=0,"temporary clone leak");
+    std::cout<<"PASS locked checked WCX staging, exact native namespace and payload readback"<<std::endl;
+}
+}
+int wmain(int argc,wchar_t** argv) {
+    try {
+        require(argc==3,"usage: stage-test DLL_DIR FIXTURES");
+        auto api=load(fs::canonical(argv[1]));
+        require(api.has_value(),"load Native DLL");
+        const auto root=fs::canonical(argv[2]);
+        exercise(*api,root,root/L"fat16.vhdx","partition1/","README.TXT",2);
+        exercise(*api,root,root/L"fat32.vhdx","partition1/","README.TXT",2);
+        exercise(*api,root,root/L"ntfs-gpt.vhdx","partition1/","Reports/KEEP.TXT",1);
+        exercise(*api,root,root/L"ntfs-large.vhdx","partition2/","KEEP.TXT",1);
+        std::cout<<"PASS native WCX stage "<<sizeof(void*)*8<<"-bit"<<std::endl;
+        return 0;
+    } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
+}
