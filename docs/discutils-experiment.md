@@ -397,3 +397,29 @@ unchanged in that case. Safe invalidation/refresh of open panel handles,
 Unicode guest edit names, recursive directory packing, full untouched
 metadata/stream preservation, native cancellation during readback,
 signed packaging and updater integration remain outstanding.
+
+## Open WCX VHDX panels in the opt-in test build
+
+Before a VHDX edit, the adapter takes a nonblocking open/edit gate and
+leases every matching in-process VHDX panel (file identity comparison
+also covers aliases). Only when all are idle does it destroy their
+readers, releasing the source handle. A read or extraction in progress
+causes refusal; no other panel is invalidated in that case. It rejects
+new VHDX opens and probes during the edit, and rejects reentrant edit
+dispatch rather than waiting on the callback thread. The registry removes
+closed handles before freeing the state. The old enumeration is deliberately
+invalidated, including after a later refused/cancelled edit, so the host
+must reopen the archive. It never redirects an old cursor to a new image.
+External locks remain a hard refusal. The existing host contract still
+requires that a caller not close a handle concurrently with its own
+active ReadHeader/ProcessFile call.
+
+Windows x86/x64 CI exercises both open panels, F7/F5/Delete while panels
+are open, stale-read refusal, fresh listings and edit attempted inside an
+extraction callback. The experimental WCX also suppresses automatic
+update probes. On passage of all experiment jobs CI uploads a single
+dual-architecture lab ZIP with matched WCX/DLL pairs in separate folders
+and SHA256 manifests. No installer, association change, production
+release, or updater publication is performed. Real TC UI refresh and
+all previously noted data preservation and namespace limitations remain
+unverified; this is for disposable image copies only.

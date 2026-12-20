@@ -163,6 +163,22 @@ jobs:
           $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
           & "$out/discutils_wcx_dispatch_tests.exe" "$out/ISO-WCX.$suffix" ./aot-fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare architecture-specific test pair
+        shell: pwsh
+        run: |
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          New-Item -ItemType Directory ./wcx-lab | Out-Null
+          Copy-Item "./build-wcx-stage/Release/ISO-WCX.$suffix" ./wcx-lab/
+          Copy-Item ./discutils-native/DiscUtilsNative.dll ./wcx-lab/
+          Get-ChildItem ./wcx-lab -File | Get-FileHash | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content -Encoding ascii ./wcx-lab/SHA256SUMS.txt
+      - name: Store actual tested WCX and matching native DLL
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-wcx-lab-${{ matrix.rid }}
+          if-no-files-found: error
+          path: wcx-lab/
       - name: Store experimental native DLL and ABI
         uses: actions/upload-artifact@v7
         with:
@@ -218,3 +234,42 @@ jobs:
           sha256sum plan-fixtures/*.vhdx > plan-before.sha256
           ./build-discutils/discutils_wcx_plan_tests plan-fixtures
           sha256sum --check plan-before.sha256
+
+  lab-package:
+    name: One dual-architecture test ZIP (not a release)
+    needs: [managed, native-aot, independent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: discutils-wcx-lab-*
+          path: downloaded
+      - name: Verify matched test binaries and prepare package
+        run: |
+          mkdir lab-package
+          for arch in win-x86 win-x64; do
+            mv "downloaded/discutils-wcx-lab-$arch" "lab-package/$arch"
+            (cd "lab-package/$arch" && sha256sum --check SHA256SUMS.txt)
+          done
+          test -f lab-package/win-x86/ISO-WCX.wcx
+          test -f lab-package/win-x64/ISO-WCX.wcx64
+          test -f lab-package/win-x86/DiscUtilsNative.dll
+          test -f lab-package/win-x64/DiscUtilsNative.dll
+          cat > lab-package/README.txt <<'EOF'
+          ISO-WCX VHDX / DiscUtils experimental lab build
+          NOT a Stable release or automatic update.
+          Use only a separate test installation and disposable image copies.
+          Select the folder matching Total Commander architecture. Keep its
+          DiscUtilsNative.dll beside its WCX file. Do not mix architectures.
+          Existing external file sharing conflicts cause refusal. Reopen the
+          archive after every edit attempt if its old panel was invalidated.
+          Retain the sibling backup until all content is independently tested.
+          Real Total Commander GUI behavior has not been certified.
+          EOF
+      - name: Store combined ZIP only after all experiment jobs passed
+        uses: actions/upload-artifact@v7
+        with:
+          name: ISO-WCX-DiscUtils-VHDX-LAB-x86-x64
+          path: lab-package/
+          if-no-files-found: error

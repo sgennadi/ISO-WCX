@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <new>
 #include <string>
@@ -54,9 +55,12 @@ using ChangeW=int (__stdcall*)(wchar_t*,int);
 struct State {
     explicit State(std::filesystem::path p,
                    iso_wcx::ArchiveOpenProgress open_progress = {})
-        :archive_path(p),disc(std::move(p),std::move(open_progress)){}
+        :archive_path(p),disc(std::in_place,std::move(p),std::move(open_progress)){}
     std::filesystem::path archive_path;
-    iso_wcx::Disc disc;
+    std::optional<iso_wcx::Disc> disc;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+    std::atomic_bool in_use{false};
+#endif
     std::size_t cursor=0;
     ProgressA progress_a=nullptr;
     ProgressW progress_w=nullptr;
@@ -68,6 +72,50 @@ struct State {
 // extraction is serialized by WimArchive::read_mutex_.
 std::mutex open_wim_states_mutex;
 std::vector<State*> open_wim_states;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+// Never wait on a handle that might be inside a host callback on this thread.
+// A non-blocking atomic lease also makes a recursive attempt well-defined.
+class PanelLease {
+public:
+    explicit PanelLease(std::atomic_bool& busy, bool needed=true) noexcept
+        :busy_(needed&&!busy.exchange(true,std::memory_order_acq_rel)?&busy:nullptr),
+         granted_(!needed||busy_!=nullptr) {}
+    ~PanelLease(){if(busy_)busy_->store(false,std::memory_order_release);}
+    PanelLease(const PanelLease&)=delete;
+    PanelLease& operator=(const PanelLease&)=delete;
+    explicit operator bool() const noexcept{return granted_;}
+private:
+    std::atomic_bool* busy_;
+    bool granted_;
+};
+std::atomic_bool vhdx_open_edit_gate{false};
+std::atomic_bool experimental_edit_gate{false};
+std::mutex open_vhdx_states_mutex;
+std::vector<State*> open_vhdx_states;
+bool is_vhdx_extension(const std::filesystem::path& image) {
+    auto ext=image.extension().wstring();
+    std::transform(ext.begin(),ext.end(),ext.begin(),
+        [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
+    return ext==L".vhdx";
+}
+void invalidate_vhdx_panels(const std::filesystem::path& image) {
+    std::lock_guard<std::mutex> lock(open_vhdx_states_mutex);
+    std::vector<State*> matches;
+    std::vector<std::unique_ptr<PanelLease>> leases;
+    for(auto* open:open_vhdx_states) {
+        std::error_code ec;
+        if(!std::filesystem::equivalent(open->archive_path,image,ec)||ec)continue;
+        auto lease=std::make_unique<PanelLease>(open->in_use);
+        if(!*lease)throw iso_wcx::EditUnsupported("VHDX panel is busy; retry after extraction");
+        matches.push_back(open);
+        leases.push_back(std::move(lease));
+    }
+    // All leases acquired before releasing ANY reader. An edit can invalidate
+    // the old enumeration even if its later validation or publication fails.
+    // Never redirect stale indexes to a different archive generation.
+    for(auto* open:matches)open->disc.reset();
+}
+#endif
 
 // CanYouHandleThisFile is invoked BEFORE OpenArchive by some TC versions.
 // Constructing Disc here used to enumerate every WIM index twice without
@@ -78,6 +126,11 @@ bool is_wim_extension(const std::filesystem::path& image) {
     std::transform(ext.begin(),ext.end(),ext.begin(),
         [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
     return ext==L".wim" || ext==L".esd" || ext==L".swm";
+}
+void schedule_host_update_check() {
+#ifndef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+    iso_wcx::schedule_update_check();
+#endif
 }
 bool probe_wim_header(const std::filesystem::path& image) {
     std::ifstream stream(image,std::ios::binary|std::ios::ate);
@@ -137,9 +190,14 @@ void fill_common(HeaderExW& h,const iso_wcx::Item& item) {
 }
 int header_w(State* state,HeaderExW* result) {
     if(!state||!result)return E_BAD_ARCHIVE;
-    if(state->cursor>=state->disc.items().size())return E_END_ARCHIVE;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+    PanelLease lease(state->in_use);
+    if(!lease)return E_BAD_ARCHIVE;
+#endif
+    if(!state->disc)return E_BAD_ARCHIVE;
+    if(state->cursor>=state->disc->items().size())return E_END_ARCHIVE;
     *result={};
-    const auto& item=state->disc.items()[state->cursor];
+    const auto& item=state->disc->items()[state->cursor];
     auto wname=item_path(item);
     if(!copy_fixed(result->FileName,wname))return E_SMALL_BUF;
     fill_common(*result,item);
@@ -168,7 +226,13 @@ std::filesystem::path destination(const iso_wcx::Item& item,const wchar_t* dest_
     return root/std::filesystem::path(item_path(item));
 }
 int do_process(State* state,int operation,const wchar_t* dest_path,const wchar_t* dest_name) {
-    if(!state || state->cursor>=state->disc.items().size())return E_END_ARCHIVE;
+    if(!state)return E_END_ARCHIVE;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+    PanelLease lease(state->in_use);
+    if(!lease)return E_BAD_ARCHIVE;
+#endif
+    if(!state->disc)return E_BAD_ARCHIVE;
+    if(state->cursor>=state->disc->items().size())return E_END_ARCHIVE;
     // TC issues PK_SKIP for every enumerated directory entry. Logging each
     // skip would slow down 100k-file install.wim listings and flood the log.
     // CloseArchive records one summary of the enumerated item count instead.
@@ -182,7 +246,7 @@ int do_process(State* state,int operation,const wchar_t* dest_path,const wchar_t
         return code;
     };
     if(operation!=PK_TEST && operation!=PK_EXTRACT)return finish(E_BAD_ARCHIVE,"invalid operation");
-    const auto& item=state->disc.items()[pos];
+    const auto& item=state->disc->items()[pos];
     try {
         diagnostic.stage(L"copy",0);
         std::wstring wide=item_path(item);
@@ -199,7 +263,7 @@ int do_process(State* state,int operation,const wchar_t* dest_path,const wchar_t
         };
         bool test_only=operation==PK_TEST;
         auto output=test_only?std::filesystem::path{}:destination(item,dest_path,dest_name);
-        if(!state->disc.copy(pos,output,callback,test_only))return finish(E_EABORTED,"cancelled");
+        if(!state->disc->copy(pos,output,callback,test_only))return finish(E_EABORTED,"cancelled");
         return finish(0);
     }catch(const std::filesystem::filesystem_error& e){return finish(E_ECREATE,e.what());}
      catch(const std::exception& e){return finish(E_BAD_ARCHIVE,e.what());}
@@ -209,7 +273,7 @@ int do_process(State* state,int operation,const wchar_t* dest_path,const wchar_t
 
 #define WCX_EXPORT extern "C" __declspec(dllexport)
 WCX_EXPORT HANDLE __stdcall OpenArchiveW(OpenW* d) {
-    iso_wcx::schedule_update_check();
+    schedule_host_update_check();
     if(!d)return nullptr;
     d->OpenResult=E_UNKNOWN_FORMAT;
     if(!d->ArcName)return nullptr;
@@ -217,6 +281,11 @@ WCX_EXPORT HANDLE __stdcall OpenArchiveW(OpenW* d) {
         const auto image=std::filesystem::path(d->ArcName);
         iso_wcx::diagnostics::Operation diagnostic("open",image);
         try {
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+            const bool is_vhdx=is_vhdx_extension(image);
+            PanelLease gate(vhdx_open_edit_gate,is_vhdx);
+            if(!gate)throw iso_wcx::ArchiveOpenCancelled{};
+#endif
             iso_wcx::WimOpenIndicator indicator(image);
             auto state=std::make_unique<State>(
                 image,[&](const iso_wcx::ArchiveOpenStatus& status) {
@@ -231,7 +300,7 @@ WCX_EXPORT HANDLE __stdcall OpenArchiveW(OpenW* d) {
             // copy as well, before returning a WCX archive handle.
             if(!indicator.report(iso_wcx::ArchiveOpenStatus{
                 iso_wcx::ArchiveOpenStatus::Phase::complete,0,0,
-                static_cast<std::uint64_t>(state->disc.items().size())}))
+                static_cast<std::uint64_t>(state->disc->items().size())}))
                 throw iso_wcx::ArchiveOpenCancelled{};
             d->OpenResult=0;
             diagnostic.complete(0);
@@ -239,6 +308,12 @@ WCX_EXPORT HANDLE __stdcall OpenArchiveW(OpenW* d) {
                 std::lock_guard<std::mutex> lock(open_wim_states_mutex);
                 open_wim_states.push_back(state.get());
             }
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+            if(is_vhdx) {
+                std::lock_guard<std::mutex> lock(open_vhdx_states_mutex);
+                open_vhdx_states.push_back(state.get());
+            }
+#endif
             return reinterpret_cast<HANDLE>(state.release());
         }catch(const iso_wcx::ArchiveOpenCancelled&) {
             d->OpenResult=E_EABORTED;
@@ -250,7 +325,7 @@ WCX_EXPORT HANDLE __stdcall OpenArchiveW(OpenW* d) {
     }catch(...){return nullptr;}
 }
 WCX_EXPORT HANDLE __stdcall OpenArchive(OpenA* d) {
-    iso_wcx::schedule_update_check();
+    schedule_host_update_check();
     if(!d)return nullptr;
     d->OpenResult=E_UNKNOWN_FORMAT;
     if(!d->ArcName)return nullptr;
@@ -258,6 +333,11 @@ WCX_EXPORT HANDLE __stdcall OpenArchive(OpenA* d) {
         const auto image=std::filesystem::path(from_bytes(d->ArcName,CP_ACP));
         iso_wcx::diagnostics::Operation diagnostic("open",image);
         try {
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+            const bool is_vhdx=is_vhdx_extension(image);
+            PanelLease gate(vhdx_open_edit_gate,is_vhdx);
+            if(!gate)throw iso_wcx::ArchiveOpenCancelled{};
+#endif
             iso_wcx::WimOpenIndicator indicator(image);
             auto state=std::make_unique<State>(
                 image,[&](const iso_wcx::ArchiveOpenStatus& status) {
@@ -272,7 +352,7 @@ WCX_EXPORT HANDLE __stdcall OpenArchive(OpenA* d) {
             // copy as well, before returning a WCX archive handle.
             if(!indicator.report(iso_wcx::ArchiveOpenStatus{
                 iso_wcx::ArchiveOpenStatus::Phase::complete,0,0,
-                static_cast<std::uint64_t>(state->disc.items().size())}))
+                static_cast<std::uint64_t>(state->disc->items().size())}))
                 throw iso_wcx::ArchiveOpenCancelled{};
             d->OpenResult=0;
             diagnostic.complete(0);
@@ -280,6 +360,12 @@ WCX_EXPORT HANDLE __stdcall OpenArchive(OpenA* d) {
                 std::lock_guard<std::mutex> lock(open_wim_states_mutex);
                 open_wim_states.push_back(state.get());
             }
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+            if(is_vhdx) {
+                std::lock_guard<std::mutex> lock(open_vhdx_states_mutex);
+                open_vhdx_states.push_back(state.get());
+            }
+#endif
             return reinterpret_cast<HANDLE>(state.release());
         }catch(const iso_wcx::ArchiveOpenCancelled&) {
             d->OpenResult=E_EABORTED;
@@ -332,6 +418,13 @@ WCX_EXPORT int __stdcall CloseArchive(HANDLE handle) {
                             open_wim_states.end(),state),
                 open_wim_states.end());
         }
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+        {
+            std::lock_guard<std::mutex> lock(open_vhdx_states_mutex);
+            open_vhdx_states.erase(std::remove(open_vhdx_states.begin(),
+                open_vhdx_states.end(),state),open_vhdx_states.end());
+        }
+#endif
         iso_wcx::diagnostics::Operation diagnostic(
             "close",state->archive_path,
             static_cast<unsigned>(std::min<std::size_t>(state->cursor,100000)));
@@ -439,6 +532,10 @@ int do_edit(const std::wstring& archive,const std::wstring& subpath,const std::w
     try {
         // No move packing: source files are never removed by this plugin.
         if(flags&1)return finish(E_NOT_SUPPORTED,"move packing unsupported");
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+        PanelLease dispatch_lease(experimental_edit_gate);
+        if(!dispatch_lease)return finish(E_NOT_SUPPORTED,"another edit is active; retry later");
+#endif
         std::lock_guard lock(edit_mutex);
         std::filesystem::path image(archive);auto ext=image.extension().wstring();std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t c){return std::towlower(c);});
         if(ext!=L".iso"&&ext!=L".udf"&&ext!=L".wim"&&
@@ -509,14 +606,18 @@ int do_edit(const std::wstring& archive,const std::wstring& subpath,const std::w
                     std::error_code ec;
                     if(std::filesystem::equivalent(
                            open->archive_path,image,ec) && !ec)
-                        open->disc.release_wim_handles_for_edit();
+                        open->disc->release_wim_handles_for_edit();
                 }
             }
             iso_wcx::edit_wim(image,changes,progress,status);
         }
 #ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
-        else if(ext==L".vhdx")
+        else if(ext==L".vhdx") {
+            PanelLease gate(vhdx_open_edit_gate);
+            if(!gate)throw iso_wcx::EditUnsupported("VHDX open/edit is busy; retry later");
+            invalidate_vhdx_panels(image);
             iso_wcx::discutils::edit_vhdx_wcx_dispatch(discutils_install_dir(),image,changes,progress);
+        }
 #endif
         else iso_wcx::edit_fat(image,changes,progress);
         return finish(0);
@@ -612,24 +713,32 @@ WCX_EXPORT void __stdcall IsoWcxOfflineUpdateWorkerW(HWND, HINSTANCE,
 }
 WCX_EXPORT int __stdcall GetPackerCaps() {
     iso_wcx::diagnostics::note_host_call(iso_wcx::diagnostics::HostCall::caps);
-    iso_wcx::schedule_update_check();
+    schedule_host_update_check();
     return static_cast<int>(iso_wcx::tc_association::reported_caps); // 159; real TC host F5 verified
 }
 WCX_EXPORT int __stdcall CanYouHandleThisFileW(wchar_t* path) {
-    iso_wcx::schedule_update_check();
+    schedule_host_update_check();
     if(!path)return 0;
     try{
         const std::filesystem::path image(path);
         if(is_wim_extension(image))return probe_wim_header(image)?1:0;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+        PanelLease gate(vhdx_open_edit_gate,is_vhdx_extension(image));
+        if(!gate)return 0;
+#endif
         iso_wcx::Disc test{image};return 1;
     }catch(...){return 0;}
 }
 WCX_EXPORT int __stdcall CanYouHandleThisFile(char* path) {
-    iso_wcx::schedule_update_check();
+    schedule_host_update_check();
     if(!path)return 0;
     try{
         const std::filesystem::path image(from_bytes(path,CP_ACP));
         if(is_wim_extension(image))return probe_wim_header(image)?1:0;
+#ifdef ISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH
+        PanelLease gate(vhdx_open_edit_gate,is_vhdx_extension(image));
+        if(!gate)return 0;
+#endif
         iso_wcx::Disc test{image};return 1;
     }catch(...){return 0;}
 }
