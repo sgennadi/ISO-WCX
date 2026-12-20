@@ -353,3 +353,19 @@ native readback limitations apply. Production dispatch/package/update remain
 disabled. CI adds cancellation, a late backup collision and end-to-end verified
 replacement on a FAT16 fixture (both Windows architectures), as well as portable
 physical callback readback and short-read rejection.
+
+## NTFS root self-link interoperability
+
+On commit 88c6113, both Windows native AOT jobs passed FAT16 and FAT32
+staging but failed at NTFS with "unsafe NTFS filename". The Linux independent
+planner failed at the same point. DiscUtils NtfsFormatter creates a root
+index entry "." referencing the root directory itself. The native reader
+now skips only a unique, internally consistent root MFT 5 self-reference
+with matching parent, sequence, directory flag and Win32 namespace.
+Other dot entries, nested self-links and forged references fail closed.
+The synthetic fixture now includes this index entry, alongside corruption
+regressions. Real DiscUtils fixtures remain mandatory in CI; this is not
+a production write authorization.
+The index-entry bounds check also requires room for a child pointer before
+subtracting its size. The FAT replacement test runs before the NTFS fixtures
+so its result remains visible if later NTFS verification fails.

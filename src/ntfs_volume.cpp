@@ -328,7 +328,7 @@ void NtfsVolume::safe_name(std::string_view s) {
     if(base.size()==4 && (base.starts_with("COM")||base.starts_with("LPT")))
         need(base[3]<'1'||base[3]>'9',"reserved NTFS port name");
 }
-void NtfsVolume::directory_entries(const Record& record,
+void NtfsVolume::directory_entries(std::uint64_t directory_number,const Record& record,
     const std::function<void(std::uint64_t,std::uint16_t,
                              const std::string&,bool)>& receive) {
     const auto* root=attribute(record,kIndexRoot,u"$I30");
@@ -346,6 +346,7 @@ void NtfsVolume::directory_entries(const Record& record,
     if(allocation)need(allocation->data.nonresident,
          "unsupported resident NTFS index allocation");
     std::set<std::uint64_t> visited;
+    bool root_self_seen=false;
     std::function<void(std::vector<std::uint8_t>,std::size_t,unsigned)> parse;
     std::function<void(std::uint64_t,unsigned)> follow;
     follow=[&](std::uint64_t vcn,unsigned depth) {
@@ -377,9 +378,10 @@ void NtfsVolume::directory_entries(const Record& record,
             need(end-at>=16,"short NTFS index entry");
             const auto* e=bytes.data()+at;
             const auto n=le16(e+8),key=le16(e+10),flags=le16(e+12);
-            need(n>=16 && (n%8)==0 && n<=end-at &&
+            const auto overhead=16u+(flags&1?8u:0u);
+            need(n>=overhead && (n%8)==0 && n<=end-at &&
                  !(flags&~3u) &&
-                 key<=n-16-(flags&1?8u:0u),
+                 key<=n-overhead,
                  "invalid NTFS index entry");
             if(flags&1)
                 follow(le64(e+n-8),depth+1);
@@ -394,15 +396,32 @@ void NtfsVolume::directory_entries(const Record& record,
             need(66+2*chars<=key,
                  "NTFS filename index record truncated");
             const auto ns=filename[65];
-            if(ns!=2 && (le32(filename+56)&0x400)!=0)
-                throw std::runtime_error("NTFS reparse point rejected");
-            if(ns!=2) {
-                const auto name=utf16_name(filename+66,chars);
-                const auto reference=le64(e);
-                const auto file_number=reference & 0xffffffffffffull;
-                const auto sequence=static_cast<std::uint16_t>(reference>>48);
-                receive(file_number,sequence,name,
-                        (le32(filename+56)&0x10000000u)!=0);
+            need(ns<=3,"invalid NTFS filename namespace");
+            const auto reference=le64(e);
+            const auto file_number=reference & 0xffffffffffffull;
+            const auto sequence=static_cast<std::uint16_t>(reference>>48);
+            const auto attributes=le32(filename+56);
+            // The real NTFS root index can contain its own "." entry.
+            // DiscUtils inserts this as a Win32AndDos name referencing MFT 5.
+            // Do not expose it or allow a dot component in guest paths.
+            if(chars==1 && le16(filename+66)=='.') {
+                const auto parent=le64(filename);
+                need(directory_number==5 && file_number==5 &&
+                     sequence!=0 && sequence==record.sequence &&
+                     parent==reference && (ns==1 || ns==3) &&
+                     (attributes&0x10000000u)!=0 && !(attributes&0x400u) &&
+                     !root_self_seen,"invalid NTFS root self-reference");
+                root_self_seen=true;
+            } else {
+                // DOS aliases are not exposed, but must not hide dot traversal.
+                if(chars==2 && le16(filename+66)=='.' && le16(filename+68)=='.')
+                    throw std::runtime_error("invalid NTFS parent-dot entry");
+                if(ns!=2 && (attributes&0x400u)!=0)
+                    throw std::runtime_error("NTFS reparse point rejected");
+                if(ns!=2) {
+                    const auto name=utf16_name(filename+66,chars);
+                    receive(file_number,sequence,name,(attributes&0x10000000u)!=0);
+                }
             }
             at+=n;
         }
@@ -419,7 +438,7 @@ void NtfsVolume::walk(std::uint64_t file_number,std::uint16_t sequence,
          "NTFS directory reference invalid");
     struct Child {std::uint64_t number;std::uint16_t sequence;std::string path;};
     std::vector<Child> children;
-    directory_entries(r,[&](std::uint64_t id,std::uint16_t seq,
+    directory_entries(file_number,r,[&](std::uint64_t id,std::uint16_t seq,
                             const std::string& name,bool directory) {
         // Windows roots legitimately list $MFT, $LogFile, $Boot, etc.
         // NTFS reserves records 0..15 for filesystem internals.

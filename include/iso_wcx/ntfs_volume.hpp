@@ -59,7 +59,7 @@ private:
     static const Attribute* attribute(const Record& record,
                                      std::uint32_t type,
                                      std::u16string_view name={});
-    void directory_entries(const Record& record,
+    void directory_entries(std::uint64_t directory_number,const Record& record,
                            const std::function<void(std::uint64_t,
                                                    std::uint16_t,
                                                    const std::string&,

@@ -162,9 +162,10 @@ int wmain(int argc,wchar_t** argv) {
         const auto root=fs::canonical(argv[2]);
         exercise(*api,root,root/L"fat16.vhdx","partition1/","README.TXT",2);
         exercise(*api,root,root/L"fat32.vhdx","partition1/","README.TXT",2);
+        // Prove the FAT publication path even if a later NTFS fixture fails.
+        exercise_replacement(*api,root);
         exercise(*api,root,root/L"ntfs-gpt.vhdx","partition1/","Reports/KEEP.TXT",1);
         exercise(*api,root,root/L"ntfs-large.vhdx","partition2/","KEEP.TXT",1);
-        exercise_replacement(*api,root);
         std::cout<<"PASS native WCX stage "<<sizeof(void*)*8<<"-bit"<<std::endl;
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
