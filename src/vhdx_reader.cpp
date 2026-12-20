@@ -1,4 +1,5 @@
 #include "iso_wcx/vhdx_reader.hpp"
+#include <utility>
 
 #include <algorithm>
 #include <array>
@@ -159,14 +160,24 @@ VhdxReader::VhdxReader(const std::filesystem::path& image) {
     file_size_=static_cast<std::uint64_t>(end);
     parse();
 }
+VhdxReader::VhdxReader(std::uint64_t physical_size, PhysicalRead read)
+    : physical_read_(std::move(read)), file_size_(physical_size) {
+    require(bool(physical_read_),"missing VHDX physical reader");
+    parse();
+}
 std::vector<std::uint8_t> VhdxReader::file_read(
     std::uint64_t offset,std::size_t length) {
     require(length<=4u*1024u*1024u &&
             offset<=file_size_ && length<=file_size_-offset &&
             offset<=static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()),
             "VHDX physical read out of bounds");
+    if(!length) return {};
+    if(physical_read_) {
+        auto data=physical_read_(offset,length);
+        require(data.size()==length,"truncated VHDX physical callback read");
+        return data;
+    }
     Bytes data(length);
-    if(!length) return data;
     file_.clear();
     file_.seekg(static_cast<std::streamoff>(offset),std::ios::beg);
     require(bool(file_),"cannot seek VHDX");

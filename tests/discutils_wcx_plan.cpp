@@ -1,4 +1,6 @@
 #include "iso_wcx/discutils_wcx_plan.hpp"
+#include "iso_wcx/virtual_disk.hpp"
+#include "iso_wcx/vhdx_reader.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -40,6 +42,33 @@ void verify_generated(const fs::path& root) {
     check(stage_refused(root/"before.vhdx",plan));
     check(verify_vhdx_wcx_stage(root/"after.vhdx",plan));
     check(stage_refused(root/"wrong.vhdx",plan));
+    // Exercise the same native parser using a caller-owned physical stream.
+    for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
+        const auto image=root/name;
+        std::ifstream in(image,std::ios::binary);
+        VirtualDiskReader disk(std::make_unique<VhdxReader>(fs::file_size(image),
+            [&](std::uint64_t offset,std::size_t count) {
+                std::vector<std::uint8_t> bytes(count);
+                in.clear();
+                in.seekg(static_cast<std::streamoff>(offset));
+                in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(count));
+                check(bool(in));
+                return bytes;
+            }));
+        if(std::string_view(name)=="after.vhdx") check(verify_vhdx_wcx_stage(disk,plan));
+        else {
+            bool rejected=false;
+            try { rejected=!verify_vhdx_wcx_stage(disk,plan); }
+            catch(const std::exception&) { rejected=true; }
+            check(rejected);
+        }
+    }
+    bool short_refused=false;
+    try {
+        VhdxReader short_read(fs::file_size(root/"before.vhdx"),
+            [](std::uint64_t,std::size_t count) { return std::vector<std::uint8_t>(count-1); });
+    } catch(const std::exception&) { short_refused=true; }
+    check(short_refused);
     std::cout<<"PASS native VHDX verification and wrong same-size payload refusal\n";
 }
 int main(int argc,char** argv) {

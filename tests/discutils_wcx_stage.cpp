@@ -3,6 +3,8 @@
 #include "iso_wcx/discutils_bridge.hpp"
 #include "iso_wcx/discutils_wcx_plan.hpp"
 #include <fstream>
+#include <array>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -37,6 +39,61 @@ int32_t __cdecl cancellation(uint32_t phase,uint32_t,uint32_t,uint64_t,uint64_t,
         return 1;
     }
     return 0;
+}
+bool identical(const fs::path& a,const fs::path& b) {
+    if(fs::file_size(a)!=fs::file_size(b)) return false;
+    std::ifstream x(a,std::ios::binary),y(b,std::ios::binary);
+    std::array<char,65536> left{},right{};
+    while(x && y) {
+        x.read(left.data(),left.size()); y.read(right.data(),right.size());
+        auto n=x.gcount();
+        if(n!=y.gcount() || !std::equal(left.begin(),left.begin()+n,right.begin())) return false;
+    }
+    return x.eof()&&y.eof()&&!x.bad()&&!y.bad();
+}
+struct CollisionProbe {
+    fs::path backup;
+    bool created=false;
+};
+int32_t __cdecl collide(uint32_t phase,uint32_t,uint32_t,uint64_t,uint64_t,intptr_t context) {
+    auto& probe=*reinterpret_cast<CollisionProbe*>(context);
+    if(phase==1&&!probe.created) {
+        // Competing destination after preflight. No exceptions cross the ABI.
+        HANDLE h=CreateFileW(probe.backup.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+        if(h==INVALID_HANDLE_VALUE) return 1;
+        CloseHandle(h);
+        probe.created=true;
+    }
+    return 0;
+}
+void exercise_replacement(const Api& api,const fs::path& root) {
+    const auto fixture=root/L"fat16.vhdx",source=root/L"wcx-replace-source.vhdx",
+        stage=root/L"wcx-replace-stage.vhdx",backup=root/L"wcx-replace-backup.vhdx",
+        payload=root/L"wcx-replace-payload.bin";
+    require(fs::copy_file(fixture,source),"copy replacement source");
+    write(payload,std::string(12345,'R'));
+    const std::vector<ArchiveChange> changes={{"partition1/README.TXT",payload}};
+    const auto plan=plan_vhdx_wcx_edit(source,changes);
+    LockProbe lock{source,payload};
+    const auto stop=replace_wcx_batch(api,source,stage,backup,changes,cancellation,
+        reinterpret_cast<intptr_t>(&lock));
+    require(stop.status==DU_CANCELLED&&lock.attempted&&lock.blocked&&
+        !stop.published&&!fs::exists(stage)&&!fs::exists(backup)&&identical(source,fixture),
+        "replace cancellation and source lock");
+    CollisionProbe collision{backup};
+    const auto conflict=replace_wcx_batch(api,source,stage,backup,changes,collide,
+        reinterpret_cast<intptr_t>(&collision));
+    require(collision.created&&conflict.status==DU_IO&&!conflict.published&&
+        conflict.staged_retained&&!conflict.backup_retained&&identical(source,fixture)&&
+        fs::file_size(backup)==0&&verify_vhdx_wcx_stage(stage,plan),
+        "replace late backup collision");
+    fs::remove(backup); fs::remove(stage);
+    const auto success=replace_wcx_batch(api,source,stage,backup,changes);
+    require(success.status==DU_OK&&success.published&&success.backup_retained&&
+        !success.staged_retained&&!fs::exists(stage)&&identical(backup,fixture)&&
+        verify_vhdx_wcx_stage(source,plan),"replace verified publication");
+    for(const auto& path:{source,backup,payload}) require(fs::remove(path),"replace cleanup");
+    std::cout<<"PASS verified WCX publication, cancellation, backup collision and recovery"<<std::endl;
 }
 void expect_success(const StageResult& result,const char* action) {
     if(result.status!=DU_OK || !result.staged_retained || !result.verified ||
@@ -107,6 +164,7 @@ int wmain(int argc,wchar_t** argv) {
         exercise(*api,root,root/L"fat32.vhdx","partition1/","README.TXT",2);
         exercise(*api,root,root/L"ntfs-gpt.vhdx","partition1/","Reports/KEEP.TXT",1);
         exercise(*api,root,root/L"ntfs-large.vhdx","partition2/","KEEP.TXT",1);
+        exercise_replacement(*api,root);
         std::cout<<"PASS native WCX stage "<<sizeof(void*)*8<<"-bit"<<std::endl;
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

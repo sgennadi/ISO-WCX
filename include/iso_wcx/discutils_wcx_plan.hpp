@@ -2,6 +2,7 @@
 #include "iso_wcx/archive_edit.hpp"
 #include "iso_wcx/discutils_partition_route.hpp"
 
+namespace iso_wcx { class VirtualDiskReader; }
 namespace iso_wcx::discutils {
 struct PlannedOperation {
     std::uint32_t code{};
@@ -26,8 +27,11 @@ struct WcxEditPlan {
 // No archive dispatch or production capability is enabled here.
 WcxEditPlan plan_vhdx_wcx_edit(const std::filesystem::path& image,
                               const std::vector<ArchiveChange>& changes);
+WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
+                              const std::vector<ArchiveChange>& changes);
 // Independent native readback: complete partition geometry and selected tree,
 // plus exact bytes of each written default stream. Caller must lock payloads.
 // Returns false on a semantic mismatch; parser/IO errors can throw.
 bool verify_vhdx_wcx_stage(const std::filesystem::path& image,const WcxEditPlan& plan);
+bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan);
 }

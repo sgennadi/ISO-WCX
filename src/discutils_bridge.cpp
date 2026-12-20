@@ -9,7 +9,10 @@
 #include <cstring>
 #ifdef ISO_WCX_DISCUTILS_STAGE
 #include "iso_wcx/discutils_wcx_plan.hpp"
+#include "iso_wcx/virtual_disk.hpp"
+#include "iso_wcx/vhdx_reader.hpp"
 #include <memory>
+#include <stdexcept>
 #endif
 
 namespace iso_wcx::discutils {
@@ -143,6 +146,28 @@ public:
     ~FileGuard(){ if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
     FileGuard(const FileGuard&)=delete;
     FileGuard& operator=(const FileGuard&)=delete;
+#ifdef ISO_WCX_DISCUTILS_STAGE
+    std::unique_ptr<VhdxReader> reader() {
+        LARGE_INTEGER size{};
+        if(!GetFileSizeEx(handle,&size)||size.QuadPart<0)
+            throw std::runtime_error("cannot size guarded VHDX");
+        // Use the already-locked handle. Reopening by pathname may conflict
+        // with DELETE access and cannot prove identity of the verified file.
+        return std::make_unique<VhdxReader>(static_cast<std::uint64_t>(size.QuadPart),
+            [this](std::uint64_t offset,std::size_t count) {
+                if(offset>INT64_MAX||count>4u*1024u*1024u)
+                    throw std::runtime_error("guarded read out of bounds");
+                LARGE_INTEGER pos{};
+                pos.QuadPart=static_cast<LONGLONG>(offset);
+                std::vector<std::uint8_t> bytes(count);
+                DWORD read=0;
+                if(!SetFilePointerEx(handle,pos,nullptr,FILE_BEGIN)||
+                   !ReadFile(handle,bytes.data(),static_cast<DWORD>(count),&read,nullptr)||
+                   read!=count) throw std::runtime_error("guarded VHDX read failed");
+                return bytes;
+            });
+    }
+#endif
     bool ordinary_payload() const noexcept {
         if(handle==INVALID_HANDLE_VALUE || GetFileType(handle)!=FILE_TYPE_DISK) return false;
         BY_HANDLE_FILE_INFORMATION info{};
@@ -217,9 +242,11 @@ struct Rename {
 };
 }
 #ifdef ISO_WCX_DISCUTILS_STAGE
-StageResult stage_wcx_batch(const Api& api,const fs::path& source,
+namespace {
+StageResult stage_locked(const Api& api,const fs::path& source,
     const fs::path& destination,const std::vector<ArchiveChange>& changes,
-    du_batch_progress_fn callback,intptr_t context) {
+    du_batch_progress_fn callback,intptr_t context,FileGuard& original,
+    DWORD stage_access,std::unique_ptr<FileGuard>& staged) {
     StageResult result;
     try {
         if(!simple_vhdx(source)||!simple_vhdx(destination)||
@@ -228,9 +255,6 @@ StageResult stage_wcx_batch(const Api& api,const fs::path& source,
            changes.empty()||changes.size()>1024||!api.edit_batch_checked) {
             result.status=DU_INVALID; return result;
         }
-        // Read-only guard permits the C++ reader and DLL to open new read
-        // handles, but denies source writes and delete/rename until verification.
-        FileGuard original(source,GENERIC_READ);
         if(!original.plain()) return result;
         std::vector<std::unique_ptr<FileGuard>> payload_locks;
         // Freeze each payload's size and contents across both readers. The
@@ -249,7 +273,8 @@ StageResult stage_wcx_batch(const Api& api,const fs::path& source,
             payload_locks.push_back(std::move(lock));
             change.source=payload;
         }
-        const auto plan=plan_vhdx_wcx_edit(source,frozen);
+        VirtualDiskReader source_disk(original.reader());
+        const auto plan=plan_vhdx_wcx_edit(source_disk,frozen);
         PartitionProof proof;
         proof.capacity=plan.capacity; proof.sector=plan.sector;
         for(const auto& range:plan.ranges) proof.ranges.push_back({range.offset,range.length});
@@ -265,14 +290,73 @@ StageResult stage_wcx_batch(const Api& api,const fs::path& source,
         if(result.status!=DU_OK) return result;
         result.staged_retained=true;
         result.status=DU_IO;
-        FileGuard staged(destination,GENERIC_READ);
-        if(!staged.plain()||!verify_vhdx_wcx_stage(destination,plan)) return result;
+        staged=std::make_unique<FileGuard>(destination,stage_access);
+        if(!staged->plain()) return result;
+        VirtualDiskReader stage_disk(staged->reader());
+        if(!verify_vhdx_wcx_stage(stage_disk,plan)) return result;
         result.verified=true;
         result.status=DU_OK;
         return result;
     } catch(const EditUnsupported&) {
         // Never delete or replace either name on exception.
         result.status=result.staged_retained?DU_IO:DU_UNSUPPORTED;
+        return result;
+    } catch(const std::exception&) { result.status=DU_IO; return result; }
+}
+
+bool replacement_paths(const fs::path& source,const fs::path& stage,const fs::path& backup) {
+    return simple_vhdx(source)&&simple_vhdx(stage)&&simple_vhdx(backup)&&
+        same_name(source.parent_path(),stage.parent_path())&&
+        same_name(source.parent_path(),backup.parent_path())&&
+        !same_name(source,stage)&&!same_name(source,backup)&&!same_name(stage,backup)&&
+        absent(stage)&&absent(backup);
+}
+}
+StageResult stage_wcx_batch(const Api& api,const fs::path& source,
+    const fs::path& destination,const std::vector<ArchiveChange>& changes,
+    du_batch_progress_fn callback,intptr_t context) {
+    StageResult result;
+    try {
+        if(!simple_vhdx(source)||!simple_vhdx(destination)) {
+            result.status=DU_INVALID; return result;
+        }
+        FileGuard original(source,GENERIC_READ);
+        std::unique_ptr<FileGuard> staged;
+        return stage_locked(api,source,destination,changes,callback,context,
+            original,GENERIC_READ,staged);
+    } catch(const std::exception&) { return result; }
+}
+ReplaceResult replace_wcx_batch(const Api& api,const fs::path& source,
+    const fs::path& stage,const fs::path& backup,const std::vector<ArchiveChange>& changes,
+    du_batch_progress_fn callback,intptr_t context) {
+    ReplaceResult result;
+    try {
+        if(!replacement_paths(source,stage,backup)) {
+            result.status=DU_INVALID; return result;
+        }
+        FileGuard original(source,GENERIC_READ|DELETE);
+        if(!original.plain()) return result;
+        Rename to_backup(backup),to_source(source);
+        std::unique_ptr<FileGuard> staged;
+        const auto prepared=stage_locked(api,source,stage,changes,callback,context,
+            original,GENERIC_READ|DELETE|WRITE_DAC,staged);
+        result.status=prepared.status;
+        result.failed_index=prepared.failed_index;
+        result.staged_retained=prepared.staged_retained;
+        if(prepared.status!=DU_OK||!prepared.verified) return result;
+        result.status=DU_IO;
+        if(!staged||!copy_dacl(original.handle,staged->handle)) return result;
+        // Both identities remain locked; never overwrite a competing name.
+        // No allocating/throwing operations after the first rename.
+        if(!to_backup.apply(original.handle)) return result;
+        result.backup_retained=true;
+        if(!to_source.apply(staged->handle)) {
+            if(to_source.apply(original.handle)) result.backup_retained=false;
+            return result;
+        }
+        result.staged_retained=false;
+        result.published=true;
+        result.status=DU_OK;
         return result;
     } catch(const std::exception&) { result.status=DU_IO; return result; }
 }

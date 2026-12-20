@@ -22,6 +22,7 @@ enum class VirtualDiskFormat : std::uint8_t {
 class VirtualDiskReader {
 public:
     explicit VirtualDiskReader(const std::filesystem::path& image);
+    explicit VirtualDiskReader(std::unique_ptr<VhdxReader> vhdx);
     ~VirtualDiskReader() noexcept;
     VirtualDiskReader(const VirtualDiskReader&) = delete;
     VirtualDiskReader& operator=(const VirtualDiskReader&) = delete;

@@ -1,4 +1,5 @@
 #include "iso_wcx/virtual_disk.hpp"
+#include <utility>
 #include "iso_wcx/vhdx_reader.hpp"
 #include "iso_wcx/dynamic_vhd_reader.hpp"
 #include "iso_wcx/imz_reader.hpp"
@@ -110,6 +111,14 @@ VhdFooter parse_vhd_footer(const std::array<std::uint8_t,512>& footer,
 }
 
 } // namespace
+
+VirtualDiskReader::VirtualDiskReader(std::unique_ptr<VhdxReader> vhdx)
+    : vhdx_(std::move(vhdx)) {
+    require(bool(vhdx_),"missing VHDX reader");
+    capacity_=vhdx_->size();
+    sector_size_=vhdx_->logical_sector_size();
+    format_=VirtualDiskFormat::vhdx;
+}
 
 VirtualDiskReader::VirtualDiskReader(const std::filesystem::path& image) {
     require(std::filesystem::is_regular_file(image) &&

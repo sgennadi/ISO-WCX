@@ -104,6 +104,11 @@ private:
 }
 WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
                               const std::vector<ArchiveChange>& changes) {
+    VirtualDiskReader disk(image);
+    return plan_vhdx_wcx_edit(disk,changes);
+}
+WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
+                              const std::vector<ArchiveChange>& changes) {
     if(changes.empty() || changes.size()>1024) reject("invalid virtual edit batch size");
     std::vector<Target> targets;
     for(const auto& change:changes) {
@@ -112,7 +117,6 @@ WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
             reject("virtual edit batch crosses partitions");
         targets.push_back(std::move(t));
     }
-    VirtualDiskReader disk(image);
     if(disk.format()!=VirtualDiskFormat::vhdx) reject("experimental planner requires VHDX");
     WcxEditPlan plan;
     plan.capacity=disk.size(); plan.sector=disk.logical_sector_size();
@@ -178,6 +182,9 @@ WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
 }
 bool verify_vhdx_wcx_stage(const fs::path& image,const WcxEditPlan& plan) {
     VirtualDiskReader disk(image);
+    return verify_vhdx_wcx_stage(disk,plan);
+}
+bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan) {
     if(disk.format()!=VirtualDiskFormat::vhdx || disk.size()!=plan.capacity ||
        disk.logical_sector_size()!=plan.sector || ranges(disk)!=plan.ranges ||
        plan.partition>=plan.ranges.size()) return false;

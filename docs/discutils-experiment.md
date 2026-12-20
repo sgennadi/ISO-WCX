@@ -337,3 +337,19 @@ cancellation, collision, add/replace/mkdir/delete/rmdir and wrong same-size
 payload rejection. CI compares original physical SHA256. Native readback does
 not yet have a separate cancellation callback. Production dispatch,
 automatic replacement, signed packaging and updater integration remain disabled.
+
+## Verified recoverable WCX publication prototype
+
+The native VHDX parser now accepts a bounded read-only physical callback,
+used with the existing Windows file handle rather than reopening the path.
+The integrated replace_wcx_batch prototype keeps the original read/delete
+guard from preflight through publication; the independently verified stage
+is held by its own read/delete/DACL handle through the no-overwrite renames.
+An explicit backup retains the original bytes. A collision refuses publication
+and leaves the verified stage; failed second rename attempts rollback without
+overwriting a competing pathname. This is a recoverable two-rename sequence,
+not a crash-atomic swap; all earlier trusted-local-directory, metadata and
+native readback limitations apply. Production dispatch/package/update remain
+disabled. CI adds cancellation, a late backup collision and end-to-end verified
+replacement on a FAT16 fixture (both Windows architectures), as well as portable
+physical callback readback and short-read rejection.

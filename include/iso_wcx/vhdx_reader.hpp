@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -28,6 +29,10 @@ struct VhdxFixedEditLayout {
 class VhdxReader {
 public:
     explicit VhdxReader(const std::filesystem::path& file);
+    // Trusted, externally owned, read-only physical stream. The callback must
+    // remain valid for the reader lifetime; short reads fail closed.
+    using PhysicalRead = std::function<std::vector<std::uint8_t>(std::uint64_t,std::size_t)>;
+    VhdxReader(std::uint64_t physical_size, PhysicalRead read);
     VhdxReader(const VhdxReader&) = delete;
     VhdxReader& operator=(const VhdxReader&) = delete;
 
@@ -50,6 +55,7 @@ private:
     void parse();
 
     std::ifstream file_;
+    PhysicalRead physical_read_;
     std::uint64_t file_size_ = 0;
     std::uint64_t logical_size_ = 0;
     std::uint64_t bat_offset_ = 0;

@@ -95,6 +95,12 @@ struct ReplaceResult {
     bool backup_retained=false;
     bool published=false;
 };
+// Integrated planner + native locked readback + recoverable no-overwrite rename.
+// Experimental root build only. Not wired to production TC dispatch.
+ReplaceResult replace_wcx_batch(const Api& api,const std::filesystem::path& source,
+    const std::filesystem::path& stage,const std::filesystem::path& backup,
+    const std::vector<ArchiveChange>& changes,
+    du_batch_progress_fn callback=nullptr,intptr_t context=0);
 ReplaceResult replace_batch(const Api& api,const std::filesystem::path& source,
     const std::filesystem::path& stage,const std::filesystem::path& backup,
     uint32_t partition,uint32_t filesystem,const std::vector<Operation>& operations,
