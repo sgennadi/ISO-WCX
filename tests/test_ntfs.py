@@ -190,6 +190,27 @@ def make_volume(path, mutation=""):
     elif mutation == "index_cycle":
         b[INDEX_LCN*CLUSTER+40+12] = 1
         put(b, INDEX_LCN*CLUSTER+40+index_entry(16,"README.TXT",size=6000).__len__()-8, 0, 8)
+    if mutation.startswith("blank_boot"):
+        # DiscUtils data-only formatter: no boot code, exact backup BPB
+        # and the final partition sector excluded from the data sector count.
+        boot[:3] = bytes(3)
+        boot[0x15] = 0xf8
+        boot[0x26] = 0x80
+        put(boot, 40, SECTORS-1, 8)
+        boot[510:512] = bytes(2)
+        b[-SECTOR:] = boot
+        if mutation == "blank_boot_bad_backup":
+            b[-SECTOR+0x48] ^= 1
+        elif mutation == "blank_boot_missing_backup":
+            b[-SECTOR:] = bytes(SECTOR)
+        elif mutation == "blank_boot_bad_code":
+            boot[0x54] = 1
+            b[-SECTOR:] = boot
+        elif mutation == "blank_boot_bad_length":
+            put(boot, 40, SECTORS-2, 8)
+            b[-SECTOR:] = boot
+        elif mutation == "blank_boot_bad_mft":
+            b[MFT_LCN*CLUSTER+510] ^= 0x12
     path.write_bytes(b)
     return {
         "README.TXT": b"X"*CLUSTER+b"Y"*1904,
@@ -217,6 +238,19 @@ def main(exe):
                      "bad_boot","bad_mft","bad_ref","bad_run"):
             make_volume(volume,mutation=mode)
             call(exe,volume,"list",ok=False)
+        make_volume(volume,mutation="blank_boot")
+        before = volume.read_bytes()
+        for path,payload in expected.items():
+            assert call(exe,volume,"cat",path)==payload,path
+        assert volume.read_bytes()==before
+        for mode in ("blank_boot_bad_backup","blank_boot_missing_backup",
+                     "blank_boot_bad_code","blank_boot_bad_length",
+                     "blank_boot_bad_mft"):
+            make_volume(volume,mutation=mode)
+            before = volume.read_bytes()
+            call(exe,volume,"list",ok=False)
+            assert volume.read_bytes()==before
+        print("PASS NTFS nonbootable data-only BPB, backup match and corruption refusals")
         print("PASS NTFS MFT/USA/index allocation, nonresident/fragmented,"
               " resident/sparse/Unicode, malformed metadata")
 

@@ -59,9 +59,27 @@ NtfsVolume::NtfsVolume(VirtualDiskReader& disk,std::uint64_t start,
     need(start_<=disk_.size() && length_<=disk_.size()-start_ && length_>=4096,
          "NTFS partition outside virtual disk");
     const auto boot=disk_.read(start_,512);
-    need((boot[0]==0xeb || boot[0]==0xe9) &&
-         std::equal(boot.begin()+3,boot.begin()+11,"NTFS    ") &&
-         boot[510]==0x55 && boot[511]==0xaa,"not an NTFS volume");
+    need(std::equal(boot.begin()+3,boot.begin()+11,"NTFS    "),
+         "not an NTFS volume");
+    const bool bootable_header=(boot[0]==0xeb || boot[0]==0xe9) &&
+                               boot[510]==0x55 && boot[511]==0xaa;
+    if(!bootable_header) {
+        // Data-only volumes formatted by DiscUtils without BootCode have
+        // neither a jump nor 55AA. Accept only the exact blank-code profile
+        // with a matching independent backup BPB at the partition end.
+        // This is filesystem recognition, not a bootability claim.
+        const auto zero=[](std::uint8_t b){return b==0;};
+        need(std::all_of(boot.begin(),boot.begin()+3,zero) &&
+             std::all_of(boot.begin()+0x50,boot.end(),zero) &&
+             le16(boot.data()+11)==512 && length_%512==0 &&
+             le64(boot.data()+40)==length_/512-1 &&
+             std::all_of(boot.begin()+0x0e,boot.begin()+0x15,zero) &&
+             boot[0x15]==0xf8 && le16(boot.data()+0x16)==0 &&
+             le32(boot.data()+0x20)==0 && boot[0x26]==0x80,
+             "unsupported NTFS boot-header profile");
+        need(disk_.read(start_+length_-512,512)==boot,
+             "nonbootable NTFS backup BPB mismatch");
+    }
     sector_bytes_=le16(boot.data()+11);
     const auto spc=boot[13];
     need(sector_bytes_>=512 && sector_bytes_<=4096 &&

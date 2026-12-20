@@ -12,6 +12,7 @@ template<class F> void refused(F action) {
 }
 void exercise(const fs::path& image,const fs::path& payload,
               const std::string& existing,const std::string& nonempty,std::uint32_t filesystem) {
+    std::cout<<"Checking planner fixture "<<image.filename().string()<<std::endl;
     const std::string root="partition1/";
     auto plan=plan_vhdx_wcx_edit(image,{{root+"NEW_DIR",{},false,true},
         {root+"NEW_DIR/NEW.TXT",payload},{root+existing,payload}});

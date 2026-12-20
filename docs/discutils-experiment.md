@@ -308,3 +308,12 @@ reparse-marked entries. Initial requested names are limited to ASCII; native
 listing and the checked DLL transaction remain separate proofs. This is not a
 write authorization or production dispatch. CI checks independent FAT16,
 FAT32 and NTFS plans and original physical SHA256.
+
+The initial planner CI compiled successfully and both DLL architectures passed,
+but the real DiscUtils NTFS fixture failed native recognition. Without a boot
+code buffer, the formatter writes a zero jump and zero 55AA trailer. The
+native reader now separately recognizes this narrowly defined 512-byte-sector
+data-only BPB profile only with a byte-identical backup at the partition end.
+All existing MFT, bounds, name, stream and index validations remain in place.
+Synthetic tests include the matching backup and five corruption/refusal cases;
+the real fixture remains in CI (not replaced by the synthetic test).
