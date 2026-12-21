@@ -14,6 +14,11 @@ MFT_LCN = 4
 RECORD_SIZE = 1024
 INDEX_LCN = 30
 USN = 0xA55A
+ADS_RESIDENT_NAME = "Audit \U0001f4cb"
+ADS_RESIDENT = b"ADS RESIDENT"
+ADS_LARGE_NAME = "Large \U0001f30a"
+ADS_LARGE_LCN = 32
+ADS_LARGE = bytes((i % 251 for i in range(64*1024 + 123)))
 
 def put(b, at, value, count):
     b[at:at+count] = int(value).to_bytes(count, "little", signed=False)
@@ -155,7 +160,12 @@ def make_volume(path, mutation=""):
         resident(0x90, index_root([index_entry(child=0,end=True)]), "$I30"),
         nonresident(0xa0, b"\x11\x01\x1e\x00", 0, CLUSTER, name="$I30"),
     ], directory=True)
-    mft(16, [nonresident(0x80, b"\x11\x01\x14\x11\x01\x02\x00", 1, 6000)])
+    mft(16, [
+        nonresident(0x80, b"\x11\x01\x14\x11\x01\x02\x00", 1, 6000),
+        resident(0x80, ADS_RESIDENT, ADS_RESIDENT_NAME),
+        nonresident(0x80, b"\x11\x11\x20\x00", 16, len(ADS_LARGE),
+                    name=ADS_LARGE_NAME),
+    ])
     nested = [index_entry(20, "NESTED.TXT", size=11)]
     if mutation == "dot_nested":
         nested.append(index_entry(5, ".", directory=True, parent=(1<<48)|5, namespace=3))
@@ -192,6 +202,7 @@ def make_volume(path, mutation=""):
     b[20*CLUSTER:21*CLUSTER] = b"X"*CLUSTER
     b[22*CLUSTER:22*CLUSTER+1904] = b"Y"*1904
     b[25*CLUSTER:26*CLUSTER] = b"Z"*CLUSTER
+    b[ADS_LARGE_LCN*CLUSTER:ADS_LARGE_LCN*CLUSTER+len(ADS_LARGE)] = ADS_LARGE
     if mutation == "bad_index_usa":
         b[INDEX_LCN*CLUSTER+510] ^= 0x44
     elif mutation == "bad_file_usa":

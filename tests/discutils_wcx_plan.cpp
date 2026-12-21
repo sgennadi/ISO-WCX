@@ -46,7 +46,16 @@ void verify_generated(const fs::path& root) {
     // geometry. Only the two-reader gate detects damage outside it.
     VirtualDiskReader original(root/"before.vhdx"),correct(root/"after.vhdx");
     std::uint64_t last=0;
-    const auto total=plan.capacity-plan.ranges[plan.partition].length;
+    const auto outside=plan.capacity-plan.ranges[plan.partition].length;
+    auto total=outside;
+    for(const auto& e:plan.expected_entries)
+        if(!e.directory && e.path!="README.TXT") total+=2*e.size;
+    std::uint64_t named_bytes=0;
+    for(const auto& stream:plan.expected_named_streams) {
+        named_bytes+=2*stream.size;
+        total+=2*stream.size;
+    }
+    check(plan.expected_named_streams.size()==2 && named_bytes>2*64*1024);
     unsigned reports=0;
     check(verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto all) {
         check(done>=last && done<=all && all==total);
@@ -64,6 +73,58 @@ void verify_generated(const fs::path& root) {
     } catch(const EditCancelled&) {cancelled=true;}
     check(cancelled);
     std::cout<<"PASS protected logical bytes, boot code, gaps, neighbor and cancellation\n";
+    for(const auto* name:{"untouched-resident","untouched-unicode","untouched-sparse"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan)); // intended edit and namespace still match
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    for(const auto* name:{"metadata-attributes","metadata-created","metadata-modified",
+                          "metadata-mft-change","metadata-accessed"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    for(const auto* name:{"ads-resident","ads-nonresident-first",
+                          "ads-nonresident-last","ads-name"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    bool stream_cancelled=false;
+    try {
+        verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {return done<=outside;});
+    } catch(const EditCancelled&) {stream_cancelled=true;}
+    check(stream_cancelled);
+    bool ads_cancelled=false;
+    try {
+        const auto default_stream_end=total-named_bytes;
+        verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {
+            return done<=default_stream_end;
+        });
+    } catch(const EditCancelled&) {ads_cancelled=true;}
+    check(ads_cancelled);
+    const std::string unicode="partition1/Welcome \xf0\x9f\x93\xa6.txt";
+    const auto unicode_plan=plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{unicode,root/"payload.bin"}});
+    check(unicode_plan.operations.size()==1 &&
+          unicode_plan.operations.front().guest_path=="Welcome \xf0\x9f\x93\xa6.txt");
+    const auto unicode_delete=plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{unicode,{},true,false}});
+    check(unicode_delete.operations.size()==1 &&
+          unicode_delete.operations.front().code==3 &&
+          unicode_delete.operations.front().guest_path=="Welcome \xf0\x9f\x93\xa6.txt");
+    refused([&]{plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{"partition1/New-\xd7\xa9.txt",root/"payload.bin"}});});
+    for(const std::string_view bytes:{std::string_view("\xc0\xaf",2),
+             std::string_view("\xed\xa0\x80",3),std::string_view("\xf4\x90\x80\x80",4),
+             std::string_view("\xe2\x82",2)}) {
+        std::string invalid="partition1/Invalid-";
+        invalid.append(bytes);
+        refused([&]{plan_vhdx_wcx_edit(root/"before.vhdx",
+            {{invalid,root/"payload.bin"}});});
+    }
+    std::cout<<"PASS NTFS unchanged default streams, ADS, attributes, timestamps, resident Unicode, sparse and cancellation\n";
+    std::cout<<"PASS exact existing Unicode target and invalid/new Unicode refusals\n";
     // Exercise the same native parser using a caller-owned physical stream.
     for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
         const auto image=root/name;
@@ -102,6 +163,34 @@ void verify_generated(const fs::path& root) {
     std::cout<<"PASS locked tree delete-type inference and nonempty directory refusal\n";
     std::cout<<"PASS native VHDX verification and wrong same-size payload refusal\n";
 }
+void verify_fat_untouched(const fs::path& root) {
+    auto plan=plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{"partition1/README.TXT",root/"payload.bin"}});
+    check(plan.filesystem==2);
+    VirtualDiskReader original(root/"before.vhdx"),correct(root/"after.vhdx");
+    const auto outside=plan.capacity-plan.ranges[plan.partition].length;
+    check(verify_vhdx_wcx_stage(original,correct,plan));
+    for(const auto* name:{"untouched-lfn","untouched-first-block","untouched-last-block"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    for(const auto* name:{"metadata-attributes","metadata-time"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    bool cancelled=false;
+    try {
+        // Pass the short LFN and cancel during the first full chunk of the
+        // multi-chunk nested stream, testing propagation through ostream.
+        verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {
+            return done<outside+64*1024;
+        });
+    } catch(const EditCancelled&) {cancelled=true;}
+    check(cancelled);
+    std::cout<<"PASS unchanged FAT default streams, attributes, timestamp, multi-chunk and cancellation "<<root.filename().string()<<"\n";
+}
 int main(int argc,char** argv) {
     try {
         // The real TC GUI test provides immutable before/after image copies
@@ -123,7 +212,9 @@ int main(int argc,char** argv) {
             return 0;
         }
         if(argc==3 && std::string_view(argv[1])=="--verify") {
-            verify_generated(fs::path(argv[2]));
+            const fs::path root=argv[2];
+            verify_generated(root);
+            for(const auto* kind:{"fat16","fat32"}) verify_fat_untouched(root/kind);
             return 0;
         }
         if(argc!=2) return 2;

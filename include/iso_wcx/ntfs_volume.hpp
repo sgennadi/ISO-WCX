@@ -20,6 +20,8 @@ public:
                std::uint64_t partition_length);
     [[nodiscard]] std::vector<VolumeFile> list() override;
     void extract(std::string_view path, std::ostream& output) override;
+    bool extract_named_stream(std::string_view path,std::string_view stream,
+                              std::ostream& output) override;
 
 private:
     struct Run {
@@ -63,12 +65,15 @@ private:
                            const std::function<void(std::uint64_t,
                                                    std::uint16_t,
                                                    const std::string&,
-                                                   bool)>& receive);
+                                                   bool,
+                                                   std::uint32_t,
+                                                   const std::array<std::uint64_t,4>&)>& receive);
     void walk(std::uint64_t file_number, std::uint16_t sequence,
               const std::string& prefix, unsigned depth);
     void scan_once();
     static std::string utf16_name(const std::uint8_t* bytes,
                                   std::size_t code_units);
+    static std::string utf16_text(std::u16string_view value);
     static void safe_name(std::string_view value);
     VirtualDiskReader& disk_;
     std::uint64_t start_{}, length_{}, volume_bytes_{};

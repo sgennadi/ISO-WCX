@@ -453,3 +453,48 @@ during the extra comparison; verification refusal retains the unpublished
 stage and never permits the original rename. The real TC test's native
 verifier uses this same two-reader gate. This still does not certify
 unchanged file streams or metadata *inside* the edited partition.
+
+## Untouched default streams (follow-up experiment)
+
+In addition to the previous two-reader transaction gate, the locked
+source and staged native FAT/NTFS readers independently extract every
+regular file that is expected to remain and was not explicitly written.
+They compare exact declared byte counts and a fixed-block SHA-256 chain
+(64 KiB, starting from a zero digest, hashing the previous digest and
+each block). This fingerprint is independent of extractor write sizes;
+it is not a conventional whole-file SHA-256. It uses bounded buffers,
+does not write guest streams to host temporary files, and includes both
+stream reads in the transaction-wide progress total. Cancellation from
+inside an extraction propagates as EditCancelled, never publication.
+
+Synthetic, independently constructed VHDX fixtures include same-size
+mutations of untouched FAT16/FAT32 long-name and multi-block nested
+files, and NTFS resident, Unicode-named and sparse default streams.
+Each mutant satisfies the previous namespace/edited-payload gate but
+must fail the new two-reader gate. Positive cases and in-stream
+cancellation are required; fixture hashes are checked after verification.
+The actual TC GUI acceptance uses the same transaction gate and remains
+mandatory on both architectures.
+
+The same two-reader gate also compares metadata for every listed entry except
+the requested edit targets and each of their ancestors (directory metadata may
+legitimately change with its children). FAT supplies the listed attributes and
+last-write DOS date/time; NTFS supplies the FILE_NAME attributes and its
+creation, modification, MFT-change and access timestamp tuple. Independently
+constructed same-size mutations prove that the preceding namespace and stream
+checks alone accept these changes while the metadata gate refuses them.
+
+For every entry that remains after the batch, the locked source and staged
+NTFS readers also enumerate the exact named DATA stream names and sizes, then
+fingerprint both copies with the same bounded and cancellable stream gate.
+Resident Unicode-named and multi-block nonresident ADS fixtures attached to a
+default-stream replacement target cover byte changes, first/last blocks,
+stream renaming and cancellation. A default-stream replace must therefore
+preserve its existing ADS; new, missing or renamed streams refuse publication.
+Compressed or encrypted named streams fail closed.
+
+This does not authorize ADS creation, replacement or deletion and does not
+certify ADS security descriptors, ACLs, metadata absent from the native
+listings, reparse metadata, Unicode edit targets, crash recovery or large-image
+performance. Default production switches, release and automatic Update remain
+unchanged.
