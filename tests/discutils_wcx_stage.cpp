@@ -2,11 +2,13 @@
 #include <windows.h>
 #include "iso_wcx/discutils_bridge.hpp"
 #include "iso_wcx/discutils_wcx_plan.hpp"
+#include "iso_wcx/virtual_disk.hpp"
 #include <fstream>
 #include <array>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <set>
 
 namespace fs=std::filesystem;
 using namespace iso_wcx;
@@ -46,6 +48,19 @@ int32_t __cdecl cancel_protected_readback(uint32_t phase,uint32_t index,uint32_t
     // subsequent transaction-wide native readback uses UINT32_MAX.
     if(phase==3 && index==UINT32_MAX && done>0) {
         *reinterpret_cast<bool*>(context)=true;
+        return 1;
+    }
+    return 0;
+}
+struct LateReadbackProbe {
+    std::uint64_t cancel_after{};
+    bool reached=false;
+};
+int32_t __cdecl cancel_during_ads(uint32_t phase,uint32_t index,uint32_t,
+                                  uint64_t done,uint64_t,intptr_t context) {
+    auto& probe=*reinterpret_cast<LateReadbackProbe*>(context);
+    if(phase==3 && index==UINT32_MAX && done>probe.cancel_after) {
+        probe.reached=true;
         return 1;
     }
     return 0;
@@ -112,6 +127,43 @@ void exercise_replacement(const Api& api,const fs::path& root) {
         verify_vhdx_wcx_stage(source,plan),"replace verified publication");
     for(const auto& path:{source,backup,payload}) require(fs::remove(path),"replace cleanup");
     std::cout<<"PASS verified WCX publication, cancellation, backup collision and recovery"<<std::endl;
+}
+void exercise_ads_readback_cancellation(const Api& api,const fs::path& root) {
+    const auto fixture=root/L"ntfs-gpt.vhdx",source=root/L"wcx-ads-source.vhdx",
+        stage=root/L"wcx-ads-stage.vhdx",backup=root/L"wcx-ads-backup.vhdx",
+        payload=root/L"wcx-ads-payload.bin";
+    require(fs::copy_file(fixture,source),"copy ADS source");
+    write(payload,std::string(7777,'A'));
+    const std::vector<ArchiveChange> changes={
+        {"partition1/Reports/KEEP.TXT",payload}};
+    const auto plan=plan_vhdx_wcx_edit(source,changes);
+    require(!plan.expected_named_streams.empty(),"replacement target ADS missing");
+    std::set<std::string> written;
+    for(const auto& op:plan.operations)
+        if(op.code==1) written.insert(op.guest_path);
+    auto ads_begin=plan.capacity-plan.ranges[plan.partition].length;
+    for(const auto& entry:plan.expected_entries)
+        if(!entry.directory&&!written.contains(entry.path))
+            ads_begin+=2*entry.size;
+    std::uint64_t ads_bytes=0;
+    for(const auto& stream:plan.expected_named_streams)
+        ads_bytes+=2*stream.size;
+    require(ads_bytes>0,"empty ADS readback regression");
+    LateReadbackProbe probe{ads_begin};
+    const auto stopped=replace_wcx_batch(api,source,stage,backup,changes,
+        cancel_during_ads,reinterpret_cast<intptr_t>(&probe));
+    require(probe.reached&&stopped.status==DU_CANCELLED&&!stopped.published&&
+        stopped.staged_retained&&!stopped.backup_retained&&fs::exists(stage)&&
+        !fs::exists(backup)&&identical(source,fixture),
+        "ADS readback cancellation must not publish");
+    {
+        VirtualDiskReader original(source),prepared(stage);
+        require(verify_vhdx_wcx_stage(original,prepared,plan),
+            "retained ADS cancellation stage failed independent readback");
+    }
+    for(const auto& path:{source,stage,payload})
+        require(fs::remove(path),"ADS cancellation cleanup");
+    std::cout<<"PASS cancellation during ADS readback retains stage and original"<<std::endl;
 }
 void expect_success(const StageResult& result,const char* action) {
     if(result.status!=DU_OK || !result.staged_retained || !result.verified ||
@@ -182,6 +234,7 @@ int wmain(int argc,wchar_t** argv) {
         exercise(*api,root,root/L"fat32.vhdx","partition1/","README.TXT",2);
         // Prove the FAT publication path even if a later NTFS fixture fails.
         exercise_replacement(*api,root);
+        exercise_ads_readback_cancellation(*api,root);
         exercise(*api,root,root/L"ntfs-gpt.vhdx","partition1/","Reports/KEEP.TXT",1);
         exercise(*api,root,root/L"ntfs-large.vhdx","partition2/","KEEP.TXT",1);
         std::cout<<"PASS native WCX stage "<<sizeof(void*)*8<<"-bit"<<std::endl;
