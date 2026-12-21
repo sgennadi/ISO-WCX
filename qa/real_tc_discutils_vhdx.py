@@ -27,6 +27,16 @@ def last_entry(host, expected, enter=False):
         h.post(hwnd, 0x101, 0x0D)
 
 
+def wait_partition(host, image):
+    # TC may list metadata directories such as System Volume Information;
+    # alphabetical ordering of folders is not proof of the active path.
+    expected = (str(image) + "\\partition1\\*.*").casefold()
+    h.wait_for("actual TC partition path", lambda: any(
+        h.text_of(control).replace("/", "\\").casefold() == expected
+        for control in h.controls(host.main)), 30)
+    print("Verified actual TC partition path:", expected, flush=True)
+
+
 def backup_names(image):
     return set(image.parent.glob(image.name + ".iso-wcx-*.backup.vhdx"))
 
@@ -58,13 +68,10 @@ def exercise(exe, root, plugin, verifier, fixture):
         try:
             host.startup()
             last_entry(host, "partition1", enter=True)
-            # Confirm the actual partition panel, not just OpenArchive.
-            if fixture.stem == "ntfs-gpt":
-                if number == 1:
-                    h.wait_for("NTFS partition panel", lambda: host.query(1002) >= 2)
-                    last_entry(host, "Reports")
-            else:
-                h.wait_for("FAT partition list", lambda: host.query(1012) >= 0)
+            # Confirm the actual partition path, not just OpenArchive or
+            # one particular folder's position in the host's sort order.
+            wait_partition(host, image)
+            if fixture.stem != "ntfs-gpt":
                 host.select_file(2, "README.TXT")
             if operation == "add":
                 host.select_file(1, name)
@@ -110,7 +117,7 @@ def exercise(exe, root, plugin, verifier, fixture):
     try:
         host.startup()
         last_entry(host, "partition1", enter=True)
-        h.wait_for("final partition panel", lambda: host.query(1002) >= 2)
+        wait_partition(host, image)
         host.save_evidence()
     finally:
         host.stop()
