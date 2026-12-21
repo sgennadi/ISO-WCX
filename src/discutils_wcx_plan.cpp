@@ -1,0 +1,242 @@
+#include "iso_wcx/discutils_wcx_plan.hpp"
+#include "iso_wcx/virtual_disk.hpp"
+#include "iso_wcx/partition_map.hpp"
+#include "iso_wcx/fat_volume.hpp"
+#include "iso_wcx/ntfs_volume.hpp"
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <fstream>
+#include <memory>
+#include <ostream>
+#include <streambuf>
+#include <map>
+#include <set>
+#include <string_view>
+
+namespace iso_wcx::discutils {
+namespace fs=std::filesystem;
+namespace {
+[[noreturn]] void reject(const char* why) { throw EditUnsupported(why); }
+std::string fold(std::string s) {
+    for(auto& c:s) if(c>='A' && c<='Z') c=static_cast<char>(c-'A'+'a');
+    return s;
+}
+struct Target { std::uint32_t partition; std::string guest; };
+Target target(const std::string& path) {
+    const auto clean=edit_path(path);
+    const auto slash=clean.find('/');
+    if(slash==std::string::npos || !clean.starts_with("partition"))
+        reject("virtual edit requires partitionN/guest");
+    const auto number=std::string_view(clean).substr(9,slash-9);
+    std::uint32_t index=0;
+    const auto [end,ec]=std::from_chars(number.data(),number.data()+number.size(),index);
+    if(ec!=std::errc{} || end!=number.data()+number.size() || !index ||
+       number!=std::to_string(index) || slash+1==clean.size())
+        reject("invalid virtual edit partition or guest root");
+    auto guest=clean.substr(slash+1);
+    if(guest.size()>32767) reject("guest path too long");
+    // Limit this initial planner to unambiguous ASCII requested names. The
+    // DLL checks filesystem write policy; independent stage readback checks
+    // the final exact names rather than relying on alias resolution.
+    for(unsigned char c:guest)
+        if(c<32 || c>=127 || c==':' || c=='*' || c=='?' || c=='"' ||
+           c=='<' || c=='>' || c=='|') reject("unsupported guest name");
+    return {index-1,std::move(guest)};
+}
+struct Entry { std::string path; bool directory; std::uint32_t attrs; std::uint64_t size; };
+std::vector<PartitionRange> ranges(VirtualDiskReader& disk) {
+    const auto capacity=disk.size();
+    const auto sector=disk.logical_sector_size();
+    if(sector!=512 && sector!=4096) reject("invalid virtual sector size");
+    std::vector<PartitionRange> result;
+    for(const auto& p:inspect_partition_table(disk,sector)) {
+        if(p.first_lba>capacity/sector || p.sector_count>capacity/sector-p.first_lba)
+            reject("invalid virtual partition range");
+        result.push_back({p.first_lba*sector,p.sector_count*sector});
+    }
+    return result;
+}
+std::unique_ptr<VolumeReader> open_volume(VirtualDiskReader& disk,PartitionRange range,
+                                         std::uint32_t& filesystem) {
+    const auto boot=disk.read(range.offset,512);
+    const std::string_view oem(reinterpret_cast<const char*>(boot.data()+3),8);
+    if(oem=="NTFS    ") {
+        filesystem=1; return std::make_unique<NtfsVolume>(disk,range.offset,range.length);
+    }
+    filesystem=2; return std::make_unique<FatVolume>(disk,range.offset,range.length);
+}
+void sort_entries(std::vector<PlannedEntry>& entries) {
+    std::sort(entries.begin(),entries.end(),[](const PlannedEntry& a,const PlannedEntry& b){
+        return a.path<b.path;
+    });
+}
+// Bound native verification memory even for large streams. A mismatch makes
+// the ostream fail, which causes the existing extractors to abort.
+class CompareBuffer final : public std::streambuf {
+public:
+    explicit CompareBuffer(const fs::path& path):input_(path,std::ios::binary) {}
+    bool opened() const {return input_.is_open();}
+    bool complete() {return equal_ && input_.peek()==traits_type::eof() && input_.eof() && !input_.bad();}
+protected:
+    std::streamsize xsputn(const char* data,std::streamsize size) override {
+        std::streamsize done=0;
+        while(done<size) {
+            const auto take=(std::min)(size-done,static_cast<std::streamsize>(buffer_.size()));
+            if(!input_.read(buffer_.data(),take) ||
+               !std::equal(buffer_.data(),buffer_.data()+take,data+done)) {
+                equal_=false; return done;
+            }
+            done+=take;
+        }
+        return done;
+    }
+    int_type overflow(int_type c) override {
+        if(traits_type::eq_int_type(c,traits_type::eof())) return traits_type::not_eof(c);
+        const char ch=traits_type::to_char_type(c);
+        return xsputn(&ch,1)==1?c:traits_type::eof();
+    }
+private:
+    std::ifstream input_;
+    std::array<char,64*1024> buffer_{};
+    bool equal_=true;
+};
+}
+WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
+                              const std::vector<ArchiveChange>& changes,bool infer_delete_type) {
+    VirtualDiskReader disk(image);
+    return plan_vhdx_wcx_edit(disk,changes,infer_delete_type);
+}
+WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
+                              const std::vector<ArchiveChange>& changes,bool infer_delete_type) {
+    if(changes.empty() || changes.size()>1024) reject("invalid virtual edit batch size");
+    std::vector<Target> targets;
+    for(const auto& change:changes) {
+        auto t=target(change.path);
+        if(!targets.empty() && t.partition!=targets.front().partition)
+            reject("virtual edit batch crosses partitions");
+        targets.push_back(std::move(t));
+    }
+    if(disk.format()!=VirtualDiskFormat::vhdx) reject("experimental planner requires VHDX");
+    WcxEditPlan plan;
+    plan.capacity=disk.size(); plan.sector=disk.logical_sector_size();
+    plan.partition=targets.front().partition;
+    plan.ranges=ranges(disk);
+    if(!match_partition(plan.ranges,plan.ranges,plan.partition,plan.capacity,plan.sector))
+        reject("invalid virtual partition table");
+    auto volume=open_volume(disk,plan.ranges[plan.partition],plan.filesystem);
+    const auto files=volume->list();
+    std::map<std::string,Entry> entries;
+    for(const auto& file:files)
+        if(!entries.emplace(fold(file.path),Entry{file.path,file.directory,file.attributes,file.directory?0:file.size}).second)
+            reject("ambiguous native guest names");
+    std::set<std::string> seen;
+    for(std::size_t i=0;i<changes.size();++i) {
+        const auto& change=changes[i]; const auto& guest=targets[i].guest;
+        const auto key=fold(guest);
+        if(!seen.insert(key).second) reject("duplicate guest edit target");
+        // Check every ancestor, not only the immediate parent.
+        for(auto pos=guest.find('/');pos!=std::string::npos;pos=guest.find('/',pos+1)) {
+            const auto prefix=guest.substr(0,pos);
+            const auto parent=entries.find(fold(prefix));
+            if(parent==entries.end() || !parent->second.directory ||
+               parent->second.path!=prefix || (parent->second.attrs&0x400))
+                reject("missing or unsafe guest ancestor");
+        }
+        auto old=entries.find(key);
+        if(old!=entries.end() && (old->second.path!=guest ||
+            (!(change.remove && infer_delete_type) && old->second.directory!=change.directory) || (old->second.attrs&0x400)))
+            reject("guest target type, case or reparse mismatch");
+        PlannedOperation op; op.guest_path=guest;
+        if(change.remove) {
+            if(!change.source.empty() || old==entries.end()) reject("invalid guest deletion");
+            const bool directory=old->second.directory;
+            if(directory) {
+                const auto prefix=key+"/";
+                const auto child=entries.lower_bound(prefix);
+                if(child!=entries.end() && child->first.starts_with(prefix))
+                    reject("guest directory is not empty");
+            }
+            op.code=directory?4:3; entries.erase(old);
+        } else if(change.directory) {
+            if(old!=entries.end()) reject("guest directory already exists");
+            if(!change.source.empty() &&
+               (!fs::is_directory(fs::symlink_status(change.source)) || !fs::is_empty(change.source)))
+                reject("only empty source directories supported");
+            op.code=2; entries.emplace(key,Entry{guest,true,0,0});
+        } else {
+            if(change.source.empty() || !fs::is_regular_file(fs::symlink_status(change.source)))
+                reject("guest payload must be a regular host file");
+            op.code=1; op.payload=fs::absolute(change.source);
+            const auto bytes=fs::file_size(op.payload);
+            if(old==entries.end()) entries.emplace(key,Entry{guest,false,0,bytes});
+            else old->second.size=bytes;
+        }
+        plan.operations.push_back(std::move(op));
+    }
+    for(const auto& pair:entries) {
+        const auto& entry=pair.second;
+        plan.expected_entries.push_back({entry.path,entry.size,entry.directory});
+    }
+    sort_entries(plan.expected_entries);
+    return plan;
+}
+bool verify_vhdx_wcx_stage(const fs::path& image,const WcxEditPlan& plan) {
+    VirtualDiskReader disk(image);
+    return verify_vhdx_wcx_stage(disk,plan);
+}
+bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan) {
+    if(disk.format()!=VirtualDiskFormat::vhdx || disk.size()!=plan.capacity ||
+       disk.logical_sector_size()!=plan.sector || ranges(disk)!=plan.ranges ||
+       plan.partition>=plan.ranges.size()) return false;
+    std::uint32_t filesystem=0;
+    auto volume=open_volume(disk,plan.ranges[plan.partition],filesystem);
+    if(filesystem!=plan.filesystem) return false;
+    std::vector<PlannedEntry> actual;
+    for(const auto& file:volume->list())
+        actual.push_back({file.path,file.directory?0:file.size,file.directory});
+    sort_entries(actual);
+    if(actual!=plan.expected_entries) return false;
+    for(const auto& op:plan.operations) {
+        if(op.code!=1) continue;
+        CompareBuffer buffer(op.payload);
+        if(!buffer.opened()) return false;
+        std::ostream output(&buffer);
+        volume->extract(op.guest_path,output);
+        if(!output || !buffer.complete()) return false;
+    }
+    return true;
+}
+bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged,
+                          const WcxEditPlan& plan,const ProtectedReadbackProgress& progress) {
+    if(original.format()!=VirtualDiskFormat::vhdx || original.size()!=plan.capacity ||
+       original.logical_sector_size()!=plan.sector || ranges(original)!=plan.ranges ||
+       !match_partition(plan.ranges,plan.ranges,plan.partition,plan.capacity,plan.sector))
+        return false;
+    if(!verify_vhdx_wcx_stage(staged,plan)) return false;
+    const auto selected=plan.ranges[plan.partition];
+    // Full complement of the selected partition, including boot code,
+    // partition tables, unallocated gaps and every other guest partition.
+    const auto total=plan.capacity-selected.length;
+    std::uint64_t done=0;
+    auto report=[&] {
+        if(progress && !progress(done,total)) throw EditCancelled();
+    };
+    auto compare=[&](std::uint64_t begin,std::uint64_t end) {
+        while(begin<end) {
+            constexpr std::uint64_t chunk=1024*1024;
+            const auto count=static_cast<std::size_t>((std::min)(chunk,end-begin));
+            const auto before=original.read(begin,count);
+            const auto after=staged.read(begin,count);
+            if(before.size()!=count || after.size()!=count || before!=after) return false;
+            done+=count;
+            begin+=count;
+            report();
+        }
+        return true;
+    };
+    report();
+    return compare(0,selected.offset) &&
+           compare(selected.offset+selected.length,plan.capacity);
+}
+}

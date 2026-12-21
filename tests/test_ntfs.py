@@ -83,19 +83,21 @@ def file_record(number, attrs, *, directory=False):
     fixup(b, 48)
     return b
 
-def name_key(name, *, directory=False, data_size=0):
+def name_key(name, *, directory=False, data_size=0, parent=0, namespace=1):
     utf16 = name.encode("utf-16le")
     content = bytearray(66 + len(utf16))
+    put(content, 0, parent, 8)
     put(content, 48, data_size, 8)
     put(content, 56, 0x10000000 if directory else 0x20, 4)
     content[64] = len(utf16) // 2
-    content[65] = 1  # Win32 name, not DOS alias
+    content[65] = namespace
     content[66:] = utf16
     return content
 
 def index_entry(number=0, name="", *, directory=False, size=0,
-                child=None, end=False, sequence=1):
-    key = b"" if end else name_key(name, directory=directory, data_size=size)
+                child=None, end=False, sequence=1, parent=0, namespace=1):
+    key = b"" if end else name_key(name, directory=directory, data_size=size,
+                                    parent=parent, namespace=namespace)
     total = roundup(16 + len(key) + (8 if child is not None else 0))
     b = bytearray(total)
     put(b, 0, (sequence << 48) | number, 8)
@@ -154,9 +156,11 @@ def make_volume(path, mutation=""):
         nonresident(0xa0, b"\x11\x01\x1e\x00", 0, CLUSTER, name="$I30"),
     ], directory=True)
     mft(16, [nonresident(0x80, b"\x11\x01\x14\x11\x01\x02\x00", 1, 6000)])
-    mft(17, [resident(0x90, index_root([
-        index_entry(20, "NESTED.TXT", size=11),
-        index_entry(end=True)]), "$I30")],directory=True)
+    nested = [index_entry(20, "NESTED.TXT", size=11)]
+    if mutation == "dot_nested":
+        nested.append(index_entry(5, ".", directory=True, parent=(1<<48)|5, namespace=3))
+    nested.append(index_entry(end=True))
+    mft(17, [resident(0x90, index_root(nested), "$I30")],directory=True)
     mft(18, [resident(0x80, b"HELLO NTFS")])
     mft(19, [nonresident(0x80, b"\x11\x01\x19\x01\x01\x00",
                            1, CLUSTER+100, flags=0x8000)])
@@ -166,8 +170,24 @@ def make_volume(path, mutation=""):
         index_entry(17,"Folder",directory=True),
         index_entry(18,"Welcome \U0001f4e6.txt",size=10),
         index_entry(19,"Sparse.bin",size=CLUSTER+100),
-        index_entry(end=True),
     ]
+    # DiscUtils formats root MFT record 5 as a self-referencing "." index key.
+    # Keep the other entries at their previous offsets for corruption tests.
+    if mutation != "no_dot":
+        dot = dict(number=5, name=".", directory=True, sequence=1,
+                   parent=(1<<48)|5, namespace=3)
+        if mutation == "dot_wrong_record": dot["number"] = 16
+        elif mutation == "dot_wrong_parent": dot["parent"] = (1<<48)|17
+        elif mutation == "dot_wrong_sequence": dot["sequence"] = 2
+        elif mutation == "dot_zero_sequence":
+            dot["sequence"] = 0
+            dot["parent"] = 5
+        elif mutation == "dot_not_directory": dot["directory"] = False
+        elif mutation == "dot_dos_alias": dot["namespace"] = 2
+        elif mutation == "dotdot": dot["name"] = ".."
+        names.append(index_entry(**dot))
+        if mutation == "dot_duplicate": names.append(index_entry(**dot))
+    names.append(index_entry(end=True))
     b[INDEX_LCN*CLUSTER:(INDEX_LCN+1)*CLUSTER] = index_block(names)
     b[20*CLUSTER:21*CLUSTER] = b"X"*CLUSTER
     b[22*CLUSTER:22*CLUSTER+1904] = b"Y"*1904
@@ -187,9 +207,34 @@ def make_volume(path, mutation=""):
     elif mutation == "bad_ref":
         # first INDX child entry's file reference sequence != MFT seq
         put(b,INDEX_LCN*CLUSTER+40+6,9,2)
+    elif mutation == "short_child_header":
+        # A child pointer requires eight additional bytes beyond the entry header.
+        put(b, INDEX_LCN*CLUSTER+40+8, 16, 2)
+        put(b, INDEX_LCN*CLUSTER+40+12, 1, 2)
     elif mutation == "index_cycle":
         b[INDEX_LCN*CLUSTER+40+12] = 1
         put(b, INDEX_LCN*CLUSTER+40+index_entry(16,"README.TXT",size=6000).__len__()-8, 0, 8)
+    if mutation.startswith("blank_boot"):
+        # DiscUtils data-only formatter: no boot code, exact backup BPB
+        # and the final partition sector excluded from the data sector count.
+        boot[:3] = bytes(3)
+        boot[0x15] = 0xf8
+        boot[0x26] = 0x80
+        put(boot, 40, SECTORS-1, 8)
+        boot[510:512] = bytes(2)
+        b[-SECTOR:] = boot
+        if mutation == "blank_boot_bad_backup":
+            b[-SECTOR+0x48] ^= 1
+        elif mutation == "blank_boot_missing_backup":
+            b[-SECTOR:] = bytes(SECTOR)
+        elif mutation == "blank_boot_bad_code":
+            boot[0x54] = 1
+            b[-SECTOR:] = boot
+        elif mutation == "blank_boot_bad_length":
+            put(boot, 40, SECTORS-2, 8)
+            b[-SECTOR:] = boot
+        elif mutation == "blank_boot_bad_mft":
+            b[MFT_LCN*CLUSTER+510] ^= 0x12
     path.write_bytes(b)
     return {
         "README.TXT": b"X"*CLUSTER+b"Y"*1904,
@@ -212,11 +257,35 @@ def main(exe):
         for path,payload in expected.items():
             assert path in names,(path,names)
             assert call(exe,volume,"cat",path)==payload,path
+        assert not any(line.rstrip().endswith("\t.") for line in names.splitlines()), names
+        call(exe,volume,"cat",".",ok=False)
         call(exe,volume,"cat","../../README.TXT",ok=False)
-        for mode in ("bad_file_usa","bad_index_usa","bad_index",
-                     "bad_boot","bad_mft","bad_ref","bad_run"):
+        make_volume(volume,mutation="no_dot")
+        for path,payload in expected.items():
+            assert call(exe,volume,"cat",path)==payload,path
+        for mode in ("dot_wrong_record","dot_wrong_parent","dot_wrong_sequence",
+                     "dot_zero_sequence","dot_not_directory","dot_dos_alias",
+                     "dotdot","dot_duplicate","dot_nested"):
             make_volume(volume,mutation=mode)
             call(exe,volume,"list",ok=False)
+        print("PASS NTFS root self-reference and forged dot entry refusals")
+        for mode in ("bad_file_usa","bad_index_usa","bad_index",
+                     "bad_boot","bad_mft","bad_ref","bad_run","short_child_header"):
+            make_volume(volume,mutation=mode)
+            call(exe,volume,"list",ok=False)
+        make_volume(volume,mutation="blank_boot")
+        before = volume.read_bytes()
+        for path,payload in expected.items():
+            assert call(exe,volume,"cat",path)==payload,path
+        assert volume.read_bytes()==before
+        for mode in ("blank_boot_bad_backup","blank_boot_missing_backup",
+                     "blank_boot_bad_code","blank_boot_bad_length",
+                     "blank_boot_bad_mft"):
+            make_volume(volume,mutation=mode)
+            before = volume.read_bytes()
+            call(exe,volume,"list",ok=False)
+            assert volume.read_bytes()==before
+        print("PASS NTFS nonbootable data-only BPB, backup match and corruption refusals")
         print("PASS NTFS MFT/USA/index allocation, nonresident/fragmented,"
               " resident/sparse/Unicode, malformed metadata")
 

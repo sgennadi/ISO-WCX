@@ -1,0 +1,344 @@
+name: DiscUtils independent interoperability experiment
+
+on:
+  pull_request:
+    paths:
+      - 'qa/discutils/**'
+      - 'qa/discutils-dll/**'
+      - 'qa/real_tc_host.py'
+      - 'qa/real_tc_discutils_vhdx.py'
+      - 'qa/tc_journal.py'
+      - 'src/discutils_bridge.cpp'
+      - 'src/ntfs_volume.cpp'
+      - 'tests/test_ntfs.py'
+      - 'include/iso_wcx/discutils_bridge.hpp'
+      - 'include/iso_wcx/discutils_native.h'
+      - 'include/iso_wcx/discutils_partition_route.hpp'
+      - 'tests/discutils_partition_route.cpp'
+      - 'src/discutils_wcx_plan.cpp'
+      - 'include/iso_wcx/discutils_wcx_plan.hpp'
+      - 'tests/discutils_wcx_plan.cpp'
+      - 'tests/discutils_wcx_stage.cpp'
+      - 'tests/discutils_wcx_dispatch.cpp'
+      - 'src/wcx.cpp'
+      - 'tests/test_discutils_wcx_verify.py'
+      - 'CMakeLists.txt'
+      - 'tests/test_discutils_interop.py'
+      - '.github/workflows/discutils-experiment.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: discutils-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  managed:
+    name: Managed DiscUtils .NET 10 (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, rid: linux-x64}
+          - {os: windows-2025, rid: win-x64}
+          - {os: windows-2025, rid: win-x86}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build exact test-only packages
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o probe-managed
+      - name: Run Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./probe-managed/DiscUtilsProbe.exe selftest ./discutils-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Linux fixtures
+        if: runner.os == 'Linux'
+        run: ./probe-managed/DiscUtilsProbe selftest ./discutils-fixtures
+      - name: Record lock file and binary sizes
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-dependencies-${{ matrix.rid }}
+          path: qa/discutils/packages.lock.json
+          if-no-files-found: warn
+
+  native-aot:
+    name: Native AOT experimental (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-x86]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish standalone Native AOT probe (not a WCX DLL)
+        run: dotnet publish qa/discutils/DiscUtilsProbe.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishAot=true -o probe-aot
+      - name: Execute Native AOT fixture suite
+        shell: pwsh
+        run: |
+          Get-Item ./probe-aot/DiscUtilsProbe.exe | Select-Object Name,Length
+          & ./probe-aot/DiscUtilsProbe.exe selftest ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate independent FAT16/FAT32 VHDX fixtures
+        shell: pwsh
+        run: |
+          python qa/discutils-dll/make_fat_fixtures.py ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in @('fat16','fat32')) {
+            & ./probe-aot/DiscUtilsProbe.exe create "./aot-fixtures/$kind.raw" "./aot-fixtures/$kind.vhdx" dynamic
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Generate 6 GiB dynamic NTFS VHDX fixture
+        shell: pwsh
+        run: |
+          & ./probe-aot/DiscUtilsProbe.exe large-ntfs-fixture ./aot-fixtures/ntfs-large.vhdx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish native shared DLL
+        run: dotnet publish qa/discutils-dll/DiscUtilsNative.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o discutils-native
+      - name: Compile C++ ABI host
+        shell: pwsh
+        run: |
+          $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
+          cmake -S qa/discutils-dll -B build-native-host -A $arch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-native-host --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify partition routing guard
+        shell: pwsh
+        run: |
+          & ./build-native-host/Release/discutils_partition_route_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native DLL bytes and unchanged physical fixtures
+        shell: pwsh
+        run: |
+          $dll = Get-Item ./discutils-native/DiscUtilsNative.dll
+          $dll | Select-Object Name,Length
+          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -in '.vhdx','.avhdx','.vhd','.vdi','.vmdk' }
+          $before = @{}
+          foreach ($f in $fixtures) { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
+          & ./build-native-host/Release/discutils_native_host.exe $dll.FullName ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in $fixtures) {
+            if ((Get-FileHash $f.FullName).Hash -ne $before[$f.FullName]) { throw "Source changed: $($f.Name)" }
+          }
+          Write-Host "PASS physical SHA256 unchanged"
+      - name: Compile integrated WCX staging prototype
+        shell: pwsh
+        run: |
+          $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
+          cmake -S . -B build-wcx-stage -A $arch -DISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE=ON -DISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-wcx-stage --config Release --target discutils_wcx_stage_tests discutils_wcx_dispatch_tests discutils_wcx_plan_tests --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify WCX planner and DLL staging with native readback
+        shell: pwsh
+        run: |
+          $fixtures = Get-ChildItem ./aot-fixtures -File | Where-Object { $_.Extension -eq '.vhdx' }
+          $before = @{}
+          foreach ($f in $fixtures) { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
+          & ./build-wcx-stage/Release/discutils_wcx_stage_tests.exe ./discutils-native ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in $fixtures) {
+            if ((Get-FileHash $f.FullName).Hash -ne $before[$f.FullName]) { throw "Source changed: $($f.Name)" }
+          }
+          Write-Host "PASS integrated staging original SHA256 unchanged"
+      - name: Exercise actual experimental WCX exports
+        shell: pwsh
+        run: |
+          $out = './build-wcx-stage/Release'
+          Copy-Item ./discutils-native/DiscUtilsNative.dll "$out/DiscUtilsNative.dll"
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          & "$out/discutils_wcx_dispatch_tests.exe" "$out/ISO-WCX.$suffix" ./aot-fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated interactive Total Commander VHDX acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: actual TC VHDX requires an interactive Windows desktop'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-discutils-real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Extract official signed Total Commander
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $x86 = '${{ matrix.rid }}' -eq 'win-x86'
+          $file = if ($x86) { 'tcmd115801x32.exe' } else { 'tcmd115801x64.exe' }
+          $hash = if ($x86) { '8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903' } else { 'e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86' }
+          $installer = Join-Path $env:TC_QA_ROOT $file
+          Invoke-WebRequest -Uri "https://totalcommander.ch/115801/$file" -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exename = if ($x86) { 'TOTALCMD.EXE' } else { 'TOTALCMD64.EXE' }
+          $exe = @(Get-ChildItem $tc -Filter $exename -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual Total Commander Native DLL VHDX F5 F7 Delete
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = (Resolve-Path './build-wcx-stage/Release').Path
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          $info = (Get-Item "$out/ISO-WCX.$suffix").VersionInfo
+          $env:TC_QA_VERSION = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          python -m py_compile qa/real_tc_host.py qa/real_tc_discutils_vhdx.py
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test compile failed' }
+          python -u qa/real_tc_discutils_vhdx.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'vhdx') $out "$out/discutils_wcx_plan_tests.exe" (Resolve-Path './aot-fixtures').Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain screenshots from real TC VHDX acceptance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-real-tc-vhdx-${{ matrix.rid }}
+          path: ${{ runner.temp }}/iso-wcx-discutils-real-tc/vhdx/**/window-*.png
+          if-no-files-found: warn
+      - name: Prepare architecture-specific test pair
+        shell: pwsh
+        run: |
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          New-Item -ItemType Directory ./wcx-lab | Out-Null
+          Copy-Item "./build-wcx-stage/Release/ISO-WCX.$suffix" ./wcx-lab/
+          Copy-Item ./discutils-native/DiscUtilsNative.dll ./wcx-lab/
+          Get-ChildItem ./wcx-lab -File | Get-FileHash | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content -Encoding ascii ./wcx-lab/SHA256SUMS.txt
+      - name: Store actual tested WCX and matching native DLL
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-wcx-lab-${{ matrix.rid }}
+          if-no-files-found: error
+          path: wcx-lab/
+      - name: Store experimental native DLL and ABI
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-native-dll-${{ matrix.rid }}
+          if-no-files-found: error
+          path: |
+            discutils-native/DiscUtilsNative.dll
+            include/iso_wcx/discutils_native.h
+            qa/discutils-dll/packages.lock.json
+
+  independent:
+    name: QEMU + ISO-WCX + DiscUtils independent readback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install independent virtual disk and NTFS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils ntfs-3g fdisk
+          qemu-img --version
+          command -v ntfscat ntfsls sfdisk
+      - name: Compile native comparison CLI and test-only managed oracle
+        run: |
+          cmake -S . -B build-discutils -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-discutils --target virtual_fat_inspect archive_edit_fixture vhdx_read_fixture discutils_wcx_plan_tests ntfs_inspect --parallel 2
+          dotnet build qa/discutils/DiscUtilsProbe.csproj -c Release -o probe
+      - name: Generate and change all virtual disk layouts
+        run: dotnet probe/DiscUtilsProbe.dll selftest ./discutils-fixtures
+      - name: Independently verify virtual bytes, native FAT edits and timing
+        run: |
+          python3 tests/test_discutils_interop.py "$(command -v qemu-img)" \
+            ./probe/DiscUtilsProbe.dll ./build-discutils/virtual_fat_inspect \
+            ./build-discutils/archive_edit_fixture ./discutils-fixtures \
+            ./build-discutils/vhdx_read_fixture
+      - name: Validate nonbootable NTFS BPB and corrupted backups
+        run: python3 tests/test_ntfs.py ./build-discutils/ntfs_inspect
+      - name: Verify native VHDX namespace and same-size payload rejection
+        run: python3 tests/test_discutils_wcx_verify.py ./build-discutils/discutils_wcx_plan_tests
+      - name: Validate read-only WCX batch planner
+        run: |
+          mkdir plan-fixtures
+          cp discutils-fixtures/ntfs-gpt.vhdx plan-fixtures/
+          python3 qa/discutils-dll/make_fat_fixtures.py plan-fixtures
+          for kind in fat16 fat32; do
+            dotnet probe/DiscUtilsProbe.dll create "plan-fixtures/$kind.raw" "plan-fixtures/$kind.vhdx" dynamic
+          done
+          sha256sum plan-fixtures/*.vhdx > plan-before.sha256
+          ./build-discutils/discutils_wcx_plan_tests plan-fixtures
+          sha256sum --check plan-before.sha256
+
+  lab-package:
+    name: One dual-architecture test ZIP (not a release)
+    needs: [managed, native-aot, independent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: discutils-wcx-lab-*
+          path: downloaded
+      - name: Verify matched test binaries and prepare package
+        run: |
+          mkdir lab-package
+          for arch in win-x86 win-x64; do
+            mv "downloaded/discutils-wcx-lab-$arch" "lab-package/$arch"
+            (cd "lab-package/$arch" && sha256sum --check SHA256SUMS.txt)
+          done
+          test -f lab-package/win-x86/ISO-WCX.wcx
+          test -f lab-package/win-x64/ISO-WCX.wcx64
+          test -f lab-package/win-x86/DiscUtilsNative.dll
+          test -f lab-package/win-x64/DiscUtilsNative.dll
+          cat > lab-package/README.txt <<'EOF'
+          ISO-WCX VHDX / DiscUtils experimental lab build
+          NOT a Stable release or automatic update.
+          Use only a separate test installation and disposable image copies.
+          Select the folder matching Total Commander architecture. Keep its
+          DiscUtilsNative.dll beside its WCX file. Do not mix architectures.
+          Existing external file sharing conflicts cause refusal. Reopen the
+          archive after every edit attempt if its old panel was invalidated.
+          Retain the sibling backup until all content is independently tested.
+          This package passed the automated real TC GUI acceptance on generated
+          FAT16/FAT32/NTFS VHDX fixtures. Other GUI scenarios, DPI and real-world
+          media remain unverified.
+          EOF
+      - name: Store combined ZIP only after all experiment jobs passed
+        uses: actions/upload-artifact@v7
+        with:
+          name: ISO-WCX-DiscUtils-VHDX-LAB-x86-x64
+          path: lab-package/
+          if-no-files-found: error

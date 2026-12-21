@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(discutils_native_host LANGUAGES CXX)
+add_executable(discutils_native_host host.cpp ../../src/discutils_bridge.cpp)
+target_include_directories(discutils_native_host PRIVATE ../../include)
+target_compile_features(discutils_native_host PRIVATE cxx_std_20)
+target_compile_options(discutils_native_host PRIVATE /W4 /utf-8)
+
+add_executable(discutils_partition_route_tests ../../tests/discutils_partition_route.cpp)
+target_include_directories(discutils_partition_route_tests PRIVATE ../../include)
+target_compile_features(discutils_partition_route_tests PRIVATE cxx_std_20)
+target_compile_options(discutils_partition_route_tests PRIVATE /W4 /utf-8)

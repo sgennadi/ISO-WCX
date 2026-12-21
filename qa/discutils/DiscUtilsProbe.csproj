@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultItems>true</EnableDefaultItems>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="LTRData.DiscUtils.Vhd" Version="[1.0.91]" />
+    <PackageReference Include="LTRData.DiscUtils.Vhdx" Version="[1.0.91]" />
+    <PackageReference Include="LTRData.DiscUtils.Vdi" Version="[1.0.91]" />
+    <PackageReference Include="LTRData.DiscUtils.Vmdk" Version="[1.0.91]" />
+    <PackageReference Include="LTRData.DiscUtils.Fat" Version="[1.0.91]" />
+    <PackageReference Include="LTRData.DiscUtils.Ntfs" Version="[1.0.91]" />
+  </ItemGroup>
+</Project>
