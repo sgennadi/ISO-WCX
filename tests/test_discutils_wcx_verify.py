@@ -6,7 +6,9 @@ import struct
 import subprocess
 import sys
 import tempfile
-from test_ntfs import make_volume, SECTOR, SECTORS, CLUSTER
+from test_ntfs import (make_volume, SECTOR, SECTORS, CLUSTER,
+                       ADS_RESIDENT_NAME, ADS_RESIDENT,
+                       ADS_LARGE_LCN, ADS_LARGE)
 from test_native_vhdx import make_image
 from test_virtual_fat import build_disk, FAT_CONFIG, PARTITION_LBA, fat_set
 
@@ -105,6 +107,13 @@ def main(exe):
                              ("metadata-modified", file_name+16),
                              ("metadata-mft-change", file_name+24),
                              ("metadata-accessed", file_name+32)):
+            disk[offset] ^= 1
+            (root / (name+".vhdx")).write_bytes(make_image(disk))
+            disk[offset] ^= 1
+        for name, offset in (("ads-resident", disk.index(ADS_RESIDENT)),
+                             ("ads-nonresident-first", at+ADS_LARGE_LCN*CLUSTER+17),
+                             ("ads-nonresident-last", at+ADS_LARGE_LCN*CLUSTER+len(ADS_LARGE)-1),
+                             ("ads-name", disk.index(ADS_RESIDENT_NAME.encode("utf-16le")))):
             disk[offset] ^= 1
             (root / (name+".vhdx")).write_bytes(make_image(disk))
             disk[offset] ^= 1

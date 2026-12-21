@@ -298,19 +298,30 @@ NtfsVolume::Record NtfsVolume::file_record(std::uint64_t number) {
          "NTFS MFT record outside stream");
     return parse_record(stream_read(mft_,offset,record_bytes_));
 }
-std::string NtfsVolume::utf16_name(const std::uint8_t* b,std::size_t n) {
-    need(n>0 && n<=255,"invalid NTFS Unicode name length");
+std::string NtfsVolume::utf16_text(std::u16string_view value) {
+    need(!value.empty() && value.size()<=255,
+         "invalid NTFS Unicode text length");
     std::string output;
-    for(std::size_t i=0;i<n;++i) {
-        auto cp=std::uint32_t(le16(b+2*i));
+    for(std::size_t i=0;i<value.size();++i) {
+        auto cp=std::uint32_t(value[i]);
         if(cp>=0xd800 && cp<=0xdbff) {
-            need(i+1<n,"NTFS truncated Unicode surrogate");
-            const auto lo=std::uint32_t(le16(b+2*(++i)));
+            need(i+1<value.size(),"NTFS truncated Unicode surrogate");
+            const auto lo=std::uint32_t(value[++i]);
             need(lo>=0xdc00 && lo<=0xdfff,"NTFS invalid Unicode surrogate");
             cp=0x10000+((cp-0xd800)<<10)+lo-0xdc00;
         } else need(cp<0xdc00 || cp>0xdfff,"NTFS isolated Unicode surrogate");
+        need(cp!=0,"NTFS Unicode text contains NUL");
         encode_utf8(output,cp);
     }
+    need(output.size()<=1000,"NTFS Unicode text too long");
+    return output;
+}
+std::string NtfsVolume::utf16_name(const std::uint8_t* b,std::size_t n) {
+    need(n>0 && n<=255,"invalid NTFS Unicode name length");
+    std::u16string value;value.reserve(n);
+    for(std::size_t i=0;i<n;++i)
+        value.push_back(static_cast<char16_t>(le16(b+2*i)));
+    auto output=utf16_text(value);
     safe_name(output);
     return output;
 }
@@ -462,6 +473,20 @@ void NtfsVolume::walk(std::uint64_t file_number,std::uint16_t sequence,
         VolumeFile f;f.path=path;f.directory=directory;
         f.attributes=attributes;
         f.filesystem_times=times;
+        std::set<std::string> named;
+        for(const auto& attr:item.attributes) {
+            if(attr.type!=kData || attr.name.empty()) continue;
+            need(!(attr.flags&0x4001u),
+                 "compressed/encrypted NTFS named stream unsupported");
+            auto stream_name=utf16_text(attr.name);
+            need(named.insert(stream_name).second,
+                 "duplicate NTFS named stream unsupported");
+            f.named_streams.push_back({std::move(stream_name),attr.data.length});
+        }
+        std::sort(f.named_streams.begin(),f.named_streams.end(),
+            [](const VolumeNamedStream& a,const VolumeNamedStream& b) {
+                return a.name<b.name;
+            });
         if(!directory) {
             const auto* data=attribute(item,kData);
             if(!data) {
@@ -517,5 +542,41 @@ void NtfsVolume::extract(std::string_view path,std::ostream& output) {
         need(bool(output),"NTFS extraction cancelled/output failed");
         at+=count;
     }
+}
+bool NtfsVolume::extract_named_stream(std::string_view path,
+                                      std::string_view stream,
+                                      std::ostream& output) {
+    scan_once();
+    const auto it=files_.find(std::string(path));
+    need(it!=files_.end(),"NTFS named-stream owner is not listed");
+    const auto listed=std::find_if(it->second.info.named_streams.begin(),
+        it->second.info.named_streams.end(),[&](const VolumeNamedStream& value) {
+            return value.name==stream;
+        });
+    need(listed!=it->second.info.named_streams.end(),
+         "NTFS named stream is not listed");
+    const auto record=file_record(it->second.file_number);
+    need(it->second.sequence==0 || record.sequence==it->second.sequence,
+         "NTFS MFT file changed during named-stream extraction");
+    const Attribute* found=nullptr;
+    for(const auto& attr:record.attributes) {
+        if(attr.type!=kData || attr.name.empty() || utf16_text(attr.name)!=stream)
+            continue;
+        need(!found,"duplicate NTFS named stream unsupported");
+        found=&attr;
+    }
+    need(found && !(found->flags&0x4001u) &&
+         found->data.length==listed->size,
+         "NTFS unsupported or changed named stream");
+    for(std::uint64_t at=0;at<found->data.length;) {
+        const auto count=static_cast<std::size_t>(
+            std::min<std::uint64_t>(64*1024,found->data.length-at));
+        const auto block=stream_read(found->data,at,count);
+        output.write(reinterpret_cast<const char*>(block.data()),
+                     static_cast<std::streamsize>(block.size()));
+        need(bool(output),"NTFS named-stream extraction cancelled/output failed");
+        at+=count;
+    }
+    return true;
 }
 } // namespace iso_wcx

@@ -53,6 +53,7 @@ struct Entry {
     std::uint32_t attrs, dos_time;
     std::uint64_t size;
     std::array<std::uint64_t,4> filesystem_times;
+    std::vector<VolumeNamedStream> named_streams;
 };
 std::vector<PartitionRange> ranges(VirtualDiskReader& disk) {
     const auto capacity=disk.size();
@@ -172,6 +173,15 @@ bool fingerprint(VolumeReader& volume,const PlannedEntry& entry,
     volume.extract(entry.path,output);
     return bool(output) && buffer.finish(digest);
 }
+bool fingerprint(VolumeReader& volume,const PlannedNamedStream& entry,
+                 const std::function<void(std::uint64_t)>& progress,
+                 boot_profile::Digest& digest) {
+    StreamFingerprint buffer(entry.size,progress);
+    std::ostream output(&buffer);
+    output.exceptions(std::ios::badbit);
+    if(!volume.extract_named_stream(entry.path,entry.name,output)) return false;
+    return bool(output) && buffer.finish(digest);
+}
 
 }
 WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
@@ -202,7 +212,7 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
     for(const auto& file:files)
         if(!entries.emplace(fold(file.path),Entry{file.path,file.directory,
                 file.attributes,file.dos_time,file.directory?0:file.size,
-                file.filesystem_times}).second)
+                file.filesystem_times,file.named_streams}).second)
             reject("ambiguous native guest names");
     std::set<std::string> seen;
     std::set<std::string> mutable_metadata;
@@ -240,13 +250,13 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
             if(!change.source.empty() &&
                (!fs::is_directory(fs::symlink_status(change.source)) || !fs::is_empty(change.source)))
                 reject("only empty source directories supported");
-            op.code=2; entries.emplace(key,Entry{guest,true,0,0,0,{}});
+            op.code=2; entries.emplace(key,Entry{guest,true,0,0,0,{},{}});
         } else {
             if(change.source.empty() || !fs::is_regular_file(fs::symlink_status(change.source)))
                 reject("guest payload must be a regular host file");
             op.code=1; op.payload=fs::absolute(change.source);
             const auto bytes=fs::file_size(op.payload);
-            if(old==entries.end()) entries.emplace(key,Entry{guest,false,0,0,bytes,{}});
+            if(old==entries.end()) entries.emplace(key,Entry{guest,false,0,0,bytes,{},{}});
             else old->second.size=bytes;
         }
         plan.operations.push_back(std::move(op));
@@ -257,8 +267,15 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
         if(!mutable_metadata.contains(pair.first))
             plan.unchanged_metadata.push_back({entry.path,entry.dos_time,
                 entry.attrs,entry.filesystem_times});
+        for(const auto& stream:entry.named_streams)
+            plan.expected_named_streams.push_back(
+                {entry.path,stream.name,stream.size});
     }
     sort_entries(plan.expected_entries);
+    std::sort(plan.expected_named_streams.begin(),plan.expected_named_streams.end(),
+        [](const PlannedNamedStream& a,const PlannedNamedStream& b) {
+            return a.path<b.path || (a.path==b.path && a.name<b.name);
+        });
     return plan;
 }
 bool verify_vhdx_wcx_stage(const fs::path& image,const WcxEditPlan& plan) {
@@ -309,6 +326,11 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
         total+=entry.size*2;
         untouched.push_back(&entry);
     }
+    for(const auto& stream:plan.expected_named_streams) {
+        if(stream.size>((std::numeric_limits<std::uint64_t>::max)()-total)/2)
+            return false;
+        total+=stream.size*2;
+    }
     std::uint64_t done=0;
     auto report=[&] {
         if(progress && !progress(done,total)) throw EditCancelled();
@@ -348,6 +370,24 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
         if(before==source_metadata.end() || after==stage_metadata.end() ||
            before->second!=expected || after->second!=expected) return false;
     }
+    std::set<std::string> remaining_paths;
+    for(const auto& entry:plan.expected_entries)
+        remaining_paths.insert(entry.path);
+    auto named=[&](VolumeReader& volume) {
+        std::vector<PlannedNamedStream> result;
+        for(const auto& entry:volume.list()) {
+            if(!remaining_paths.contains(entry.path)) continue;
+            for(const auto& stream:entry.named_streams)
+                result.push_back({entry.path,stream.name,stream.size});
+        }
+        std::sort(result.begin(),result.end(),
+            [](const PlannedNamedStream& a,const PlannedNamedStream& b) {
+                return a.path<b.path || (a.path==b.path && a.name<b.name);
+            });
+        return result;
+    };
+    if(named(*source_volume)!=plan.expected_named_streams ||
+       named(*stage_volume)!=plan.expected_named_streams) return false;
     const std::function<void(std::uint64_t)> advance=[&](std::uint64_t bytes) {
         done+=bytes;
         report();
@@ -357,6 +397,13 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
         boot_profile::Digest before{},after{};
         if(!fingerprint(*source_volume,*entry,advance,before) ||
            !fingerprint(*stage_volume,*entry,advance,after) || before!=after) return false;
+    }
+    for(const auto& entry:plan.expected_named_streams) {
+        report();
+        boot_profile::Digest before{},after{};
+        if(!fingerprint(*source_volume,entry,advance,before) ||
+           !fingerprint(*stage_volume,entry,advance,after) || before!=after)
+            return false;
     }
     return done==total;
 }

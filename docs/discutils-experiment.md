@@ -484,8 +484,17 @@ creation, modification, MFT-change and access timestamp tuple. Independently
 constructed same-size mutations prove that the preceding namespace and stream
 checks alone accept these changes while the metadata gate refuses them.
 
-This does not certify ADS, security descriptors, ACLs, metadata that is not
-represented by these native listings, reparse metadata, Unicode edit targets,
-crash recovery or large-image performance. Unsupported native streams fail
-closed. Default production switches, release and automatic Update remain
+For every entry that remains after the batch, the locked source and staged
+NTFS readers also enumerate the exact named DATA stream names and sizes, then
+fingerprint both copies with the same bounded and cancellable stream gate.
+Resident Unicode-named and multi-block nonresident ADS fixtures attached to a
+default-stream replacement target cover byte changes, first/last blocks,
+stream renaming and cancellation. A default-stream replace must therefore
+preserve its existing ADS; new, missing or renamed streams refuse publication.
+Compressed or encrypted named streams fail closed.
+
+This does not authorize ADS creation, replacement or deletion and does not
+certify ADS security descriptors, ACLs, metadata absent from the native
+listings, reparse metadata, Unicode edit targets, crash recovery or large-image
+performance. Default production switches, release and automatic Update remain
 unchanged.

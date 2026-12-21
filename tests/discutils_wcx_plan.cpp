@@ -50,6 +50,12 @@ void verify_generated(const fs::path& root) {
     auto total=outside;
     for(const auto& e:plan.expected_entries)
         if(!e.directory && e.path!="README.TXT") total+=2*e.size;
+    std::uint64_t named_bytes=0;
+    for(const auto& stream:plan.expected_named_streams) {
+        named_bytes+=2*stream.size;
+        total+=2*stream.size;
+    }
+    check(plan.expected_named_streams.size()==2 && named_bytes>2*64*1024);
     unsigned reports=0;
     check(verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto all) {
         check(done>=last && done<=all && all==total);
@@ -78,12 +84,26 @@ void verify_generated(const fs::path& root) {
         check(verify_vhdx_wcx_stage(mutated,plan));
         check(!verify_vhdx_wcx_stage(original,mutated,plan));
     }
+    for(const auto* name:{"ads-resident","ads-nonresident-first",
+                          "ads-nonresident-last","ads-name"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
     bool stream_cancelled=false;
     try {
         verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {return done<=outside;});
     } catch(const EditCancelled&) {stream_cancelled=true;}
     check(stream_cancelled);
-    std::cout<<"PASS NTFS unchanged default streams, attributes, timestamps, resident Unicode, sparse and cancellation\n";
+    bool ads_cancelled=false;
+    try {
+        const auto default_stream_end=total-named_bytes;
+        verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {
+            return done<=default_stream_end;
+        });
+    } catch(const EditCancelled&) {ads_cancelled=true;}
+    check(ads_cancelled);
+    std::cout<<"PASS NTFS unchanged default streams, ADS, attributes, timestamps, resident Unicode, sparse and cancellation\n";
     // Exercise the same native parser using a caller-owned physical stream.
     for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
         const auto image=root/name;

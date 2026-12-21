@@ -22,6 +22,11 @@ struct PlannedMetadata {
     std::array<std::uint64_t,4> filesystem_times{};
     friend bool operator==(const PlannedMetadata&,const PlannedMetadata&)=default;
 };
+struct PlannedNamedStream {
+    std::string path, name;
+    std::uint64_t size{};
+    friend bool operator==(const PlannedNamedStream&,const PlannedNamedStream&)=default;
+};
 struct WcxEditPlan {
     std::uint64_t capacity{};
     std::uint32_t sector{}, partition{}, filesystem{};
@@ -31,6 +36,9 @@ struct WcxEditPlan {
     // Metadata outside operation targets and their ancestors. Ancestors can
     // legitimately change when the set of children changes.
     std::vector<PlannedMetadata> unchanged_metadata;
+    // Exact named NTFS streams for every entry that remains after the batch.
+    // These streams are read-only evidence and are never edit targets.
+    std::vector<PlannedNamedStream> expected_named_streams;
 };
 // Read-only preflight. The checked DLL batch must independently validate the
 // complete geometry under its locked source before this plan may be executed.
@@ -47,8 +55,8 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
 bool verify_vhdx_wcx_stage(const std::filesystem::path& image,const WcxEditPlan& plan);
 bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan);
 // Transaction gate: additionally compare every logical byte outside the
-// selected partition, unchanged listed default streams, and stable listed
-// metadata against the still-locked original. Container-level allocation
+// selected partition, unchanged listed default and named streams, and stable
+// listed metadata against the still-locked original. Container allocation
 // metadata may differ. Progress returns false to cancel.
 using ProtectedReadbackProgress=std::function<bool(std::uint64_t,std::uint64_t)>;
 bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged,
