@@ -63,7 +63,9 @@ private:
                            const std::function<void(std::uint64_t,
                                                    std::uint16_t,
                                                    const std::string&,
-                                                   bool)>& receive);
+                                                   bool,
+                                                   std::uint32_t,
+                                                   const std::array<std::uint64_t,4>&)>& receive);
     void walk(std::uint64_t file_number, std::uint16_t sequence,
               const std::string& prefix, unsigned depth);
     void scan_once();

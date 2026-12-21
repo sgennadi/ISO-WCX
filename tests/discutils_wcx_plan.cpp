@@ -72,12 +72,18 @@ void verify_generated(const fs::path& root) {
         check(verify_vhdx_wcx_stage(mutated,plan)); // intended edit and namespace still match
         check(!verify_vhdx_wcx_stage(original,mutated,plan));
     }
+    for(const auto* name:{"metadata-attributes","metadata-created","metadata-modified",
+                          "metadata-mft-change","metadata-accessed"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
     bool stream_cancelled=false;
     try {
         verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto) {return done<=outside;});
     } catch(const EditCancelled&) {stream_cancelled=true;}
     check(stream_cancelled);
-    std::cout<<"PASS NTFS unchanged default streams, resident Unicode, sparse and cancellation\n";
+    std::cout<<"PASS NTFS unchanged default streams, attributes, timestamps, resident Unicode, sparse and cancellation\n";
     // Exercise the same native parser using a caller-owned physical stream.
     for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
         const auto image=root/name;
@@ -128,6 +134,11 @@ void verify_fat_untouched(const fs::path& root) {
         check(verify_vhdx_wcx_stage(mutated,plan));
         check(!verify_vhdx_wcx_stage(original,mutated,plan));
     }
+    for(const auto* name:{"metadata-attributes","metadata-time"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
     bool cancelled=false;
     try {
         // Pass the short LFN and cancel during the first full chunk of the
@@ -137,7 +148,7 @@ void verify_fat_untouched(const fs::path& root) {
         });
     } catch(const EditCancelled&) {cancelled=true;}
     check(cancelled);
-    std::cout<<"PASS unchanged FAT default streams, multi-chunk and cancellation "<<root.filename().string()<<"\n";
+    std::cout<<"PASS unchanged FAT default streams, attributes, timestamp, multi-chunk and cancellation "<<root.filename().string()<<"\n";
 }
 int main(int argc,char** argv) {
     try {

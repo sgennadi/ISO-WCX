@@ -49,6 +49,12 @@ def fat_case(root, kind):
         disk[offset] ^= 1
         (root / (name+".vhdx")).write_bytes(make_image(disk))
         disk[offset] ^= 1
+    short = disk.index(b"LONGNA~1TXT")
+    for name, offset in (("metadata-attributes", short+11),
+                         ("metadata-time", short+22)):
+        disk[offset] ^= 1
+        (root / (name+".vhdx")).write_bytes(make_image(disk))
+        disk[offset] ^= 1
 
 def main(exe):
     with tempfile.TemporaryDirectory(prefix="wcx-native-stage-") as work:
@@ -89,6 +95,16 @@ def main(exe):
         for name, offset in (("untouched-resident", disk.index(b"NESTED DATA")),
                              ("untouched-unicode", disk.index(b"HELLO NTFS")),
                              ("untouched-sparse", at+25*CLUSTER)):
+            disk[offset] ^= 1
+            (root / (name+".vhdx")).write_bytes(make_image(disk))
+            disk[offset] ^= 1
+        welcome = disk.index("Welcome 📦.txt".encode("utf-16le"))
+        file_name = welcome - 66
+        for name, offset in (("metadata-attributes", file_name+56),
+                             ("metadata-created", file_name+8),
+                             ("metadata-modified", file_name+16),
+                             ("metadata-mft-change", file_name+24),
+                             ("metadata-accessed", file_name+32)):
             disk[offset] ^= 1
             (root / (name+".vhdx")).write_bytes(make_image(disk))
             disk[offset] ^= 1

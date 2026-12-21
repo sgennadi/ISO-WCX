@@ -47,7 +47,13 @@ Target target(const std::string& path) {
            c=='<' || c=='>' || c=='|') reject("unsupported guest name");
     return {index-1,std::move(guest)};
 }
-struct Entry { std::string path; bool directory; std::uint32_t attrs; std::uint64_t size; };
+struct Entry {
+    std::string path;
+    bool directory;
+    std::uint32_t attrs, dos_time;
+    std::uint64_t size;
+    std::array<std::uint64_t,4> filesystem_times;
+};
 std::vector<PartitionRange> ranges(VirtualDiskReader& disk) {
     const auto capacity=disk.size();
     const auto sector=disk.logical_sector_size();
@@ -194,16 +200,21 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
     const auto files=volume->list();
     std::map<std::string,Entry> entries;
     for(const auto& file:files)
-        if(!entries.emplace(fold(file.path),Entry{file.path,file.directory,file.attributes,file.directory?0:file.size}).second)
+        if(!entries.emplace(fold(file.path),Entry{file.path,file.directory,
+                file.attributes,file.dos_time,file.directory?0:file.size,
+                file.filesystem_times}).second)
             reject("ambiguous native guest names");
     std::set<std::string> seen;
+    std::set<std::string> mutable_metadata;
     for(std::size_t i=0;i<changes.size();++i) {
         const auto& change=changes[i]; const auto& guest=targets[i].guest;
         const auto key=fold(guest);
         if(!seen.insert(key).second) reject("duplicate guest edit target");
+        mutable_metadata.insert(key);
         // Check every ancestor, not only the immediate parent.
         for(auto pos=guest.find('/');pos!=std::string::npos;pos=guest.find('/',pos+1)) {
             const auto prefix=guest.substr(0,pos);
+            mutable_metadata.insert(fold(prefix));
             const auto parent=entries.find(fold(prefix));
             if(parent==entries.end() || !parent->second.directory ||
                parent->second.path!=prefix || (parent->second.attrs&0x400))
@@ -229,13 +240,13 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
             if(!change.source.empty() &&
                (!fs::is_directory(fs::symlink_status(change.source)) || !fs::is_empty(change.source)))
                 reject("only empty source directories supported");
-            op.code=2; entries.emplace(key,Entry{guest,true,0,0});
+            op.code=2; entries.emplace(key,Entry{guest,true,0,0,0,{}});
         } else {
             if(change.source.empty() || !fs::is_regular_file(fs::symlink_status(change.source)))
                 reject("guest payload must be a regular host file");
             op.code=1; op.payload=fs::absolute(change.source);
             const auto bytes=fs::file_size(op.payload);
-            if(old==entries.end()) entries.emplace(key,Entry{guest,false,0,bytes});
+            if(old==entries.end()) entries.emplace(key,Entry{guest,false,0,0,bytes,{}});
             else old->second.size=bytes;
         }
         plan.operations.push_back(std::move(op));
@@ -243,6 +254,9 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
     for(const auto& pair:entries) {
         const auto& entry=pair.second;
         plan.expected_entries.push_back({entry.path,entry.size,entry.directory});
+        if(!mutable_metadata.contains(pair.first))
+            plan.unchanged_metadata.push_back({entry.path,entry.dos_time,
+                entry.attrs,entry.filesystem_times});
     }
     sort_entries(plan.expected_entries);
     return plan;
@@ -319,6 +333,21 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
     auto source_volume=open_volume(original,selected,source_fs);
     auto stage_volume=open_volume(staged,selected,stage_fs);
     if(source_fs!=plan.filesystem || stage_fs!=plan.filesystem) return false;
+    auto metadata=[](VolumeReader& volume) {
+        std::map<std::string,PlannedMetadata> result;
+        for(const auto& entry:volume.list())
+            result.emplace(entry.path,PlannedMetadata{entry.path,entry.dos_time,
+                entry.attributes,entry.filesystem_times});
+        return result;
+    };
+    const auto source_metadata=metadata(*source_volume);
+    const auto stage_metadata=metadata(*stage_volume);
+    for(const auto& expected:plan.unchanged_metadata) {
+        const auto before=source_metadata.find(expected.path);
+        const auto after=stage_metadata.find(expected.path);
+        if(before==source_metadata.end() || after==stage_metadata.end() ||
+           before->second!=expected || after->second!=expected) return false;
+    }
     const std::function<void(std::uint64_t)> advance=[&](std::uint64_t bytes) {
         done+=bytes;
         report();

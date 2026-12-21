@@ -330,7 +330,8 @@ void NtfsVolume::safe_name(std::string_view s) {
 }
 void NtfsVolume::directory_entries(std::uint64_t directory_number,const Record& record,
     const std::function<void(std::uint64_t,std::uint16_t,
-                             const std::string&,bool)>& receive) {
+                             const std::string&,bool,std::uint32_t,
+                             const std::array<std::uint64_t,4>&)>& receive) {
     const auto* root=attribute(record,kIndexRoot,u"$I30");
     need(root && !root->data.nonresident && root->data.resident.size()>=32,
          "NTFS directory lacks resident $I30 index root");
@@ -401,6 +402,9 @@ void NtfsVolume::directory_entries(std::uint64_t directory_number,const Record& 
             const auto file_number=reference & 0xffffffffffffull;
             const auto sequence=static_cast<std::uint16_t>(reference>>48);
             const auto attributes=le32(filename+56);
+            const std::array<std::uint64_t,4> times{
+                le64(filename+8),le64(filename+16),
+                le64(filename+24),le64(filename+32)};
             // The real NTFS root index can contain its own "." entry.
             // DiscUtils inserts this as a Win32AndDos name referencing MFT 5.
             // Do not expose it or allow a dot component in guest paths.
@@ -420,7 +424,8 @@ void NtfsVolume::directory_entries(std::uint64_t directory_number,const Record& 
                     throw std::runtime_error("NTFS reparse point rejected");
                 if(ns!=2) {
                     const auto name=utf16_name(filename+66,chars);
-                    receive(file_number,sequence,name,(attributes&0x10000000u)!=0);
+                    receive(file_number,sequence,name,(attributes&0x10000000u)!=0,
+                            attributes,times);
                 }
             }
             at+=n;
@@ -439,7 +444,9 @@ void NtfsVolume::walk(std::uint64_t file_number,std::uint16_t sequence,
     struct Child {std::uint64_t number;std::uint16_t sequence;std::string path;};
     std::vector<Child> children;
     directory_entries(file_number,r,[&](std::uint64_t id,std::uint16_t seq,
-                            const std::string& name,bool directory) {
+                            const std::string& name,bool directory,
+                            std::uint32_t attributes,
+                            const std::array<std::uint64_t,4>& times) {
         // Windows roots legitimately list $MFT, $LogFile, $Boot, etc.
         // NTFS reserves records 0..15 for filesystem internals.
         if(id<16)return;
@@ -453,7 +460,8 @@ void NtfsVolume::walk(std::uint64_t file_number,std::uint16_t sequence,
              ((item.flags&2)!=0)==directory,
              "stale NTFS index FILE reference");
         VolumeFile f;f.path=path;f.directory=directory;
-        f.attributes=directory?0x10u:0x20u;
+        f.attributes=attributes;
+        f.filesystem_times=times;
         if(!directory) {
             const auto* data=attribute(item,kData);
             if(!data) {

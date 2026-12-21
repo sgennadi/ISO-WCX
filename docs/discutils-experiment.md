@@ -476,7 +476,16 @@ cancellation are required; fixture hashes are checked after verification.
 The actual TC GUI acceptance uses the same transaction gate and remains
 mandatory on both architectures.
 
-This does not certify ADS, security descriptors, ACLs, timestamps,
-reparse metadata, Unicode edit targets, crash recovery or large-image
-performance. Unsupported native streams fail closed. Default production
-switches, release and automatic Update remain unchanged.
+The same two-reader gate also compares metadata for every listed entry except
+the requested edit targets and each of their ancestors (directory metadata may
+legitimately change with its children). FAT supplies the listed attributes and
+last-write DOS date/time; NTFS supplies the FILE_NAME attributes and its
+creation, modification, MFT-change and access timestamp tuple. Independently
+constructed same-size mutations prove that the preceding namespace and stream
+checks alone accept these changes while the metadata gate refuses them.
+
+This does not certify ADS, security descriptors, ACLs, metadata that is not
+represented by these native listings, reparse metadata, Unicode edit targets,
+crash recovery or large-image performance. Unsupported native streams fail
+closed. Default production switches, release and automatic Update remain
+unchanged.

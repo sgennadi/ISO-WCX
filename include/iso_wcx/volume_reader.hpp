@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <iosfwd>
 #include <string>
@@ -15,6 +16,9 @@ struct VolumeFile {
     bool directory = false;
     std::uint32_t dos_time = 0;
     std::uint32_t attributes = 0;
+    // Native timestamp tuple. NTFS supplies FILE_NAME creation,
+    // modification, MFT-change and access times; other readers leave zeroes.
+    std::array<std::uint64_t,4> filesystem_times{};
 };
 class VolumeReader {
 public:
