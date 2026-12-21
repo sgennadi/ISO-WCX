@@ -25,6 +25,37 @@ std::string fold(std::string s) {
     for(auto& c:s) if(c>='A' && c<='Z') c=static_cast<char>(c-'A'+'a');
     return s;
 }
+std::size_t utf8_units(std::string_view text) {
+    std::size_t units=0;
+    for(std::size_t at=0;at<text.size();) {
+        const auto lead=static_cast<unsigned char>(text[at++]);
+        std::uint32_t value=0,minimum=0;
+        unsigned continuation=0;
+        if(lead<0x80) value=lead;
+        else if((lead&0xe0)==0xc0) {value=lead&0x1f;continuation=1;minimum=0x80;}
+        else if((lead&0xf0)==0xe0) {value=lead&0x0f;continuation=2;minimum=0x800;}
+        else if((lead&0xf8)==0xf0) {value=lead&0x07;continuation=3;minimum=0x10000;}
+        else reject("invalid UTF-8 guest name");
+        if(continuation>text.size()-at) reject("truncated UTF-8 guest name");
+        for(unsigned i=0;i<continuation;++i) {
+            const auto byte=static_cast<unsigned char>(text[at++]);
+            if((byte&0xc0)!=0x80) reject("invalid UTF-8 continuation");
+            value=(value<<6)|(byte&0x3f);
+        }
+        if(value<minimum || value>0x10ffff || (value>=0xd800&&value<=0xdfff) ||
+           value==0 || value<32 || value==127)
+            reject("invalid UTF-8 guest scalar");
+        units+=value>0xffff?2:1;
+        if(units>32767) reject("guest path too long");
+    }
+    return units;
+}
+bool unicode_leaf(std::string_view path) {
+    const auto slash=path.rfind('/');
+    const auto leaf=path.substr(slash==std::string_view::npos?0:slash+1);
+    return std::any_of(leaf.begin(),leaf.end(),
+        [](unsigned char c){return c>=0x80;});
+}
 struct Target { std::uint32_t partition; std::string guest; };
 Target target(const std::string& path) {
     const auto clean=edit_path(path);
@@ -39,11 +70,12 @@ Target target(const std::string& path) {
         reject("invalid virtual edit partition or guest root");
     auto guest=clean.substr(slash+1);
     if(guest.size()>32767) reject("guest path too long");
-    // Limit this initial planner to unambiguous ASCII requested names. The
-    // DLL checks filesystem write policy; independent stage readback checks
-    // the final exact names rather than relying on alias resolution.
+    (void)utf8_units(guest);
+    // Independent stage readback checks final exact names. New Unicode leaf
+    // names remain refused until native filesystem collation is modelled;
+    // exact existing Unicode targets can be replaced or deleted safely.
     for(unsigned char c:guest)
-        if(c<32 || c>=127 || c==':' || c=='*' || c=='?' || c=='"' ||
+        if(c<32 || c==127 || c==':' || c=='*' || c=='?' || c=='"' ||
            c=='<' || c=='>' || c=='|') reject("unsupported guest name");
     return {index-1,std::move(guest)};
 }
@@ -231,6 +263,8 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
                 reject("missing or unsafe guest ancestor");
         }
         auto old=entries.find(key);
+        if(old==entries.end() && !change.remove && unicode_leaf(guest))
+            reject("new Unicode guest name requires collation support");
         if(old!=entries.end() && (old->second.path!=guest ||
             (!(change.remove && infer_delete_type) && old->second.directory!=change.directory) || (old->second.attrs&0x400)))
             reject("guest target type, case or reparse mismatch");

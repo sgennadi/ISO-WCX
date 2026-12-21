@@ -165,6 +165,34 @@ void exercise_ads_readback_cancellation(const Api& api,const fs::path& root) {
         require(fs::remove(path),"ADS cancellation cleanup");
     std::cout<<"PASS cancellation during ADS readback retains stage and original"<<std::endl;
 }
+void expect_success(const StageResult& result,const char* action);
+void exercise_unicode_target(const Api& api,const fs::path& root) {
+    const auto fixture=root/L"ntfs-gpt.vhdx",
+        stage=root/L"wcx-unicode-stage.vhdx",
+        deleted=root/L"wcx-unicode-deleted.vhdx",
+        baseline=root/L"wcx-unicode-baseline.vhdx",
+        payload=root/L"wcx-unicode-payload.bin";
+    require(fs::copy_file(fixture,baseline),"copy Unicode baseline");
+    write(payload,"real UTF-8 to UTF-16 bridge replacement");
+    const std::string unicode="partition1/Reports/"
+        "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d-"
+        "\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xbd\xd1\x8b\xd0\xb5.txt";
+    const std::vector<ArchiveChange> replacement={{unicode,payload}};
+    const auto replacement_plan=plan_vhdx_wcx_edit(fixture,replacement);
+    expect_success(stage_wcx_batch(api,fixture,stage,replacement),
+        "stage exact existing Unicode replacement");
+    require(verify_vhdx_wcx_stage(stage,replacement_plan),
+        "Unicode replacement independent readback");
+    const std::vector<ArchiveChange> removal={{unicode,{},true,false}};
+    const auto removal_plan=plan_vhdx_wcx_edit(stage,removal);
+    expect_success(stage_wcx_batch(api,stage,deleted,removal),
+        "stage exact existing Unicode deletion");
+    require(verify_vhdx_wcx_stage(deleted,removal_plan)&&identical(fixture,baseline),
+        "Unicode deletion independent readback/source changed");
+    for(const auto& path:{stage,deleted,baseline,payload})
+        require(fs::remove(path),"Unicode target cleanup");
+    std::cout<<"PASS exact existing NTFS Unicode replace/delete through UTF-16 bridge"<<std::endl;
+}
 void expect_success(const StageResult& result,const char* action) {
     if(result.status!=DU_OK || !result.staged_retained || !result.verified ||
        result.failed_index!=UINT32_MAX)
@@ -235,6 +263,7 @@ int wmain(int argc,wchar_t** argv) {
         // Prove the FAT publication path even if a later NTFS fixture fails.
         exercise_replacement(*api,root);
         exercise_ads_readback_cancellation(*api,root);
+        exercise_unicode_target(*api,root);
         exercise(*api,root,root/L"ntfs-gpt.vhdx","partition1/","Reports/KEEP.TXT",1);
         exercise(*api,root,root/L"ntfs-large.vhdx","partition2/","KEEP.TXT",1);
         std::cout<<"PASS native WCX stage "<<sizeof(void*)*8<<"-bit"<<std::endl;

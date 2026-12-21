@@ -103,7 +103,28 @@ void verify_generated(const fs::path& root) {
         });
     } catch(const EditCancelled&) {ads_cancelled=true;}
     check(ads_cancelled);
+    const std::string unicode="partition1/Welcome \xf0\x9f\x93\xa6.txt";
+    const auto unicode_plan=plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{unicode,root/"payload.bin"}});
+    check(unicode_plan.operations.size()==1 &&
+          unicode_plan.operations.front().guest_path=="Welcome \xf0\x9f\x93\xa6.txt");
+    const auto unicode_delete=plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{unicode,{},true,false}});
+    check(unicode_delete.operations.size()==1 &&
+          unicode_delete.operations.front().code==3 &&
+          unicode_delete.operations.front().guest_path=="Welcome \xf0\x9f\x93\xa6.txt");
+    refused([&]{plan_vhdx_wcx_edit(root/"before.vhdx",
+        {{"partition1/New-\xd7\xa9.txt",root/"payload.bin"}});});
+    for(const std::string_view bytes:{std::string_view("\xc0\xaf",2),
+             std::string_view("\xed\xa0\x80",3),std::string_view("\xf4\x90\x80\x80",4),
+             std::string_view("\xe2\x82",2)}) {
+        std::string invalid="partition1/Invalid-";
+        invalid.append(bytes);
+        refused([&]{plan_vhdx_wcx_edit(root/"before.vhdx",
+            {{invalid,root/"payload.bin"}});});
+    }
     std::cout<<"PASS NTFS unchanged default streams, ADS, attributes, timestamps, resident Unicode, sparse and cancellation\n";
+    std::cout<<"PASS exact existing Unicode target and invalid/new Unicode refusals\n";
     // Exercise the same native parser using a caller-owned physical stream.
     for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
         const auto image=root/name;

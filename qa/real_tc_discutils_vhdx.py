@@ -46,14 +46,21 @@ def last_entry(host, expected, enter=False):
         h.post(hwnd, 0x101, 0x0D)
 
 
-def wait_partition(host, image):
+def wait_archive_path(host, image, relative):
     # TC may list metadata directories such as System Volume Information;
     # alphabetical ordering of folders is not proof of the active path.
-    expected = (str(image) + "\\partition1\\*.*").casefold()
-    h.wait_for("actual TC partition path", lambda: any(
+    expected = (str(image) + "\\" + relative.replace("/", "\\") + "\\*.*").casefold()
+    h.wait_for("actual TC archive path", lambda: any(
         h.text_of(control).replace("/", "\\").casefold() == expected
         for control in h.controls(host.main)), 30)
-    print("Verified actual TC partition path:", expected, flush=True)
+    print("Verified actual TC archive path:", expected, flush=True)
+
+
+def enter_folder(host, name):
+    host.select_file(2, name)
+    hwnd = host.query(2)
+    h.post(hwnd, 0x100, 0x0D)
+    h.post(hwnd, 0x101, 0x0D)
 
 
 def backup_names(image):
@@ -67,30 +74,42 @@ def exercise(exe, root, plugin, verifier, fixture):
     image = root / fixture.name
     shutil.copyfile(fixture, image)
     original = h.digest(fixture)
-    payload = source / "LABEDIT.TXT"
     operations = [
-        ("add", "LABEDIT.TXT", b"actual TC Native AOT VHDX add"),
-        ("add", "LABEDIT.TXT", b"replacement exact bytes: 0123456789"),
-        ("mkdir", "LABDIR", None),
-        ("delete", "LABEDIT.TXT", None),
+        ("add", "LABEDIT.TXT", b"actual TC Native AOT VHDX add", ""),
+        ("add", "LABEDIT.TXT", b"replacement exact bytes: 0123456789", ""),
+        ("mkdir", "LABDIR", None, ""),
+        ("delete", "LABEDIT.TXT", None, ""),
     ]
+    if fixture.stem == "ntfs-gpt":
+        # Exact pre-existing Unicode leaf: replace and delete through the real
+        # TC panels. Creation of a new Unicode leaf remains deliberately refused.
+        operations += [
+            ("add", "שלום-данные.txt",
+             "actual TC Unicode replacement: שלום данные".encode("utf-8"), "Reports"),
+            ("delete", "שלום-данные.txt", None, "Reports"),
+        ]
     first_backup = None
-    for number, (operation, name, data) in enumerate(operations, 1):
+    for number, (operation, name, data, subdir) in enumerate(operations, 1):
+        payload = source / name
         before = root / f"before-{number}.vhdx"
         shutil.copyfile(image, before)
         prior_hash = h.digest(before)
         prior_backups = backup_names(image)
         if data is not None:
             payload.write_bytes(data)
+        operation_subdir = "/".join(part for part in ("partition1", subdir) if part)
         host = h.Host(exe, root / f"host-{number}", plugin, source, image,
-                      archive_subdir="partition1")
+                      archive_subdir=operation_subdir)
         try:
             host.startup()
             last_entry(host, "partition1", enter=True)
             # Confirm the actual partition path, not just OpenArchive or
             # one particular folder's position in the host's sort order.
-            wait_partition(host, image)
-            if fixture.stem != "ntfs-gpt":
+            wait_archive_path(host, image, "partition1")
+            if subdir:
+                enter_folder(host, subdir)
+                wait_archive_path(host, image, operation_subdir)
+            elif fixture.stem != "ntfs-gpt":
                 host.select_file(2, "README.TXT")
             if operation == "add":
                 host.select_file(1, name)
@@ -121,8 +140,9 @@ def exercise(exe, root, plugin, verifier, fixture):
         assert h.digest(first_backup) == original
         assert h.digest(fixture) == original
 
+        guest = "/".join(part for part in ("partition1", subdir, name) if part)
         args = [str(verifier), "--verify-ui", str(before), str(image),
-                operation, "partition1/" + name]
+                operation, guest]
         if data is not None:
             args.append(str(payload))
         subprocess.run(args, check=True, timeout=90)
@@ -136,11 +156,13 @@ def exercise(exe, root, plugin, verifier, fixture):
     try:
         host.startup()
         last_entry(host, "partition1", enter=True)
-        wait_partition(host, image)
+        wait_archive_path(host, image, "partition1")
         host.save_evidence()
     finally:
         host.stop()
-    print("PASS: real Total Commander F5 add/replace, F7 and Delete", fixture.name, flush=True)
+    detail = " plus existing Unicode replace/delete" if fixture.stem == "ntfs-gpt" else ""
+    print("PASS: real Total Commander F5 add/replace, F7 and Delete" + detail,
+          fixture.name, flush=True)
 
 
 if __name__ == "__main__":

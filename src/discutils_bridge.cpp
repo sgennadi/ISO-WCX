@@ -7,6 +7,8 @@
 #include <type_traits>
 #include <cstddef>
 #include <cstring>
+#include <algorithm>
+#include <limits>
 #ifdef ISO_WCX_DISCUTILS_STAGE
 #include "iso_wcx/discutils_wcx_plan.hpp"
 #include "iso_wcx/virtual_disk.hpp"
@@ -281,9 +283,20 @@ StageResult stage_locked(const Api& api,const fs::path& source,
         for(const auto& range:plan.ranges) proof.ranges.push_back({range.offset,range.length});
         std::vector<Operation> operations;
         for(const auto& op:plan.operations) {
-            // Planner currently accepts only ASCII requested guest names.
-            std::wstring path;
-            for(const auto c:op.guest_path) path.push_back(c=='/'?L'\\':static_cast<wchar_t>(c));
+            if(op.guest_path.empty() ||
+               op.guest_path.size()>static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+                throw EditUnsupported("invalid UTF-8 guest path");
+            const auto input_length=static_cast<int>(op.guest_path.size());
+            const auto wide_length=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
+                op.guest_path.data(),input_length,nullptr,0);
+            if(wide_length<=0 || wide_length>32767)
+                throw EditUnsupported("invalid UTF-8 guest path");
+            std::wstring path(static_cast<std::size_t>(wide_length),L'\0');
+            if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
+                   op.guest_path.data(),input_length,path.data(),wide_length)!=wide_length)
+                throw EditUnsupported("invalid UTF-8 guest path");
+            std::replace(path.begin(),path.end(),L'/',L'\\');
+            if(!valid_path(path)) throw EditUnsupported("invalid UTF-8 guest path");
             operations.push_back({op.code,std::move(path),op.payload});
         }
         result.status=edit_batch(api,source,destination,plan.partition,plan.filesystem,
