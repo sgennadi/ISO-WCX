@@ -13,6 +13,25 @@ import sys
 import real_tc_host as h
 
 
+def test_host_subdir_contract():
+    # Pure harness regression: no TC process or WCX dispatch here. The real
+    # GUI acceptance below remains mandatory. Like CleanHost in the INF
+    # harness, this subclass must not preregister plugins via Host.__init__.
+    class CleanStyleHost(h.Host):
+        def __init__(self):
+            pass
+
+    clean = CleanStyleHost()
+    assert "archive_subdir" not in vars(clean)
+    assert clean.operation_subdir("iso") == ""
+    assert clean.operation_subdir("wim") == "image2"
+    normal = CleanStyleHost()
+    normal.archive_subdir = "partition1"
+    assert normal.operation_subdir("vhdx") == "partition1"
+    assert clean.operation_subdir("iso") == ""
+    print("PASS: host subdirectory contract (non-UI regression)", flush=True)
+
+
 def last_entry(host, expected, enter=False):
     host.focus(2)
     hwnd = host.query(2)
@@ -131,6 +150,7 @@ if __name__ == "__main__":
     assert root.is_relative_to(runner) and exe.is_relative_to(runner)
     assert (plugin / "DiscUtilsNative.dll").is_file()
     assert os.environ.get("TC_QA_VERSION"), "Exact WCX build identity required"
+    test_host_subdir_contract()
     root.mkdir()
     print("Actual TC host SHA256:", h.digest(exe), flush=True)
     print("Native DLL SHA256:", h.digest(plugin / "DiscUtilsNative.dll"), flush=True)

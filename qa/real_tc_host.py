@@ -131,6 +131,13 @@ def dism(*args):
 
 
 class Host:
+    # Installer/offline recovery hosts deliberately initialize their own INI
+    # without calling Host.__init__; their archive panel starts at the root.
+    archive_subdir = None
+
+    def operation_subdir(self, expected_format):
+        return self.archive_subdir or ("image2" if expected_format == "wim" else "")
+
     def __init__(self, exe, root, plugin, source, archive, archive_subdir=None):
         self.exe, self.root, self.source, self.archive = exe, root, source, archive
         self.archive_subdir = archive_subdir
@@ -324,10 +331,9 @@ class Host:
         touched = set()
         expected_format = self.archive.suffix.lstrip(".").lower()
         expected_target = expected_format + ":" + str(self.archive)
-        if self.archive_subdir:
-            expected_target += "/" + self.archive_subdir
-        elif expected_format == "wim":
-            expected_target += "/image2"
+        subdir = self.operation_subdir(expected_format)
+        if subdir:
+            expected_target += "/" + subdir
 
         def normalize_target(s):
             return s.replace("/", "\\").strip().rstrip("\\").casefold()
@@ -419,7 +425,6 @@ class Host:
                     # The modal caption can be transient during creation.
                     # The complete dialog snapshot supplies a second title
                     # observation; still require the exact expected path.
-                    subdir = self.archive_subdir or ("image2" if expected_format == "wim" else "")
                     relative = (subdir + "\\" if subdir else "") + name
                     validate_delete_confirmation(title, details, relative)
                     confirm(w, {"Yes"})
