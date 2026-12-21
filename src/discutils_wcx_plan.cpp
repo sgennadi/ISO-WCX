@@ -207,4 +207,36 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan) {
     }
     return true;
 }
+bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged,
+                          const WcxEditPlan& plan,const ProtectedReadbackProgress& progress) {
+    if(original.format()!=VirtualDiskFormat::vhdx || original.size()!=plan.capacity ||
+       original.logical_sector_size()!=plan.sector || ranges(original)!=plan.ranges ||
+       !match_partition(plan.ranges,plan.ranges,plan.partition,plan.capacity,plan.sector))
+        return false;
+    if(!verify_vhdx_wcx_stage(staged,plan)) return false;
+    const auto selected=plan.ranges[plan.partition];
+    // Full complement of the selected partition, including boot code,
+    // partition tables, unallocated gaps and every other guest partition.
+    const auto total=plan.capacity-selected.length;
+    std::uint64_t done=0;
+    auto report=[&] {
+        if(progress && !progress(done,total)) throw EditCancelled();
+    };
+    auto compare=[&](std::uint64_t begin,std::uint64_t end) {
+        while(begin<end) {
+            constexpr std::uint64_t chunk=1024*1024;
+            const auto count=static_cast<std::size_t>((std::min)(chunk,end-begin));
+            const auto before=original.read(begin,count);
+            const auto after=staged.read(begin,count);
+            if(before.size()!=count || after.size()!=count || before!=after) return false;
+            done+=count;
+            begin+=count;
+            report();
+        }
+        return true;
+    };
+    report();
+    return compare(0,selected.offset) &&
+           compare(selected.offset+selected.length,plan.capacity);
+}
 }

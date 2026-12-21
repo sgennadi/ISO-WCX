@@ -440,3 +440,16 @@ No result is claimed until the new workflow completes successfully.
 This gate is not a general GUI, accessibility, high-DPI, crash-atomicity,
 host metadata, or production-updater certification. The default production
 switches remain OFF pending those requirements.
+
+## Protected logical disk readback
+
+The experimental publication gate compares the locked original to the
+independently opened staged VHDX, byte for byte across the complete
+logical address space outside the selected partition. This includes
+boot code, MBR/GPT metadata, unallocated gaps, other partition contents
+and trailing logical sectors. It uses bounded 1-MiB chunks, ignores
+changes to physical VHDX allocation metadata, and allows cancellation
+during the extra comparison; verification refusal retains the unpublished
+stage and never permits the original rename. The real TC test's native
+verifier uses this same two-reader gate. This still does not certify
+unchanged file streams or metadata *inside* the edited partition.

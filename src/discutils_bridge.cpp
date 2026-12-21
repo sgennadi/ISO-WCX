@@ -294,9 +294,18 @@ StageResult stage_locked(const Api& api,const fs::path& source,
         staged=std::make_unique<FileGuard>(destination,stage_access);
         if(!staged->plain()) return result;
         VirtualDiskReader stage_disk(staged->reader());
-        if(!verify_vhdx_wcx_stage(stage_disk,plan)) return result;
+        if(!verify_vhdx_wcx_stage(source_disk,stage_disk,plan,
+            [&](std::uint64_t done,std::uint64_t total) {
+                return !callback || callback(3,UINT32_MAX,static_cast<uint32_t>(operations.size()),
+                    done,total,context)==0;
+            })) return result;
         result.verified=true;
         result.status=DU_OK;
+        return result;
+    } catch(const EditCancelled&) {
+        // Cancellation during independent verification leaves the original
+        // untouched and preserves the unpublished stage for recovery.
+        result.status=DU_CANCELLED;
         return result;
     } catch(const EditUnsupported&) {
         // Never delete or replace either name on exception.
@@ -403,6 +412,8 @@ void edit_vhdx_wcx_dispatch(const fs::path& installation_dir,const fs::path& ima
     if(result.status==DU_OK&&result.published&&result.backup_retained) return;
     if(result.backup_retained)
         throw std::runtime_error("DiscUtils publication failed; original backup retained alongside image");
+    if(result.status==DU_CANCELLED&&result.staged_retained)
+        throw std::runtime_error("DiscUtils verification cancelled; unpublished stage retained alongside image");
     if(result.staged_retained)
         throw std::runtime_error("DiscUtils publication/verification failed; stage retained alongside image");
     if(result.status==DU_CANCELLED) throw EditCancelled();
