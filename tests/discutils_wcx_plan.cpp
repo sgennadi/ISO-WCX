@@ -42,6 +42,28 @@ void verify_generated(const fs::path& root) {
     check(stage_refused(root/"before.vhdx",plan));
     check(verify_vhdx_wcx_stage(root/"after.vhdx",plan));
     check(stage_refused(root/"wrong.vhdx",plan));
+    // Each image has the intended file bytes and exact same partition
+    // geometry. Only the two-reader gate detects damage outside it.
+    VirtualDiskReader original(root/"before.vhdx"),correct(root/"after.vhdx");
+    std::uint64_t last=0;
+    const auto total=plan.capacity-plan.ranges[plan.partition].length;
+    unsigned reports=0;
+    check(verify_vhdx_wcx_stage(original,correct,plan,[&](auto done,auto all) {
+        check(done>=last && done<=all && all==total);
+        last=done; ++reports; return true;
+    }));
+    check(last==total && reports>=3);
+    for(const auto* name:{"boot-change","prefix-end","suffix-start","neighbor-change","last-byte"}) {
+        VirtualDiskReader mutated(root/(std::string(name)+".vhdx"));
+        check(verify_vhdx_wcx_stage(mutated,plan));
+        check(!verify_vhdx_wcx_stage(original,mutated,plan));
+    }
+    bool cancelled=false;
+    try {
+        verify_vhdx_wcx_stage(original,correct,plan,[](auto done,auto) {return done==0;});
+    } catch(const EditCancelled&) {cancelled=true;}
+    check(cancelled);
+    std::cout<<"PASS protected logical bytes, boot code, gaps, neighbor and cancellation\n";
     // Exercise the same native parser using a caller-owned physical stream.
     for(const auto* name:{"before.vhdx","after.vhdx","wrong.vhdx"}) {
         const auto image=root/name;
@@ -95,7 +117,8 @@ int main(int argc,char** argv) {
             else if(op=="delete" && argc==6) change.remove=true;
             else throw std::runtime_error("invalid real TC verification operation");
             const auto plan=plan_vhdx_wcx_edit(before,{change});
-            check(verify_vhdx_wcx_stage(after,plan));
+            VirtualDiskReader original(before),staged(after);
+            check(verify_vhdx_wcx_stage(original,staged,plan));
             std::cout<<"PASS independent native verification of real TC edit\n";
             return 0;
         }

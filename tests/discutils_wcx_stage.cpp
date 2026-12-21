@@ -40,6 +40,16 @@ int32_t __cdecl cancellation(uint32_t phase,uint32_t,uint32_t,uint64_t,uint64_t,
     }
     return 0;
 }
+int32_t __cdecl cancel_protected_readback(uint32_t phase,uint32_t index,uint32_t,
+                                         uint64_t done,uint64_t,intptr_t context) {
+    // The managed DLL's phase 3 has a concrete operation index. Only the
+    // subsequent transaction-wide native readback uses UINT32_MAX.
+    if(phase==3 && index==UINT32_MAX && done>0) {
+        *reinterpret_cast<bool*>(context)=true;
+        return 1;
+    }
+    return 0;
+}
 bool identical(const fs::path& a,const fs::path& b) {
     if(fs::file_size(a)!=fs::file_size(b)) return false;
     std::ifstream x(a,std::ios::binary),y(b,std::ios::binary);
@@ -80,6 +90,14 @@ void exercise_replacement(const Api& api,const fs::path& root) {
     require(stop.status==DU_CANCELLED&&lock.attempted&&lock.blocked&&
         !stop.published&&!fs::exists(stage)&&!fs::exists(backup)&&identical(source,fixture),
         "replace cancellation and source lock");
+    bool readback_cancelled=false;
+    const auto native_stop=replace_wcx_batch(api,source,stage,backup,changes,
+        cancel_protected_readback,reinterpret_cast<intptr_t>(&readback_cancelled));
+    require(readback_cancelled&&native_stop.status==DU_CANCELLED&&!native_stop.published&&
+        native_stop.staged_retained&&!native_stop.backup_retained&&fs::exists(stage)&&
+        !fs::exists(backup)&&identical(source,fixture),
+        "native protected-readback cancellation must not publish");
+    fs::remove(stage);
     CollisionProbe collision{backup};
     const auto conflict=replace_wcx_batch(api,source,stage,backup,changes,collide,
         reinterpret_cast<intptr_t>(&collision));

@@ -16,12 +16,16 @@ def main(exe):
         make_volume(fs, mutation="blank_boot")
         volume = fs.read_bytes()
         lba = 2048
-        disk = bytearray((lba + SECTORS + 8) * SECTOR)
+        second_lba = lba + SECTORS + 8
+        disk = bytearray((second_lba + 64 + 8) * SECTOR)
         disk[446 + 4] = 7
         struct.pack_into("<II", disk, 446 + 8, lba, SECTORS)
+        disk[462 + 4] = 7
+        struct.pack_into("<II", disk, 462 + 8, second_lba, 64)
         disk[510:512] = b"\x55\xaa"
         at = lba * SECTOR
         disk[at:at + len(volume)] = volume
+        disk[second_lba*SECTOR:second_lba*SECTOR+64*SECTOR] = b"P"*(64*SECTOR)
         (root / "before.vhdx").write_bytes(make_image(disk))
         payload = b"Z" * 6000
         (root / "payload.bin").write_bytes(payload)
@@ -31,6 +35,16 @@ def main(exe):
         (root / "after.vhdx").write_bytes(make_image(disk))
         disk[at + 20*CLUSTER] ^= 1
         (root / "wrong.vhdx").write_bytes(make_image(disk))
+        disk[at + 20*CLUSTER] ^= 1
+        # Each mutant has the correct edited stream, identical partition
+        # geometry and exactly one changed byte outside the selected range.
+        for name, offset in (("boot-change", 10), ("prefix-end", at-1),
+                             ("suffix-start", at+len(volume)),
+                             ("neighbor-change", second_lba*SECTOR+123),
+                             ("last-byte", len(disk)-1)):
+            disk[offset] ^= 1
+            (root / (name + ".vhdx")).write_bytes(make_image(disk))
+            disk[offset] ^= 1
         def hashes():
             return {p.name: hashlib.sha256(p.read_bytes()).digest()
                     for p in root.glob("*.vhdx")}
