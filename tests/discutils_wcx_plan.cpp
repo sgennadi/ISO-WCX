@@ -82,6 +82,23 @@ void verify_generated(const fs::path& root) {
 }
 int main(int argc,char** argv) {
     try {
+        // The real TC GUI test provides immutable before/after image copies
+        // and the expected operation. Reuse the independent native planner
+        // and exact payload comparison, never the DLL's own readback.
+        if((argc==6 || argc==7) && std::string_view(argv[1])=="--verify-ui") {
+            const fs::path before=argv[2],after=argv[3];
+            const std::string_view op=argv[4];
+            ArchiveChange change;
+            change.path=argv[5];
+            if(op=="add" && argc==7) change.source=fs::path(argv[6]);
+            else if(op=="mkdir" && argc==6) change.directory=true;
+            else if(op=="delete" && argc==6) change.remove=true;
+            else throw std::runtime_error("invalid real TC verification operation");
+            const auto plan=plan_vhdx_wcx_edit(before,{change});
+            check(verify_vhdx_wcx_stage(after,plan));
+            std::cout<<"PASS independent native verification of real TC edit\n";
+            return 0;
+        }
         if(argc==3 && std::string_view(argv[1])=="--verify") {
             verify_generated(fs::path(argv[2]));
             return 0;

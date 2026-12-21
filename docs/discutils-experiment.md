@@ -423,3 +423,20 @@ and SHA256 manifests. No installer, association change, production
 release, or updater publication is performed. Real TC UI refresh and
 all previously noted data preservation and namespace limitations remain
 unverified; this is for disposable image copies only.
+
+## Actual Total Commander acceptance gate
+
+The opt-in combined WCX/DiscUtilsNative lab package now requires the same
+built binaries to be exercised through official, SHA-256-pinned and
+Authenticode-validated Total Commander 11.58.1 (Win32 and x64) on disposable
+interactive Windows CI. The harness registers VHDX in its isolated INI and
+uses the host's actual F5 add/replace, F7 and Delete commands on generated
+FAT16, FAT32 and NTFS GPT images. It saves a screenshot and requires the
+WCX journal, a new byte-exact sibling backup, and independent native
+namespace/payload verification after each edit. Each new operation reopens
+the guest in a fresh TC process so stale panels cannot be mistaken for
+valid results. A failed or blocked UI case prevents the combined lab ZIP.
+No result is claimed until the new workflow completes successfully.
+This gate is not a general GUI, accessibility, high-DPI, crash-atomicity,
+host metadata, or production-updater certification. The default production
+switches remain OFF pending those requirements.

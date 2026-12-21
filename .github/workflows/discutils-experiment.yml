@@ -5,6 +5,9 @@ on:
     paths:
       - 'qa/discutils/**'
       - 'qa/discutils-dll/**'
+      - 'qa/real_tc_host.py'
+      - 'qa/real_tc_discutils_vhdx.py'
+      - 'qa/tc_journal.py'
       - 'src/discutils_bridge.cpp'
       - 'src/ntfs_volume.cpp'
       - 'tests/test_ntfs.py'
@@ -141,7 +144,7 @@ jobs:
           $arch = if ('${{ matrix.rid }}' -eq 'win-x86') { 'Win32' } else { 'x64' }
           cmake -S . -B build-wcx-stage -A $arch -DISO_WCX_EXPERIMENTAL_DISCUTILS_BRIDGE=ON -DISO_WCX_EXPERIMENTAL_DISCUTILS_DISPATCH=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-wcx-stage --config Release --target discutils_wcx_stage_tests discutils_wcx_dispatch_tests --parallel 2
+          cmake --build build-wcx-stage --config Release --target discutils_wcx_stage_tests discutils_wcx_dispatch_tests discutils_wcx_plan_tests --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify WCX planner and DLL staging with native readback
         shell: pwsh
@@ -163,6 +166,70 @@ jobs:
           $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
           & "$out/discutils_wcx_dispatch_tests.exe" "$out/ISO-WCX.$suffix" ./aot-fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated interactive Total Commander VHDX acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+            throw 'BLOCKED: actual TC VHDX requires an interactive Windows desktop'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'iso-wcx-discutils-real-tc'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 pywin32==311 pillow==12.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test prerequisites unavailable' }
+          "TC_QA_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Extract official signed Total Commander
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $x86 = '${{ matrix.rid }}' -eq 'win-x86'
+          $file = if ($x86) { 'tcmd115801x32.exe' } else { 'tcmd115801x64.exe' }
+          $hash = if ($x86) { '8b7890b307da64a2f6d6a1283e14d7ed700a574ff101e1e510ce389e91fbe903' } else { 'e1b86b14d473af6168b7328ea62268cce4b0da8b3a5582baaaf8653927d91f86' }
+          $installer = Join-Path $env:TC_QA_ROOT $file
+          Invoke-WebRequest -Uri "https://totalcommander.ch/115801/$file" -OutFile $installer -TimeoutSec 120
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) { throw 'Official installer SHA256 mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Ghisler Software GmbH') { throw 'Publisher signature invalid' }
+          $extract = Join-Path $env:TC_QA_ROOT 'installer'
+          $tc = Join-Path $env:TC_QA_ROOT 'totalcmd'
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $seven x $installer "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $cab = @(Get-ChildItem $extract -Filter INSTALL.CAB -File -Recurse)
+          if ($cab.Count -ne 1) { throw 'Ambiguous installer payload' }
+          & $seven x $cab[0].FullName "-o$tc" -y
+          if ($LASTEXITCODE -ne 0) { throw 'CAB extraction failed' }
+          if (Test-Path (Join-Path $tc 'e')) {
+            Get-ChildItem (Join-Path $tc 'e') -Force | Copy-Item -Destination $tc -Recurse -Force
+          }
+          $exename = if ($x86) { 'TOTALCMD.EXE' } else { 'TOTALCMD64.EXE' }
+          $exe = @(Get-ChildItem $tc -Filter $exename -File -Recurse)
+          if ($exe.Count -ne 1) { throw 'Expected exactly one official TC executable' }
+          if (-not (Test-Path (Join-Path $exe[0].DirectoryName 'TOTALCMD.INC'))) { throw 'Official command table missing' }
+          Get-FileHash $exe[0].FullName -Algorithm SHA256
+          "TC_QA_EXE=$($exe[0].FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual Total Commander Native DLL VHDX F5 F7 Delete
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = (Resolve-Path './build-wcx-stage/Release').Path
+          $suffix = if ('${{ matrix.rid }}' -eq 'win-x86') { 'wcx' } else { 'wcx64' }
+          $info = (Get-Item "$out/ISO-WCX.$suffix").VersionInfo
+          $env:TC_QA_VERSION = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          python -m py_compile qa/real_tc_host.py qa/real_tc_discutils_vhdx.py
+          if ($LASTEXITCODE -ne 0) { throw 'GUI test compile failed' }
+          python -u qa/real_tc_discutils_vhdx.py $env:TC_QA_EXE (Join-Path $env:TC_QA_ROOT 'vhdx') $out "$out/discutils_wcx_plan_tests.exe" (Resolve-Path './aot-fixtures').Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain screenshots from real TC VHDX acceptance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: discutils-real-tc-vhdx-${{ matrix.rid }}
+          path: ${{ runner.temp }}/iso-wcx-discutils-real-tc/vhdx/**/window-*.png
+          if-no-files-found: warn
       - name: Prepare architecture-specific test pair
         shell: pwsh
         run: |
@@ -265,7 +332,9 @@ jobs:
           Existing external file sharing conflicts cause refusal. Reopen the
           archive after every edit attempt if its old panel was invalidated.
           Retain the sibling backup until all content is independently tested.
-          Real Total Commander GUI behavior has not been certified.
+          This package passed the automated real TC GUI acceptance on generated
+          FAT16/FAT32/NTFS VHDX fixtures. Other GUI scenarios, DPI and real-world
+          media remain unverified.
           EOF
       - name: Store combined ZIP only after all experiment jobs passed
         uses: actions/upload-artifact@v7

@@ -131,8 +131,9 @@ def dism(*args):
 
 
 class Host:
-    def __init__(self, exe, root, plugin, source, archive):
+    def __init__(self, exe, root, plugin, source, archive, archive_subdir=None):
         self.exe, self.root, self.source, self.archive = exe, root, source, archive
+        self.archive_subdir = archive_subdir
         self.root.mkdir()
         self.env = dict(os.environ)
         self.env["LOCALAPPDATA"] = str(root / "Local")
@@ -148,7 +149,8 @@ class Host:
             "Savepanels=0\nSavepath=0\n"
             "[PackerPlugins]\n"
             f"iso=159,{plugin / 'ISO-WCX.wcx'}\n"
-            f"wim=159,{plugin / 'ISO-WCX.wcx'}\n",
+            f"wim=159,{plugin / 'ISO-WCX.wcx'}\n" +
+            (f"vhdx=159,{plugin / 'ISO-WCX.wcx'}\n" if archive.suffix.lower() == '.vhdx' else ""),
             encoding="ascii")
         inc = next((p for p in exe.parent.iterdir()
                     if p.name.lower() == "totalcmd.inc"), None)
@@ -322,11 +324,13 @@ class Host:
         touched = set()
         expected_format = self.archive.suffix.lstrip(".").lower()
         expected_target = expected_format + ":" + str(self.archive)
-        if expected_format == "wim":
+        if self.archive_subdir:
+            expected_target += "/" + self.archive_subdir
+        elif expected_format == "wim":
             expected_target += "/image2"
 
         def normalize_target(s):
-            return s.replace("/", "\\").strip().casefold()
+            return s.replace("/", "\\").strip().rstrip("\\").casefold()
 
         def confirm(w, labels):
             # Post the standard button click asynchronously: synchronous
@@ -415,7 +419,8 @@ class Host:
                     # The modal caption can be transient during creation.
                     # The complete dialog snapshot supplies a second title
                     # observation; still require the exact expected path.
-                    relative = ("image2\\" if expected_format == "wim" else "") + name
+                    subdir = self.archive_subdir or ("image2" if expected_format == "wim" else "")
+                    relative = (subdir + "\\" if subdir else "") + name
                     validate_delete_confirmation(title, details, relative)
                     confirm(w, {"Yes"})
                 elif re.search(r"progress|packing|processing|copying|deleting", title):
