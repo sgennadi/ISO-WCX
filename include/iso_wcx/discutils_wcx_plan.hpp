@@ -37,8 +37,10 @@ WcxEditPlan plan_vhdx_wcx_edit(VirtualDiskReader& disk,
 bool verify_vhdx_wcx_stage(const std::filesystem::path& image,const WcxEditPlan& plan);
 bool verify_vhdx_wcx_stage(VirtualDiskReader& disk,const WcxEditPlan& plan);
 // Transaction gate: additionally compare every logical byte outside the
-// selected partition against the still-locked original. Container-level
-// allocation metadata may differ. Progress returns false to cancel.
+// selected partition against the still-locked original, and compare the
+// unchanged listed regular files' default streams. Container allocation
+// metadata may differ. Progress counts protected logical bytes and both
+// untouched stream reads; returns false to cancel.
 using ProtectedReadbackProgress=std::function<bool(std::uint64_t,std::uint64_t)>;
 bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged,
                           const WcxEditPlan& plan,const ProtectedReadbackProgress& progress={});

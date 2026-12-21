@@ -3,10 +3,13 @@
 #include "iso_wcx/partition_map.hpp"
 #include "iso_wcx/fat_volume.hpp"
 #include "iso_wcx/ntfs_volume.hpp"
+#include "iso_wcx/boot_profile_sha256.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <fstream>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <streambuf>
@@ -101,6 +104,69 @@ private:
     std::array<char,64*1024> buffer_{};
     bool equal_=true;
 };
+
+ // Independent stream fingerprint with fixed 64-KiB boundaries, regardless
+ // of the extractors' write sizes. Chain SHA-256(previous digest || block);
+ // compare the exact declared length separately. This is deliberately not
+ // advertised as a conventional whole-file SHA-256.
+class StreamFingerprint final : public std::streambuf {
+public:
+    StreamFingerprint(std::uint64_t size,const std::function<void(std::uint64_t)>& progress)
+        :remaining_(size),progress_(progress) {}
+    bool finish(boot_profile::Digest& digest) {
+        if(remaining_!=0 || !valid_) return false;
+        if(used_) flush_block();
+        digest=digest_;
+        return true;
+    }
+protected:
+    std::streamsize xsputn(const char* data,std::streamsize count) override {
+        if(count<0 || static_cast<std::uint64_t>(count)>remaining_) {
+            valid_=false; return 0;
+        }
+        std::streamsize done=0;
+        while(done<count) {
+            const auto take=(std::min)(static_cast<std::size_t>(count-done),chunk_size-used_);
+            std::memcpy(buffer_.data()+digest_.size()+used_,data+done,take);
+            used_+=take;
+            done+=static_cast<std::streamsize>(take);
+            remaining_-=take;
+            if(used_==chunk_size) flush_block();
+        }
+        return done;
+    }
+    int_type overflow(int_type c) override {
+        if(traits_type::eq_int_type(c,traits_type::eof())) return traits_type::not_eof(c);
+        const char ch=traits_type::to_char_type(c);
+        return xsputn(&ch,1)==1?c:traits_type::eof();
+    }
+private:
+    void flush_block() {
+        std::copy(digest_.begin(),digest_.end(),buffer_.begin());
+        digest_=boot_profile::sha256(std::span<const std::uint8_t>(buffer_.data(),digest_.size()+used_));
+        const auto bytes=used_;
+        used_=0;
+        progress_(bytes);
+    }
+    static constexpr std::size_t chunk_size=64*1024;
+    boot_profile::Digest digest_{};
+    std::array<std::uint8_t,32+chunk_size> buffer_{};
+    std::uint64_t remaining_;
+    const std::function<void(std::uint64_t)>& progress_;
+    std::size_t used_=0;
+    bool valid_=true;
+};
+bool fingerprint(VolumeReader& volume,const PlannedEntry& entry,
+                 const std::function<void(std::uint64_t)>& progress,
+                 boot_profile::Digest& digest) {
+    StreamFingerprint buffer(entry.size,progress);
+    std::ostream output(&buffer);
+    // Propagate EditCancelled from streambuf; otherwise ostream swallows it.
+    output.exceptions(std::ios::badbit);
+    volume.extract(entry.path,output);
+    return bool(output) && buffer.finish(digest);
+}
+
 }
 WcxEditPlan plan_vhdx_wcx_edit(const fs::path& image,
                               const std::vector<ArchiveChange>& changes,bool infer_delete_type) {
@@ -217,7 +283,18 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
     const auto selected=plan.ranges[plan.partition];
     // Full complement of the selected partition, including boot code,
     // partition tables, unallocated gaps and every other guest partition.
-    const auto total=plan.capacity-selected.length;
+    std::set<std::string> written;
+    for(const auto& op:plan.operations) if(op.code==1) written.insert(op.guest_path);
+    // Deleted entries are absent from expected_entries; written files are
+    // already compared to the locked host payload by the single-reader gate.
+    std::vector<const PlannedEntry*> untouched;
+    auto total=plan.capacity-selected.length;
+    for(const auto& entry:plan.expected_entries) {
+        if(entry.directory || written.contains(entry.path)) continue;
+        if(entry.size>((std::numeric_limits<std::uint64_t>::max)()-total)/2) return false;
+        total+=entry.size*2;
+        untouched.push_back(&entry);
+    }
     std::uint64_t done=0;
     auto report=[&] {
         if(progress && !progress(done,total)) throw EditCancelled();
@@ -236,7 +313,22 @@ bool verify_vhdx_wcx_stage(VirtualDiskReader& original,VirtualDiskReader& staged
         return true;
     };
     report();
-    return compare(0,selected.offset) &&
-           compare(selected.offset+selected.length,plan.capacity);
+    if(!compare(0,selected.offset) ||
+       !compare(selected.offset+selected.length,plan.capacity)) return false;
+    std::uint32_t source_fs=0,stage_fs=0;
+    auto source_volume=open_volume(original,selected,source_fs);
+    auto stage_volume=open_volume(staged,selected,stage_fs);
+    if(source_fs!=plan.filesystem || stage_fs!=plan.filesystem) return false;
+    const std::function<void(std::uint64_t)> advance=[&](std::uint64_t bytes) {
+        done+=bytes;
+        report();
+    };
+    for(const auto* entry:untouched) {
+        report();
+        boot_profile::Digest before{},after{};
+        if(!fingerprint(*source_volume,*entry,advance,before) ||
+           !fingerprint(*stage_volume,*entry,advance,after) || before!=after) return false;
+    }
+    return done==total;
 }
 }
