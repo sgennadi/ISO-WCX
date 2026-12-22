@@ -73,7 +73,7 @@ jobs:
           run-id: 48233913109
           github-token: ${{ github.token }}
           path: qa-download
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Verify packaged files and install GUI test dependencies

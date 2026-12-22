@@ -31,7 +31,7 @@ jobs:
           ref: bbefc7a8fd761feeef978f88b2d4d37ee826529f
           path: source-b37
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Validate benchmark source
